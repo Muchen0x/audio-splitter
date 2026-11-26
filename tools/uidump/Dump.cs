@@ -173,12 +173,14 @@ namespace StereoSplitter
                     sampleEdges(fy, "flyout");
                     // 批107: 浮层收窄 8 设计px (260 取代 268)。右缘相对按钮的 inset 在下面
                     // 用真实 OpenSettings 路径单独量, 这里这个 fy 是探针用固定坐标 Show 的。
-                    int expectW = Dpi.S(224) + Dpi.S(4) * 2;   // 批136: 内容 224 + 四边留白 4
+                    int expectW = Dpi.S(200) + Dpi.S(4) * 2;   // 批137b: 内容 200 + 四边留白 4 (原 8 的一半)
                     Console.Out.WriteLine("FLYOUT-W popup=" + fy.Width
                         + " expect=" + expectW
                         + " verdict=" + (fy.Width == expectW ? "OK" : "FAIL<<<"));
                     // 批117: 四边留白对称 —— 菜单行到浮窗四缘的距离必须一致。
-                    // 批136: 行高 34 → 28、行宽 242 → 216 设计px; 留白仍是四边 8 设计px。
+                    // 批137: PadX/PadY 归 0, 留白全由 host margin(4 设计px) 提供, 所以
+                    // 内容坐标系里四边都是 0; 到外框的单边距由 FLYOUT-PAD-HALF 断言。
+                    // 批137b: 行宽 216→200 设计px, 外框 224→208 设计px。
                     MenuRow padRow0 = null;
                     foreach (Control c in content.Controls) if (c is MenuRow) { padRow0 = (MenuRow)c; break; }
                     int padL = padRow0 != null ? padRow0.Left : -1;
@@ -187,8 +189,19 @@ namespace StereoSplitter
                     int rowW = padRow0 != null ? padRow0.Width : -1;
                     Console.Out.WriteLine("FLYOUT-PADS left=" + padL + " top=" + padT + " right=" + padR
                         + " rowW=" + rowW
-                        + " verdict=" + (padL == Dpi.S(4) && padT == Dpi.S(4) && padR == Dpi.S(4)
-                            && rowW == Dpi.S(216) ? "OK" : "FAIL<<<"));
+                        + " verdict=" + (padL == 0 && padT == 0 && padR == 0
+                            && rowW == Dpi.S(200) ? "OK" : "FAIL<<<"));
+                    // 批137: 四边留白减半 —— 行到外框的单边距离只能是 host 的 4 设计px,
+                    // 不是批136 的 8; 行宽不变而外框再收 8 设计px。
+                    int outerGap = fy.Width - rowW;
+                    Console.Out.WriteLine("FLYOUT-PAD-HALF gap=" + outerGap + " expect=" + Dpi.S(8)
+                        + " verdict=" + (outerGap == Dpi.S(8) ? "OK" : "FAIL<<<"));
+                    // 批137: 图标中心必须和文字 VerticalCenter 同线 (旧值 17 是行高 34 的中心)。
+                    float iconCy = padRow0 != null ? padRow0.IconCenterY : -1f;
+                    float rowMid = padRow0 != null ? padRow0.Height / 2f : 0f;
+                    Console.Out.WriteLine("FLYOUT-ICON-ALIGN iconCy=" + iconCy.ToString("F2")
+                        + " rowMid=" + rowMid.ToString("F2")
+                        + " verdict=" + (Math.Abs(iconCy - rowMid) < 0.01f ? "OK" : "FAIL<<<"));
                     // 批136: 外框/行距缩小, 但图标与开关的物理尺寸不能缩 —— MenuRow 按
                     // Height/DesignRowH(28) 推绘制系数, 所以该系数应仍等于 DPI 系数。
                     int rowH = padRow0 != null ? padRow0.Height : -1;
@@ -346,8 +359,8 @@ namespace StereoSplitter
                     int moreRightScreen = moreBtn != null
                         ? mf.PointToScreen(new Point(moreBtn.Right, 0)).X : -1;
                     int inset = realFlyout != null && moreBtn != null ? moreRightScreen - realFlyout.Right : -1;
-                    // 批136: 浮层再收窄到内容 224 (外框 232), 锚点右缘不变 (inset 8)。
-                    int expectFlyW = Dpi.S(224) + Dpi.S(4) * 2;
+                    // 批137b: 四边留白减半后再收窄, 内容 200 (外框 208), 锚点右缘不变 (inset 8)。
+                    int expectFlyW = Dpi.S(200) + Dpi.S(4) * 2;
                     // 125% 下 Dpi.S(4) 的留白与内容缩放取整会差 1px, 放行 0±1。
                     Console.Out.WriteLine("SETTINGS-ANCHOR inset=" + inset + " expect=" + Dpi.S(8)
                         + " flyW=" + (realFlyout != null ? realFlyout.Width : -1) + " expect=" + expectFlyW

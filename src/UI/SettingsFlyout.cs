@@ -64,10 +64,15 @@ namespace StereoSplitter
         // 批136: 整体再缩小 —— 宽 250 → 224、行高 34 → 28 设计px (125% 下 322×232 → 290×195
         // 物理px)。字体是 pt 不随布局缩放, 图标仍按 Dpi 系数画 (MenuRow.DesignRowH 同步 28),
         // 所以行距/外框收紧而字与图标的物理尺寸不变。
-        const int DesignW = 224;
-        const int PadX = 4;
+        // 批137: 四边留白再减半 —— 原 PadX/PadY(4)+host(4)=8 设计px, 现在 PadX/PadY 归 0,
+        // 只留 host 的 4px (125% 下 10px → 5px)。host 留白不能动: 2px 时白面板会盖住圆角弧线
+        // 造成白缝 (批108 实测)。内容宽同步 224 → 216, 外框 232 → 224 设计px。
+        // 批137b: 用户再要求「弹窗宽度缩小一点」—— 内容 216 → 200, 外框 224 → 208 设计px
+        // (125% 下 280 → 260 物理px); 行内图标/文字/开关的偏移已按新行宽调过, 内容不裁切。
+        const int DesignW = 200;
+        const int PadX = 0;
         const int RowH = 28;
-        const int PadY = 4;
+        const int PadY = 0;
         static readonly int DesignH = PadY + 5 * RowH + PadY;
 
         /// <summary>弹层收起 (点外面/Esc/程序收起) 的时刻 (NowMs 基准)。MainForm 用它做
@@ -505,6 +510,10 @@ namespace StereoSplitter
         // 批136: 与 SettingsFlyout.RowH 同步 28 —— 面板仍整体乘 Dpi 系数, k 仍是缩放系数,
         // 图标/开关的物理尺寸不变, 只是行距与外框收紧。
         const int DesignRowH = 28;
+
+        /// <summary>图标垂直中心。批137: 必须与文字的 VerticalCenter 同一条线 —— 旧代码写死
+        /// 17 设计px (行高 34 的中心), 行高缩到 28 后图标比文字低 3 设计px。</summary>
+        internal float IconCenterY { get { return Height / 2f; } }
         static readonly Color Ink = Color.FromArgb(70, 74, 82);           // 图标
         static readonly Color InkDisabled = Color.FromArgb(176, 180, 186);
         static readonly Color TitleC = Color.FromArgb(44, 44, 42);
@@ -549,25 +558,27 @@ namespace StereoSplitter
             bool en = Enabled;
             Color ink = en ? Ink : InkDisabled;
 
-            // 图标: 16 设计px 盒子, 圆心 (22,17)
-            DrawIcon(g, icon, 22 * k, 17 * k, k, ink);
+            // 图标: 16 设计px 盒子。批137: 圆心 x 22→11 设计px (左边留白减半),
+            // y 改用 IconCenterY —— 原来写死 17 是旧行高 34 的中心, 行高改 28 后图标比文字低
+            // 约 3 设计px, 用户看到的"图标和文字没对齐"就是这个。
+            DrawIcon(g, icon, 11 * k, IconCenterY, k, ink);
 
-            // 标题
+            // 标题: 起点 40→24 设计px, 跟着图标一起左移, 图标与文字的间距保持 ~8 物理px
             Color fore = en ? TitleC : TitleDisabled;
             TextRenderer.DrawText(g, Text, Font,
-                new Rectangle((int)(40 * k), 0, Width - (int)(40 * k) - (int)(14 * k), Height),
+                new Rectangle((int)(24 * k), 0, Width - (int)(24 * k) - (int)(14 * k), Height),
                 fore, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix
                 | TextFormatFlags.EndEllipsis);
 
-            // 行尾: 开关行画胶囊滑块, 其余画文字值 / 展开箭头
+            // 行尾: 开关行画胶囊滑块, 其余画文字值 / 展开箭头。右侧内缩 12→8 设计px
             if (toggleState != null)
-                DrawToggle(g, toggleState() && en, Width - 12 * k, Height / 2f, k, en);
+                DrawToggle(g, toggleState() && en, Width - 8 * k, Height / 2f, k, en);
             else if (valueText != null)
             {
                 string v = valueText();
                 if (!string.IsNullOrEmpty(v))
                 {
-                    int rightEdge = Width - (int)((hasArrow ? 22 : 12) * k);
+                    int rightEdge = Width - (int)((hasArrow ? 16 : 8) * k);
                     var vr = new Rectangle(0, 0, rightEdge, Height);
                     Size vs = TextRenderer.MeasureText(g, v, Font, vr.Size, TextFormatFlags.Default);
                     TextRenderer.DrawText(g, v, Font,
@@ -580,7 +591,7 @@ namespace StereoSplitter
             // 展开箭头 (子菜单)
             if (hasArrow)
             {
-                float ax = Width - 14 * k, ay = Height / 2f, s = 3.4f * k;
+                float ax = Width - 9 * k, ay = Height / 2f, s = 3.4f * k;
                 using (var p = new Pen(en ? ValueC : InkDisabled, 1.6f * k)
                 { StartCap = LineCap.Round, EndCap = LineCap.Round })
                     g.DrawLines(p, new[]
