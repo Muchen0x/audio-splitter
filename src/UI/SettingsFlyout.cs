@@ -43,7 +43,7 @@ namespace StereoSplitter
         bool returned;
 
         readonly Font rowFont = new Font("Microsoft YaHei UI", 9F);
-        readonly ToolTip tips = new ToolTip { ShowAlways = true, InitialDelay = 350, ReshowDelay = 120 };
+        readonly RoundedToolTip tips = new RoundedToolTip { ShowAlways = true, InitialDelay = 350, ReshowDelay = 120 };
 
         /// <summary>借来的缓冲档位下拉: 菜单行只镜像它的值与可用性, 自己的弹窗不再用 (隐藏托管)。</summary>
         RoundedCombo cmbBuf;
@@ -257,7 +257,7 @@ namespace StereoSplitter
         /// <summary>缓冲档位的短名 ("标准"…"极限"), 与 MainForm.LatencyProfileShort 同表。</summary>
         static string ProfileShort(int i)
         {
-            string[] names = { "标准", "低延迟", "极低", "超低", "极限" };
+            string[] names = { "标准", "低", "极低", "超低", "极限" };
             if (i < 0 || i >= names.Length) i = 0;
             return names[i];
         }
@@ -404,10 +404,17 @@ namespace StereoSplitter
 
     /// <summary>
     /// "更多"弹层里的缓冲档位子菜单: 白底圆角 + 左侧蓝条标记当前档 (用户给的直条样式)。
-    /// 选项文本直接取缓冲档位下拉的 Items (含"总预估xxms"提示), 点选后由回调写回下拉。
+    /// 选项文本直接取缓冲档位下拉的 Items (只留"名字(预估xxms)"); 说明走悬浮圆角提示框,
+    /// 点选后由回调写回下拉。
     /// </summary>
     internal sealed class ProfileMenu : ToolStripDropDown
     {
+        // 批140: 行高 23 设计px (125% 下 29px, 约为批139 的 44px 的 2/3);
+        // 水平留白仍 8 设计px 给蓝条让位, 垂直压到 2 只留居中余量 —— 行高缩了就不可能四边等量。
+        const int ItemHDesign = 23, PadXDesign = 8, PadYDesign = 2;
+
+        readonly RoundedTipForm itemTip = new RoundedTipForm();
+
         public ProfileMenu(RoundedCombo cmb, Font font, Action<int> pick)
         {
             AutoSize = false;
@@ -419,40 +426,58 @@ namespace StereoSplitter
             Renderer = new ProfileMenuRenderer();
 
             int cur = cmb.SelectedIndex;
+            int wMax = 0;
             for (int i = 0; i < cmb.Items.Count; i++)
             {
                 int idx = i;
-                var it = new ProfileItem(cmb.ItemTextAt(idx), font)
+                string text = cmb.ItemTextAt(idx);
+                string desc = idx >= 0 && idx < MainForm.LatencyProfileDesc.Length
+                    ? MainForm.LatencyProfileDesc[idx] : "";
+                var it = new ProfileItem(text, font, desc)
                 {
                     IsCurrent = idx == cur
                 };
+                // 宽度只由文字长度定: 不再拉通整行, 也不设最小宽 —— 短名就该窄一点
+                int tw = TextRenderer.MeasureText(text, font, Size.Empty,
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                int w = tw + Dpi.S(PadXDesign) * 2;
+                it.AutoSize = false;
+                it.Size = new Size(w, Dpi.S(ItemHDesign));
+                wMax = Math.Max(wMax, w);
+
                 it.Click += (s, e) => { if (pick != null) pick(idx); Close(); };
+                it.MouseEnter += (s, e) =>
+                {
+                    if (string.IsNullOrEmpty(it.Description)) return;
+                    AutoClose = false;
+                    itemTip.ShowTip(it.Description, Control.MousePosition);
+                };
+                it.MouseLeave += (s, e) =>
+                {
+                    itemTip.Hide();
+                    AutoClose = true;
+                };
                 Items.Add(it);
             }
-            // 没有图标栏: PreferredSize 就是"最长文字 + 四边一致留白", 不再为勾选标记让位
-            Size = new Size(Math.Max(PreferredSize.Width, Dpi.S(160)), PreferredSize.Height);
-
-            // 项拉通到弹层全宽: 悬停垫仍覆盖整行, 与"更多"弹层的菜单行观感一致
-            foreach (ToolStripItem it in Items)
-            {
-                int h = it.Height;
-                it.AutoSize = false;
-                it.Size = new Size(Size.Width, h);
-            }
+            if (Items.Count > 0)
+                Size = new Size(wMax, Items.Count * Items[0].Height);
         }
 
         /// <summary>
-        /// 档位项: 四边留白一致 (Dpi.S(8)), 文字起点由 Padding 决定, 与是否当前档无关。
+        /// 档位项: 水平留白 8 设计px (蓝条在左留白内), 垂直 2; 文字起点与是否当前档无关。
         /// 不用 ToolStripMenuItem.Checked —— 那会预留系统勾选栏, 把文字整体推右。
         /// </summary>
         sealed class ProfileItem : ToolStripMenuItem
         {
             internal bool IsCurrent;
-            internal ProfileItem(string text, Font font) : base(text)
+            internal readonly string Description;
+            internal ProfileItem(string text, Font font, string desc) : base(text)
             {
                 Font = font;
                 BackColor = Color.White;
-                Padding = new Padding(Dpi.S(8));
+                Description = desc ?? "";
+                Padding = new Padding(Dpi.S(PadXDesign), Dpi.S(PadYDesign),
+                    Dpi.S(PadXDesign), Dpi.S(PadYDesign));
             }
         }
 
@@ -467,7 +492,7 @@ namespace StereoSplitter
                 Color fore = it.Enabled ? it.ForeColor : SystemColors.GrayText;
                 // 不用 ContentRectangle: ToolStrip 的菜单项会把勾选栏算进去 (实测 X=-8、
                 // 宽还比项宽), 文字会顶到蓝条上。按自己的均匀 Padding 摆文字, 起点与当前档无关。
-                int pad = Dpi.S(8);
+                int pad = Dpi.S(PadXDesign);
                 Rectangle textRect = new Rectangle(pad, 0, Math.Max(1, it.Width - pad * 2), it.Height);
                 TextRenderer.DrawText(e.Graphics, it.Text ?? "", it.Font ?? e.TextFont,
                     textRect, fore,
@@ -519,6 +544,19 @@ namespace StereoSplitter
         {
             base.OnSizeChanged(e);
             FlyoutChrome.RoundRegion(this);
+        }
+
+        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+        {
+            itemTip.Hide();
+            AutoClose = true;
+            base.OnClosed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) itemTip.Dispose();
+            base.Dispose(disposing);
         }
     }
 

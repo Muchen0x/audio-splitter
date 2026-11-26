@@ -914,7 +914,7 @@ namespace StereoSplitter
         /// <summary>缓冲档位的短名 ("极低"、"极限"), 用于设置按钮的提示文案。</summary>
         string LatencyProfileShort()
         {
-            string[] names = { "标准", "低延迟", "极低", "超低", "极限" };
+            string[] names = { "标准", "低", "极低", "超低", "极限" };
             int i = cmbLatency.SelectedIndex;
             if (i < 0 || i >= names.Length) i = 0;
             return names[i];

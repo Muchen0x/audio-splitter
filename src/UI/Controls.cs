@@ -3965,6 +3965,127 @@ namespace StereoSplitter
     }
 
 
+    /// <summary>
+    /// 全局提示框: 白底 + 1px 描边 + 圆角, 弧度与窗口/卡片同源 (<see cref="NoFocusSplitContainer.WindowRadiusPx"/>)。
+    /// <para>用 OwnerDraw 画背景与文字, 再在 Popup 时给原生 TOOLTIPS_CLASS 窗口套同半径 Region ——
+    /// 只画圆角而不裁窗口的话, 四个角仍是系统的方角白块, 放大看就是"圆角外面挂了一圈白牙"。</para>
+    /// </summary>
+    internal sealed class RoundedToolTip : ToolTip
+    {
+        /// <summary>文字到边框的水平/垂直间距 (设计px)。</summary>
+        const int PadX = 8, PadY = 6;
+
+        public RoundedToolTip()
+        {
+            OwnerDraw = true;
+            Popup += OnPopup;
+            Draw += OnDraw;
+        }
+
+        void OnPopup(object sender, PopupEventArgs e)
+        {
+            ToolTip tip = (ToolTip)sender;
+            string text = e.AssociatedControl == null ? "" : tip.GetToolTip(e.AssociatedControl);
+            Size ts = TextRenderer.MeasureText(text, SystemFonts.MessageBoxFont, new Size(1000, 1000),
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+            e.ToolTipSize = new Size(ts.Width + Dpi.S(PadX) * 2, ts.Height + Dpi.S(PadY) * 2);
+
+            IntPtr h = e.AssociatedWindow == null ? IntPtr.Zero : e.AssociatedWindow.Handle;
+            if (h == IntPtr.Zero) return;
+            int d = NoFocusSplitContainer.WindowRadiusPx * 2;
+            IntPtr rgn = CreateRoundRectRgn(0, 0, e.ToolTipSize.Width + 1, e.ToolTipSize.Height + 1, d, d);
+            SetWindowRgn(h, rgn, true);
+        }
+
+        void OnDraw(object sender, DrawToolTipEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Rectangle r = e.Bounds;
+            using (var path = UiDraw.RoundRect(
+                new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f),
+                NoFocusSplitContainer.WindowRadiusPx))
+            using (var bg = new SolidBrush(Color.White))
+            using (var pen = new Pen(OutputCardControl.BorderColor))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(pen, path);
+            }
+            Rectangle textRect = Rectangle.Inflate(r, -Dpi.S(PadX), -Dpi.S(PadY));
+            TextRenderer.DrawText(g, e.ToolTipText, e.Font, textRect, Color.FromArgb(44, 44, 42),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
+                | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+        }
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+    }
+
+    /// <summary>
+    /// 菜单项说明用的悬浮气泡: 无边框、不抢焦点、白色圆角框, 弧度同窗口。
+    /// <para>不用 ToolTip.Show: 那个原生窗口弹出时会让 ToolStripDropDown 以为失焦,
+    /// 于是菜单整块收起, 说明气泡也跟着没了。无激活的 Form 则不会打断菜单的悬停链。</para>
+    /// </summary>
+    internal sealed class RoundedTipForm : Form
+    {
+        const int PadX = 8, PadY = 6;
+        string tipText = "";
+
+        public RoundedTipForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.White;
+            DoubleBuffered = true;
+            TopMost = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public void ShowTip(string text, Point screenPoint)
+        {
+            if (string.IsNullOrEmpty(text)) { Hide(); return; }
+            tipText = text;
+            Size ts = TextRenderer.MeasureText(text, SystemFonts.MessageBoxFont, new Size(1000, 1000),
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+            Size = new Size(ts.Width + Dpi.S(PadX) * 2, ts.Height + Dpi.S(PadY) * 2);
+            Rectangle wa = Screen.FromPoint(screenPoint).WorkingArea;
+            int x = screenPoint.X + Dpi.S(12), y = screenPoint.Y + Dpi.S(12);
+            if (x + Width > wa.Right) x = wa.Right - Width;
+            if (y + Height > wa.Bottom) y = wa.Bottom - Height;
+            Location = new Point(Math.Max(wa.Left, x), Math.Max(wa.Top, y));
+            using (var path = UiDraw.RoundRect(
+                new Rectangle(0, 0, Width, Height), NoFocusSplitContainer.WindowRadiusPx))
+                Region = new Region(path);
+            if (!Visible) Show();
+            else Refresh();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var path = UiDraw.RoundRect(
+                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f),
+                NoFocusSplitContainer.WindowRadiusPx))
+            using (var bg = new SolidBrush(Color.White))
+            using (var pen = new Pen(OutputCardControl.BorderColor))
+            {
+                e.Graphics.FillPath(bg, path);
+                e.Graphics.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(e.Graphics, tipText, SystemFonts.MessageBoxFont,
+                Rectangle.Inflate(ClientRectangle, -Dpi.S(PadX), -Dpi.S(PadY)),
+                Color.FromArgb(44, 44, 42),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
+                | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+        }
+    }
+
     /// <summary>自绘用的公共绘制工具。</summary>
     static class UiDraw
     {

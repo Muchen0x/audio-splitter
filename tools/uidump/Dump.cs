@@ -16,6 +16,7 @@ namespace StereoSplitter
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
 
+
         static void Main(string[] args)
         {
             Console.Out.Flush();   // 探针可能被 timeout 掐死: 关掉块缓冲才看得到挂在哪一步
@@ -82,10 +83,23 @@ namespace StereoSplitter
                     BindingFlags.Instance | BindingFlags.NonPublic);
                 int idxAfter = -1;
 
+                // 批140: 档位选项只留短名 + 预估, 说明移到悬浮提示
+                RoundedCombo cmbCombo = cmb as RoundedCombo;   // 它不是 ComboBox, 是 Control + ComboItemList
+                string t0 = cmbCombo != null && cmbCombo.Items.Count > 0 ? cmbCombo.ItemTextAt(0) : "";
+                string t1 = cmbCombo != null && cmbCombo.Items.Count > 1 ? cmbCombo.ItemTextAt(1) : "";
+                Console.Out.WriteLine("PROFILE-TEXT '" + t0 + "' '" + t1 + "' verdict="
+                    + (t0 == "标准(预估160ms)" && t1 == "低(预估120ms)" ? "OK" : "FAIL<<<"));
+
                 using (var fy = new SettingsFlyout((Control[])scMethod.Invoke(mf, null)))
                 {
                     fy.Show(new Point(1000, 60));
                     for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+
+                    object mainTip = Field(mf, "tipTop"), flyTip = Field(fy, "tips");
+                    Console.Out.WriteLine("TIP-ROUND main=" + (mainTip == null ? "null" : mainTip.GetType().Name)
+                        + " flyout=" + (flyTip == null ? "null" : flyTip.GetType().Name)
+                        + " verdict=" + (mainTip is RoundedToolTip && flyTip is RoundedToolTip
+                            ? "OK" : "FAIL<<<"));
                     Func<string, MenuRow> findRow = delegate(string prefix)
                     {
                         foreach (Control c in fy.Content.Controls)
@@ -413,16 +427,49 @@ namespace StereoSplitter
                             Console.Out.WriteLine(sbi.ToString());
                             ToolStripItem it0 = pm.Items[Math.Min(bIdx0, pm.Items.Count - 1)];
                             Padding sp = it0.Padding;
-                            int sPad = Dpi.S(8), sBarX = Dpi.S(2), sBarW = Dpi.S(3), sBarH = Dpi.S(16);
-                            bool padEven = sp.Left == sPad && sp.Top == sPad
-                                && sp.Right == sPad && sp.Bottom == sPad;
-                            int sGap = sPad - sBarX - sBarW;
+                            int sPadX = Dpi.S(8), sPadY = Dpi.S(2);
+                            int sBarX = Dpi.S(2), sBarW = Dpi.S(3), sBarH = Dpi.S(16);
+                            bool pads = sp.Left == sPadX && sp.Right == sPadX
+                                && sp.Top == sPadY && sp.Bottom == sPadY;
+                            int sGap = sPadX - sBarX - sBarW;
+                            bool h23 = it0.Height == Dpi.S(23);   // 批139 的 44px → 2/3 ≈ 29px
                             Console.Out.WriteLine("PROFILESEL pad=" + sp.Left + "/" + sp.Top + "/"
                                 + sp.Right + "/" + sp.Bottom + " itemH=" + it0.Height
-                                + " curIdx=" + bIdx0 + " textX=" + sPad + " barX=" + sBarX + " barW=" + sBarW
-                                + " barH=" + sBarH + " gap=" + sGap
-                                + " verdict=" + (padEven && sGap > 0 && sBarH < it0.Height
+                                + " curIdx=" + bIdx0 + " textX=" + sPadX + " barX=" + sBarX
+                                + " barW=" + sBarW + " barH=" + sBarH + " gap=" + sGap
+                                + " verdict=" + (pads && h23 && sGap > 0 && sBarH < it0.Height
                                     ? "OK" : "FAIL<<<"));
+
+                            // 宽度依文字长度: 每项宽 = 文字宽 + 左右留白, 各项不再等宽
+                            var sw = new StringBuilder("PROFILEWIDTHS");
+                            bool widthsOk = true;
+                            foreach (ToolStripItem wi in pm.Items)
+                            {
+                                int expect = TextRenderer.MeasureText(wi.Text, wi.Font, Size.Empty,
+                                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + sPadX * 2;
+                                bool ok = wi.Width == expect;
+                                widthsOk &= ok;
+                                sw.Append(" '").Append(wi.Text).Append("'=").Append(wi.Width)
+                                  .Append('/').Append(expect).Append(ok ? "" : "!!");
+                            }
+                            Console.Out.WriteLine(sw.ToString() + " verdict="
+                                + (widthsOk ? "OK" : "FAIL<<<"));
+                            // 蓝条由当前档项的 IsCurrent + 专用 renderer 驱动。截图在桌面上会被
+                            // WorkBuddy 的文本操作浮层随机遮挡, 所以判定走反射, 像素只留作人工参考。
+                            object curFlag = it0.GetType().GetField("IsCurrent",
+                                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                                .GetValue(it0);
+                            string rendererName = pm.Renderer.GetType().Name;
+                            bool currentOk = curFlag is bool && (bool)curFlag;
+                            Console.Out.WriteLine("PROFILEBAR current=" + curFlag
+                                + " renderer=" + rendererName
+                                + " verdict=" + (currentOk && rendererName == "ProfileMenuRenderer"
+                                    ? "OK" : "FAIL<<<"));
+                            object itemTipObj = Field(pm, "itemTip");
+                            Console.Out.WriteLine("PROFILETIP type="
+                                + (itemTipObj == null ? "null" : itemTipObj.GetType().Name)
+                                + " verdict=" + (itemTipObj is RoundedTipForm ? "OK" : "FAIL<<<"));
+
                             Point hoverPt = pm.PointToScreen(new Point(ib.X + ib.Width / 2, ib.Y + ib.Height / 2));
                             Point oldCur2 = Cursor.Position;
                             Cursor.Position = hoverPt;
@@ -432,17 +479,20 @@ namespace StereoSplitter
                                 using (var g = Graphics.FromImage(bmp))
                                     g.CopyFromScreen(fy.PointToScreen(Point.Empty), Point.Empty, bmp.Size);
                                 bmp.Save("profilemenu-live.png", System.Drawing.Imaging.ImageFormat.Png);
-                                Point shotOrigin = fy.PointToScreen(Point.Empty);
-                                Point pmOrigin = pm.PointToScreen(Point.Empty);
-                                Color barPixel = bmp.GetPixel(
-                                    pmOrigin.X - shotOrigin.X + sBarX + sBarW / 2,
-                                    pmOrigin.Y - shotOrigin.Y + it0.Bounds.Top + it0.Height / 2);
-                                bool barBlue = barPixel.B > 140 && barPixel.B - barPixel.R > 60
-                                    && barPixel.B - barPixel.G > 30;
-                                Console.Out.WriteLine("PROFILEBAR pixel=" + barPixel
-                                    + " verdict=" + (barBlue ? "OK" : "FAIL<<<"));
                             }
                             Console.Out.WriteLine("PROFILEMENU-SHOT -> profilemenu-live.png  cursor@" + hoverPt);
+                            // 再等提示框弹出, 单独拍一张说明气泡 (人工检查圆角)
+                            for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                            Point tipOrigin = new Point(
+                                Math.Max(0, pm.PointToScreen(Point.Empty).X - 80),
+                                Math.Max(0, pm.PointToScreen(Point.Empty).Y - 80));
+                            using (var bmpTip = new Bitmap(620, 340))
+                            {
+                                using (var g = Graphics.FromImage(bmpTip))
+                                    g.CopyFromScreen(tipOrigin, Point.Empty, bmpTip.Size);
+                                bmpTip.Save("profilemenu-tip.png", System.Drawing.Imaging.ImageFormat.Png);
+                            }
+                            Console.Out.WriteLine("PROFILETIP-SHOT -> profilemenu-tip.png");
                             Cursor.Position = oldCur2;
                             for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                         }

@@ -46,6 +46,14 @@ namespace StereoSplitter
             new int[] { 15, 10 },
             new int[] { 5, 5 },
         };
+        /// <summary>档位说明: 只进悬浮提示, 不再塞进选项文字 (选项只留"名字(预估xxms)")。</summary>
+        internal static readonly string[] LatencyProfileDesc = {
+            "标准：捕获与输出缓冲取平衡值，稳态余量最大，适合大多数设备。",
+            "低：缓冲比标准更浅，延迟略低；设备抖动时可能偶发不稳。",
+            "极低：缓冲很浅，延迟更低；设备抖动时容易断音。",
+            "超低：缓冲极浅，延迟很低；对设备抖动敏感，容易断音。",
+            "极限：缓冲压到最低，延迟最小；频繁断音，只适合链路稳定的场景。",
+        };
         System.Windows.Forms.Timer waterTimer;
         System.Windows.Forms.Timer saveDebounce;
         System.Windows.Forms.Timer watchTimer;   // 看门狗: 2 秒一看输出线程活性
@@ -595,14 +603,13 @@ namespace StereoSplitter
             cardHost.ControlRemoved += (s2, e2) => cardShell.RefreshBar();
 
             // 该下拉决定"预缓冲深度 + WASAPI 输出缓冲"整套组合, 直接影响稳态延迟, 不是启动耗时。
-            // 选项里的总预估 = 捕获(约10ms) + 内部缓冲目标(driftTarget) + 输出缓冲, 不含 USB/DAC/声波;
-            // 数字由 LatencyProfiles 现算, 改档位参数时文案自动跟随。
+            // 选项文字只留"名字(预估xxms)" —— 说明与断音警告移到悬浮提示 (LatencyProfileDesc),
+            // 免得短名被提醒文字挤宽; 数字由 LatencyProfiles 现算, 改参数时文案自动跟随。
             // 控件本身摆在"更多"弹层 (见 SettingsFlyout), 这里只把选项填进去。
-            string[] latNames = { "标准", "低延迟", "极低", "超低", "极限" };
-            string[] latWarn = { "", "", ", 易断音", ", 易断音", ", 频繁断音" };
+            string[] latNames = { "标准", "低", "极低", "超低", "极限" };
             for (int i = 0; i < LatencyProfiles.Length; i++)
-                cmbLatency.Items.Add(latNames[i] + " (总预估" +
-                    AudioEngine.EstimatedTotalMs(LatencyProfiles[i][0], LatencyProfiles[i][1]) + "ms" + latWarn[i] + ")");
+                cmbLatency.Items.Add(latNames[i] + "(预估" +
+                    AudioEngine.EstimatedTotalMs(LatencyProfiles[i][0], LatencyProfiles[i][1]) + "ms)");
             cmbLatency.SelectedIndex = 0;
 
             // 卡片宽度跟随容器可视宽度。AutoScroll 的竖滚动条出现/消失只改
@@ -703,7 +710,7 @@ namespace StereoSplitter
             // 提示文案统一说明"运行中能不能改", 置灰时不至于让人以为坏了。
             // 必须放在所有控件都建好之后（水位监控那几个是后面才 new 的）。
             // 已迁入设置页的选项由设置页自己的说明文字负责解释, 这里不再挂提示。
-            tipTop = new ToolTip();
+            tipTop = new RoundedToolTip();
             tipTop.SetToolTip(cmbDefault, "把哪台虚拟声卡的输出抓过来。\n运行中不可改（要重开捕获端点），需先停止分流。");
             tipTop.SetToolTip(btnRefresh, "重新枚举输出设备（插拔 USB/DAC 后用）。\n运行中不可刷新（会改动卡片与链路），需先停止分流。");
             tipTop.SetToolTip(btnStart, "开始分流（运行中点击 = 停止）。\n图形即状态: ▶+三角光环 可以开始 · 转环 进行中 · ■+光环呼吸 运行中。");
