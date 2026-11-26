@@ -180,6 +180,17 @@ namespace StereoSplitter
             return string.IsNullOrEmpty(n) ? "(未选设备)" : n;
         }
 
+        /// <summary>
+        /// 延迟校准列表里的设备名: 与设备下拉完全一致, 前缀同样的 [下标]。
+        /// 下标取 catalog 的当前索引 (下拉项也是这个索引), 设备失效时保留无编号的友好名。
+        /// </summary>
+        internal string CalibLaneDisplayName(string id)
+        {
+            string name = DevNameFor(id);
+            int idx = catalog == null ? -1 : FindIdxById(id);
+            return idx >= 0 ? "[" + idx + "] " + name : name;
+        }
+
         string DescribeCards()
         {
             var parts = new List<string>();
@@ -1043,7 +1054,7 @@ namespace StereoSplitter
                 list.Add(new CalibLane
                 {
                     DeviceId = id,
-                    Display = DevNameFor(id),
+                    Display = CalibLaneDisplayName(id),
                     CurrentDelayMs = (int)cards[i].nudDelay.Value
                 });
             }

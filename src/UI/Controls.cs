@@ -4000,6 +4000,9 @@ namespace StereoSplitter
         void OnDraw(object sender, DrawToolTipEventArgs e)
         {
             Graphics g = e.Graphics;
+            // 先把整块原生窗口铺成系统提示底色: 只画圆角路径时, 圆角外那几像素
+            // 保留的是原生窗口默认背景, 在某些主题下会露出深色/黑边。
+            e.DrawBackground();
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Rectangle r = e.Bounds;
             using (var path = UiDraw.RoundRect(
@@ -4042,6 +4045,8 @@ namespace StereoSplitter
             BackColor = Color.White;
             DoubleBuffered = true;
             TopMost = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -4060,7 +4065,11 @@ namespace StereoSplitter
             Location = new Point(Math.Max(wa.Left, x), Math.Max(wa.Top, y));
             using (var path = UiDraw.RoundRect(
                 new Rectangle(0, 0, Width, Height), NoFocusSplitContainer.WindowRadiusPx))
+            {
+                Region oldRegion = Region;
                 Region = new Region(path);
+                if (oldRegion != null) oldRegion.Dispose();
+            }
             if (!Visible) Show();
             else Refresh();
         }

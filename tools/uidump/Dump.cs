@@ -6,6 +6,7 @@ using System.Text;
 using System.Collections.Generic;
 using System.Windows.Forms;
 using StereoSplitter.Model;
+using StereoSplitter.Devices;
 
 namespace StereoSplitter
 {
@@ -89,6 +90,32 @@ namespace StereoSplitter
                 string t1 = cmbCombo != null && cmbCombo.Items.Count > 1 ? cmbCombo.ItemTextAt(1) : "";
                 Console.Out.WriteLine("PROFILE-TEXT '" + t0 + "' '" + t1 + "' verdict="
                     + (t0 == "标准(预估160ms)" && t1 == "低(预估120ms)" ? "OK" : "FAIL<<<"));
+
+                // 批143: 校准窗设备名要与设备下拉保持同一编号 "[i] FriendlyName"。
+                DeviceCatalog devCat = Field(mf, "catalog") as DeviceCatalog;
+                string devId = devCat != null && devCat.Endpoints.Count > 0 ? devCat.Endpoints[0].ID : "";
+                string devName = devCat != null && devCat.Endpoints.Count > 0 ? devCat.Endpoints[0].FriendlyName : "";
+                MethodInfo calibNameM = mf.GetType().GetMethod("CalibLaneDisplayName",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                string calibName = string.IsNullOrEmpty(devId) || calibNameM == null ? ""
+                    : calibNameM.Invoke(mf, new object[] { devId }) as string ?? "";
+                string dropName = "";
+                var mfCards = Field(mf, "cards") as IList;
+                if (mfCards != null)
+                    foreach (object co in mfCards)
+                    {
+                        OutputCardControl cc = co as OutputCardControl;
+                        if (cc == null) continue;
+                        RoundedCombo dc = Field(cc, "cmbDevice") as RoundedCombo;
+                        if (dc != null && dc.Items.Count > 0) dropName = dc.ItemTextAt(0);
+                        break;
+                    }
+                string wantCalibName = string.IsNullOrEmpty(devId) ? "" : "[0] " + devName;
+                Console.Out.WriteLine("CALIB-DEVNAME calib='" + calibName + "' drop='" + dropName
+                    + "' want='" + wantCalibName + "' verdict="
+                    + (!string.IsNullOrEmpty(calibName) && calibName == wantCalibName
+                        && (string.IsNullOrEmpty(dropName) || calibName == dropName)
+                        ? "OK" : "FAIL<<<"));
 
                 using (var fy = new SettingsFlyout((Control[])scMethod.Invoke(mf, null)))
                 {
@@ -220,6 +247,79 @@ namespace StereoSplitter
 
                 try { System.IO.Directory.Delete(fxDir, true); } catch { }
                 Console.Out.Flush();
+                Environment.Exit(0);
+            }
+
+            // 圆角提示框实拍: 用真实 ToolTip 窗口看描边有没有黑边/方角。
+            if (args.Length >= 1 && args[0] == "tipprobe")
+            {
+                string path = args.Length >= 2 ? args[1] : "tipprobe.png";
+                using (var tf = new Form())
+                {
+                    tf.StartPosition = FormStartPosition.Manual;
+                    tf.Location = new Point(80, 80);
+                    tf.ClientSize = new Size(460, 260);
+                    tf.BackColor = Color.FromArgb(245, 246, 248);
+                    tf.Text = "tipprobe";
+                    var btn = new Button { Text = "悬停", Location = new Point(40, 40), Size = new Size(90, 32) };
+                    tf.Controls.Add(btn);
+                    string text = args.Length >= 3
+                        ? args[2].Replace("\\n", "\n")
+                        : "这是第一行提示文字。\n这是第二行提示文字。";
+                    using (var tip = new RoundedToolTip())
+                    {
+                        tip.SetToolTip(btn, text);
+                        tf.Show();
+                        tf.Activate();
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                        tip.Show(text, btn, new Point(120, 20), 6000);
+                        for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                        FieldInfo wf = typeof(ToolTip).GetField("window", BindingFlags.Instance | BindingFlags.NonPublic);
+                        object tipWin = wf == null ? null : wf.GetValue(tip);
+                        PropertyInfo hp = tipWin == null ? null : tipWin.GetType().GetProperty("Handle",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        IntPtr th = hp == null ? IntPtr.Zero : (IntPtr)hp.GetValue(tipWin, null);
+                        var tr = new RECT();
+                        bool hasH = th != IntPtr.Zero && GetWindowRect(th, ref tr);
+                        Rectangle r = hasH
+                            ? Rectangle.FromLTRB(tr.Left - 8, tr.Top - 8, tr.Right + 8, tr.Bottom + 8)
+                            : new Rectangle(tf.Location.X + 20, tf.Location.Y + 20, 380, 190);
+                        using (var bmp = new Bitmap(r.Width, r.Height))
+                        {
+                            using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Location, Point.Empty, r.Size);
+                            bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                        // 边框取上/下/左/右中点, 不应出现近黑色像素 (黑色 1px 边)。
+                        bool borderOk = false;
+                        if (hasH)
+                        {
+                            using (var bmp = new Bitmap(1, 1))
+                            using (var g = Graphics.FromImage(bmp))
+                            {
+                                Func<int, int, Color> px = delegate(int x, int y)
+                                {
+                                    g.CopyFromScreen(x, y, 0, 0, new Size(1, 1));
+                                    return bmp.GetPixel(0, 0);
+                                };
+                                int mx = (tr.Left + tr.Right) / 2, my = (tr.Top + tr.Bottom) / 2;
+                                Color ct = px(mx, tr.Top + 1), cb = px(mx, tr.Bottom - 1);
+                                Color cl = px(tr.Left + 1, my), cr = px(tr.Right - 1, my);
+                                borderOk = Math.Min(Math.Min(ct.R, ct.G), ct.B) > 110
+                                    && Math.Min(Math.Min(cb.R, cb.G), cb.B) > 110
+                                    && Math.Min(Math.Min(cl.R, cl.G), cl.B) > 110
+                                    && Math.Min(Math.Min(cr.R, cr.G), cr.B) > 110;
+                                Console.Out.WriteLine("TIPPROBE-BORDER t=" + ct + " b=" + cb
+                                    + " l=" + cl + " r=" + cr + " verdict="
+                                    + (borderOk ? "OK" : "FAIL<<<"));
+                            }
+                        }
+                        Console.Out.WriteLine("TIPPROBE -> " + path + " hwnd=" + th
+                            + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
+                            + " text='" + text.Replace("\n", "\\n") + "'");
+                        tip.Hide(btn);
+                    }
+                    tf.Close();
+                }
                 Environment.Exit(0);
             }
 
@@ -529,6 +629,18 @@ namespace StereoSplitter
                             Console.Out.WriteLine("PROFILETIP type="
                                 + (itemTipObj == null ? "null" : itemTipObj.GetType().Name)
                                 + " verdict=" + (itemTipObj is RoundedTipForm ? "OK" : "FAIL<<<"));
+                            var tipLines = new StringBuilder("PROFILETIP-LINES");
+                            bool linesOk = true;
+                            foreach (string desc in MainForm.LatencyProfileDesc)
+                            {
+                                string[] parts = desc.Split('\n');
+                                bool two = parts.Length == 2 && !string.IsNullOrEmpty(parts[0])
+                                    && !string.IsNullOrEmpty(parts[1]);
+                                linesOk &= two;
+                                tipLines.Append(" [").Append(parts.Length).Append(two ? "]" : "]!!");
+                            }
+                            Console.Out.WriteLine(tipLines.ToString() + " verdict="
+                                + (linesOk ? "OK" : "FAIL<<<"));
 
                             Point hoverPt = pm.PointToScreen(new Point(ib.X + ib.Width / 2, ib.Y + ib.Height / 2));
                             Point oldCur2 = Cursor.Position;
