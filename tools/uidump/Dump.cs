@@ -635,15 +635,15 @@ namespace StereoSplitter
                         }));
                         SendMessage(cfZ.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // WM_EXITSIZEMOVE
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        bool compOff = !Property(cfZ, "ResizeComposited");
+                        bool compStillOn = Property(cfZ, "ResizeComposited");   // 批134: 常开, EXIT 不撤
                         int endN = RefInt(cfZ, "resizeGuardEnds");
                         cfZ.ClientSize = szS;
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        // 批132: deferred 为 true 证明 EXIT 时合成撤销排在布局回调之后
-                        // (同步 End 的话, 上面那个 BeginInvoke 回调读到的是 False)。
-                        bool guardOk = compOn && compOff && begN >= 1 && endN >= 1 && invIdle <= 1
+                        // 批134: EXIT 后的回调仍读到合成开 = 合成双缓冲创建时常开、子控件
+                        // 没有被冻结; 批132 的"撤销排在布局回调之后"语义由常开自然满足。
+                        bool guardOk = compOn && compStillOn && begN >= 1 && endN >= 1 && invIdle <= 1
                             && deferredSawComposite;
-                        Console.Out.WriteLine("CALIB-ANTIFLICK comp " + compOn + "->" + compOff
+                        Console.Out.WriteLine("CALIB-ANTIFLICK comp " + compOn + "->" + compStillOn
                             + " begin/end=" + begN + "/" + endN + " idle-invalidates=" + invIdle
                             + " deferred=" + deferredSawComposite
                             + " (10 次刷新, ≤1) verdict=" + (guardOk ? "OK" : "FAIL<<<"));
@@ -684,9 +684,9 @@ namespace StereoSplitter
                         Console.Out.WriteLine("CALIB-HFLIP flips=" + flipN + " recalcs=" + recalcN
                             + " verdict=" + (hflipOk ? "OK" : "FAIL<<<"));
 
-                        // 批133: 快速缩放防闪 —— ENTER 冻结子控件树期间, 原生 TextBox/ListView
-                        // 的 WM_PAINT 计数必须几乎不涨 (WM_SETREDRAW=0 确定性抑制); EXIT 解冻
-                        // 后一次性重绘。用独立窗体 cfF 隔离, 免得污染 cfZ 的缩放状态。
+                        // 批134: 用户要求实时渲染 —— 快速缩放期间原生 TextBox/ListView 的
+                        // WM_PAINT 必须持续增长 (不再 WM_SETREDRAW 冻结), 同时合成位常开。
+                        // 用独立窗体 cfF 隔离, 免得污染 cfZ 的缩放状态。
                         using (var cfF = new LatencyCalibrationForm(lanes, 5, delegate { }))
                         {
                             cfF.Show();
@@ -701,30 +701,32 @@ namespace StereoSplitter
                             int lvPaintEnter = lvF != null ? RefInt(lvF, "PaintCount") : -1;
                             int logPaintEnter = txtF != null ? RefInt(txtF, "PaintCount") : -1;
                             // 快速连续缩放 12 步 (无 sleep, 模拟拖动边框逐帧) —— 尺寸每步都变,
-                            // 冻结前应产生 ~12 次原生 WM_PAINT (闪烁源), 冻结后应为 0。
+                            // 每帧必须真的重绘 (实时渲染); 合成双缓冲负责消除闪烁。
                             Size szF0 = cfF.ClientSize;
                             for (int i = 1; i <= 12; i++)
                             {
                                 cfF.ClientSize = new Size(szF0.Width + i * 4, szF0.Height + i * 3);
                                 Application.DoEvents();
                             }
-                            int lvPaintFrozen = lvF != null ? RefInt(lvF, "PaintCount") : -1;
-                            int logPaintFrozen = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            int lvPaintLive = lvF != null ? RefInt(lvF, "PaintCount") : -1;
+                            int logPaintLive = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            bool compLive = Property(cfF, "ResizeComposited");
                             SendMessage(cfF.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // EXIT
                             for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
                             int lvPaintAfter = lvF != null ? RefInt(lvF, "PaintCount") : -1;
                             int logPaintAfter = txtF != null ? RefInt(txtF, "PaintCount") : -1;
-                            int lvFrozenDelta = lvPaintFrozen - lvPaintEnter;
-                            int logFrozenDelta = logPaintFrozen - logPaintEnter;
-                            int lvThawDelta = lvPaintAfter - lvPaintFrozen;
-                            int logThawDelta = logPaintAfter - logPaintFrozen;
-                            // 冻结期 ≤2 (枚举/首帧余量), 解冻后 ≥1 (一次性重绘真正发生)
-                            bool freezeOk = txtF != null && lvF != null
-                                && lvFrozenDelta <= 2 && logFrozenDelta <= 2
-                                && lvThawDelta >= 1 && logThawDelta >= 1;
-                            Console.Out.WriteLine("CALIB-FREEZE frozen lv=" + lvFrozenDelta + "/log=" + logFrozenDelta
-                                + " thaw lv=" + lvThawDelta + "/log=" + logThawDelta
-                                + " verdict=" + (freezeOk ? "OK" : "FAIL<<<"));
+                            int lvLiveDelta = lvPaintLive - lvPaintEnter;
+                            int logLiveDelta = logPaintLive - logPaintEnter;
+                            int lvAfterDelta = lvPaintAfter - lvPaintLive;
+                            int logAfterDelta = logPaintAfter - logPaintLive;
+                            // 实时渲染: 缩放期两控件都必须多次 WM_PAINT (>0); 合成常开。
+                            // 批133 冻结方案会读到 0, 这条断言直接挡住回退。
+                            bool realtimeOk = txtF != null && lvF != null && compLive
+                                && lvLiveDelta >= 2 && logLiveDelta >= 2;
+                            Console.Out.WriteLine("CALIB-REALTIME live lv=" + lvLiveDelta + "/log=" + logLiveDelta
+                                + " after lv=" + lvAfterDelta + "/log=" + logAfterDelta
+                                + " comp=" + compLive
+                                + " verdict=" + (realtimeOk ? "OK" : "FAIL<<<"));
                             cfF.Close();
                             // 批133: cfF 抢了前台, 后续真实鼠标拖拽针对 cf —— 必须把焦点还回去
                             cf.Activate();
@@ -1447,16 +1449,16 @@ namespace StereoSplitter
                         g.CopyFromScreen(dlg.Location, Point.Empty, dlg.Size);
                     bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
                 }
-                // 批131: 添加设备窗缩放防闪 (与其他两个自绘窗口同款)。
+                // 批131/134: 添加设备窗合成双缓冲创建时常开, 缩放期实时渲染。
                 SendMessage(dlg.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero);
                 for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                 bool dlgOn = Property(dlg, "ResizeComposited");
                 SendMessage(dlg.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero);
                 for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                bool dlgOff = !Property(dlg, "ResizeComposited");
-                Console.Out.WriteLine("ADDDLG-ANTIFLICK comp " + dlgOn + "->" + dlgOff
+                bool dlgStillOn = Property(dlg, "ResizeComposited");
+                Console.Out.WriteLine("ADDDLG-ANTIFLICK comp " + dlgOn + "->" + dlgStillOn
                     + " begin/end=" + RefInt(dlg, "resizeGuardBegins") + "/" + RefInt(dlg, "resizeGuardEnds")
-                    + " verdict=" + (dlgOn && dlgOff ? "OK" : "FAIL<<<"));
+                    + " verdict=" + (dlgOn && dlgStillOn ? "OK" : "FAIL<<<"));
                 dlg.Close();
                 Console.Out.WriteLine("ADDDLG rendered -> " + file);
                 return;
@@ -3251,8 +3253,8 @@ namespace StereoSplitter
                     shotL("dragged");
                 }
 
-                // 批133: 主窗口快速缩放防闪 —— 同校准窗, ENTER 冻结子控件树期间主窗口
-                // 日志 TextBox 的 WM_PAINT 不该涨; EXIT 解冻后一次性重绘。
+                // 批134: 主窗口同样要求实时渲染 —— 快速缩放期间日志 WM_PAINT 持续发生,
+                // 合成位常开; 批133 的冻结方案会让这里读到 0。
                 if (lt != null)
                 {
                     int p0 = RefInt(lt, "PaintCount");
@@ -3265,14 +3267,16 @@ namespace StereoSplitter
                         mf.ClientSize = new Size(szM0.Width + i * 4, szM0.Height + i * 3);
                         Application.DoEvents();
                     }
-                    int pFrozen = RefInt(lt, "PaintCount");
+                    int pLive = RefInt(lt, "PaintCount");
+                    bool mfCompLive = Property(mf, "ResizeComposited");
                     SendMessage(mf.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // EXIT
                     for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
                     int pAfter = RefInt(lt, "PaintCount");
-                    int frozenD = pFrozen - pEnter, thawD = pAfter - pFrozen;
-                    bool mfFreezeOk = frozenD <= 2 && thawD >= 1;
-                    Console.Out.WriteLine("LOGSHELL-FREEZE frozen=" + frozenD + " thaw=" + thawD
-                        + " verdict=" + (mfFreezeOk ? "OK" : "FAIL<<<"));
+                    int liveD = pLive - pEnter, afterD = pAfter - pLive;
+                    bool mfRealtimeOk = liveD >= 2 && mfCompLive;
+                    Console.Out.WriteLine("LOGSHELL-REALTIME live=" + liveD + " after=" + afterD
+                        + " comp=" + mfCompLive
+                        + " verdict=" + (mfRealtimeOk ? "OK" : "FAIL<<<"));
                 }
 
                 mf.Close();
@@ -4088,19 +4092,18 @@ namespace StereoSplitter
                 }
                 else Console.Out.WriteLine("CARDSHELL-DRAG skip (没找到滑块 —— 内容不足一屏?)");
 
-                // 批131: 主窗口缩放防闪 (输出卡片滚动条/日志同属这棵子树) —— 发 ENTER/EXIT
-                // SIZEMOVE 验证整窗合成开关 + 诊断计数。
+                // 批131/134: 主窗口合成常开 (输出卡片滚动条/日志同属这棵子树), 实时渲染。
                 SendMessage(mf.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero);
                 for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                 bool mfOn = Property(mf, "ResizeComposited");
                 int mfBeg = RefInt(mf, "resizeGuardBegins");
                 SendMessage(mf.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero);
                 for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                bool mfOff = !(bool)Property(mf, "ResizeComposited");
+                bool mfStillOn = Property(mf, "ResizeComposited");
                 int mfEnd = RefInt(mf, "resizeGuardEnds");
-                Console.Out.WriteLine("CARDSHELL-ANTIFLICK comp " + mfOn + "->" + mfOff
+                Console.Out.WriteLine("CARDSHELL-ANTIFLICK comp " + mfOn + "->" + mfStillOn
                     + " begin/end=" + mfBeg + "/" + mfEnd
-                    + " verdict=" + (mfOn && mfOff && mfBeg >= 1 && mfEnd >= 1 ? "OK" : "FAIL<<<"));
+                    + " verdict=" + (mfOn && mfStillOn && mfBeg >= 1 && mfEnd >= 1 ? "OK" : "FAIL<<<"));
                 mf.Close();
                 return;
             }

@@ -1516,6 +1516,9 @@ namespace StereoSplitter
                 // 边缘缩放), 必须留着; CAPTION 则会让系统在最大化时**多减一条标题栏高度** ——
                 // 实测客户区比工作区矮 29px。标题栏由我们自己画, 不需要系统那一位。
                 cp.Style |= WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+                // 批134: 创建时开合成双缓冲 —— 缩放时日志/列表/滑条仍逐帧实时重绘,
+                // 只是整窗合成后一次上屏; 替代批133 的 WM_SETREDRAW 冻结 (已撤销)。
+                cp.ExStyle |= ResizeFlickerGuard.WS_EX_COMPOSITED;
                 return cp;
             }
         }
@@ -1572,8 +1575,7 @@ namespace StereoSplitter
             {
                 watchRestoreTicks = -1;     // 用户手动拖动/缩放开始: 关观察窗
                 resizeDepth++;
-                ResizeFlickerGuard.Begin(Handle);   // 批131: 整窗合成绘制防缩放闪帧
-                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结子控件树
+                ResizeFlickerGuard.Begin(Handle);   // 批131/134: 合成常开, 仅计数
                 resizeGuardBegins++;
             }
             bool exitResize = m.Msg == 0x0232 /* WM_EXITSIZEMOVE */;
@@ -1612,11 +1614,9 @@ namespace StereoSplitter
 
             base.WndProc(ref m);
 
-            // 批131: EXIT 的合成位必须在 base 之后清 —— WinForms 处理 EXIT 时会重读/恢复
-            // ExStyle, 先清会被盖回 (探针实测 comp True->True)。
-            // 批132: 再推迟到 BeginInvoke 队尾 —— 本轮 WM_SIZE 派发的布局回调
-            // (Recalc/FitCardWidths/FireSettled) 都在队列里, 同步 End 会让它们随后在
-            // 无合成保护下重绘, 松手瞬间闪一帧。depth>0 = 又进了新一轮缩放, 不撤。
+            // 批131/134: EXIT 后补一次整窗重画, 排在 WM_SIZE 派发的布局回调之后
+            // (Recalc/FitCardWidths/FireSettled 都是 BeginInvoke)。合成位创建时常开,
+            // 不再撤销; 子控件也不再被 WM_SETREDRAW 冻结, 全程实时渲染。
             if (exitResize && IsHandleCreated)
             {
                 BeginInvoke((Action)(() =>
@@ -1624,8 +1624,8 @@ namespace StereoSplitter
                     try
                     {
                         if (IsDisposed || resizeDepth > 0) return;
-                        ResizeFlickerGuard.FreezeChildren(Handle, true);   // 批133: 解冻, 一次性重绘
-                        if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
+                        ResizeFlickerGuard.End(Handle);
+                        Invalidate(true);
                     }
                     catch { }
                 }));

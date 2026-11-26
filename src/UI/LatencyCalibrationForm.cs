@@ -391,6 +391,9 @@ namespace StereoSplitter
                 // 与主窗口同一手法: 保留 THICKFRAME 让 DWM 给圆角/边框几何, 但客户区盖满整窗,
                 // 那条框由 DWM 按指定颜色画, 系统标题栏一律不画 (下面拦 NC 消息)。
                 cp.Style |= WS_THICKFRAME | WS_SYSMENU;
+                // 批134: 创建时开合成双缓冲 —— 子控件逐帧实时绘制, 但整窗合成一帧再上屏。
+                // 运行时 SetWindowLong 置位不会让 DWM 重建合成管线 (批131 的教训)。
+                cp.ExStyle |= ResizeFlickerGuard.WS_EX_COMPOSITED;
                 return cp;
             }
         }
@@ -403,12 +406,11 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
-            // 批131: 缩放拖边期间整窗合成绘制, 消除列表/日志/滑条逐个重绘的闪帧。
+            // 批131/134: 整窗合成双缓冲在创建时常开, 缩放期间内容仍逐帧实时重绘。
             if (m.Msg == 0x0231 /* WM_ENTERSIZEMOVE */)
             {
                 resizeDepth++;
                 ResizeFlickerGuard.Begin(Handle);
-                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结整棵子控件树
                 resizeGuardBegins++;
                 resizeBeginAfter = ResizeFlickerGuard.IsComposited(Handle);
                 base.WndProc(ref m);
@@ -417,23 +419,19 @@ namespace StereoSplitter
             if (m.Msg == 0x0232 /* WM_EXITSIZEMOVE */)
             {
                 resizeGuardEnds++;
-                // 必须放在 base 之后: WinForms 处理 EXIT 时会重读/恢复 ExStyle, 先清会被盖回。
+                // 先让 WinForms 自己处理 EXIT, 再排收尾重刷 (批131 的次序教训)。
                 base.WndProc(ref m);
                 if (resizeDepth > 0) resizeDepth--;
-                // 批132: 合成撤销**排队到本轮 WM_SIZE 派发的布局回调之后** —— Recalc/
-                // FitCardWidths/FireSettled 都是 BeginInvoke, 快速缩放时堆积, 若同步 End
-                // 撤掉合成, 它们随后在无合成保护下重绘 = 松手瞬间仍闪一帧。 BeginInvoke
-                // FIFO 保证本回调排在它们之后; depth>0 表示又进了新一轮缩放, 不撤。
+                // 批132/134: 收尾重刷排队到本轮 WM_SIZE 派发的布局回调之后 (Recalc/
+                // FitCardWidths/FireSettled 都是 BeginInvoke)。合成位常开, 不再撤销,
+                // 也不冻结子控件 —— 松手后仍是逐帧实时渲染, 只补一次整窗重画。
                 if (IsHandleCreated) BeginInvoke((Action)(() =>
                 {
                     try
                     {
-                        if (IsDisposed) return;
-                        // 批133: 先解冻子控件树, 再整窗一次性重绘 —— 缩放期攒下的所有
-                        // 布局变化在这一帧统一上屏。depth>0 = 又进新一轮缩放, 保持冻结。
-                        if (resizeDepth > 0) return;
-                        ResizeFlickerGuard.FreezeChildren(Handle, true);
-                        if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
+                        if (IsDisposed || resizeDepth > 0) return;
+                        ResizeFlickerGuard.End(Handle);
+                        Invalidate(true);
                         resizeEndAfter = ResizeFlickerGuard.IsComposited(Handle);
                     }
                     catch { }

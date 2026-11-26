@@ -230,6 +230,8 @@ namespace StereoSplitter
                 // 与主窗口同一手法: 保留 THICKFRAME 让 DWM 给圆角/边框几何, 但客户区盖满整窗,
                 // 那条框由 DWM 按指定颜色画, 系统标题栏一律不画 (下面拦 NC 消息)。
                 cp.Style |= WS_THICKFRAME | WS_SYSMENU;
+                // 批134: 创建时开合成双缓冲 (逐帧实时渲染), 不靠运行时改 ExStyle。
+                cp.ExStyle |= ResizeFlickerGuard.WS_EX_COMPOSITED;
                 return cp;
             }
         }
@@ -241,13 +243,12 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
-            // 批131: 拖边缩放期间整窗合成绘制, 与其他两个自绘窗口一致。
+            // 批131/134: 合成双缓冲创建时常开, 缩放期间子控件逐帧实时绘制。
             bool enterResize = m.Msg == 0x0231, exitResize = m.Msg == 0x0232;
             if (enterResize)
             {
                 resizeDepth++;
                 ResizeFlickerGuard.Begin(Handle);
-                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结子控件树
                 resizeGuardBegins++;
             }
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
@@ -267,9 +268,7 @@ namespace StereoSplitter
                 return;
             }
             base.WndProc(ref m);
-            // 批131: EXIT 的合成位必须在 base 之后清 (WinForms 会重读/恢复 ExStyle)。
-            // 批132: 推迟到 BeginInvoke 队尾, 让本轮布局回调先在合成保护下跑完; depth>0
-            // 表示又进新一轮缩放, 别撤。三窗口一致。
+            // 批132/134: 收尾重刷排在布局回调之后; 合成位常开, 不撤销也不冻结。
             if (exitResize)
             {
                 resizeGuardEnds++;
@@ -279,8 +278,8 @@ namespace StereoSplitter
                     try
                     {
                         if (IsDisposed || resizeDepth > 0) return;
-                        ResizeFlickerGuard.FreezeChildren(Handle, true);   // 批133: 解冻, 一次性重绘
-                        if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
+                        ResizeFlickerGuard.End(Handle);
+                        Invalidate(true);
                     }
                     catch { }
                 }));

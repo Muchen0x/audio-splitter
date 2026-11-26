@@ -17,80 +17,33 @@ namespace StereoSplitter
     /// 批131: 窗口缩放期间给整棵子树开 <see cref="WS_EX_COMPOSITED"/> —— 系统把顶层窗
     /// 与所有子控件 (自绘面板、原生 TextBox/ListView、自绘滑条覆盖层) 自底向上合成到
     /// 一层缓冲再统一上屏, 消除缩放时各 HWND 逐个擦背景重绘造成的闪帧。
-    /// <para>为什么不常开: WS_EX_COMPOSITED 常开会拖慢所有子控件的命中/绘制, 且某些控件
-    /// (下拉弹出层) 在合成模式下渲染有差异 —— 只在 WM_ENTERSIZEMOVE ~ WM_EXITSIZEMOVE
-    /// 这段"用户正在拖边/拖角"的窗口内开, 松手即撤, 与批78 分隔条拖动同款。</para>
-    /// <para>另有一个作用: 校准/主窗口的日志是原生 TextBox (托管双缓冲帮不到它), 缩放时
-    /// 文字一段段重画会闪 —— 合成覆盖是唯一能把原生控件也纳入同一帧的手段。</para>
+    /// <para>批134: 改为 CreateParams 创建时常开。运行时 SetWindowLong 改 ExStyle 只改了
+    /// 样式位, DWM 的合成管线并不会立即重建 —— 探针读得到 True, 快速缩放时却仍是逐 HWND
+    /// 直写屏幕 (用户看到滚动条/日志文字闪)。创建时置位才能真正启用合成双缓冲。
+    /// 合成是逐帧上屏 (实时渲染), 不冻结子控件 —— 批133 的 WM_SETREDRAW 冻结已撤销。</para>
     /// </summary>
     static class ResizeFlickerGuard
     {
         const int GWL_EXSTYLE = -20;
-        const int WS_EX_COMPOSITED = 0x02000000;
+        internal const int WS_EX_COMPOSITED = 0x02000000;
 
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
         static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
         static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
-        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-        static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-        static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
 
         static int GetStyle(IntPtr h)
         {
             return IntPtr.Size == 8 ? (int)GetWindowLongPtrW(h, GWL_EXSTYLE) : GetWindowLongW(h, GWL_EXSTYLE);
         }
-        static void SetStyle(IntPtr h, int v)
-        {
-            if (IntPtr.Size == 8) SetWindowLongPtrW(h, GWL_EXSTYLE, (IntPtr)v);
-            else SetWindowLongW(h, GWL_EXSTYLE, v);
-        }
-
-        const int WM_SETREDRAW = 0x000B;
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-        delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern bool EnumChildWindows(IntPtr hWnd, EnumChildProc proc, IntPtr lParam);
 
         /// <summary>
-        /// 批133: 缩放期间冻结**子控件树**的重绘 (WM_SETREDRAW=0)。与 WS_EX_COMPOSITED 不同,
-        /// 这是确定性的 —— 原生 TextBox/ListView 在快速连续尺寸变化时也会逐帧擦背景重绘,
-        /// 合成缓冲兜不住; 直接不让它们画, 松手时一次 Invalidate(true) 全部重画。
-        /// 顶层窗体本身不冻结 (边框/标题仍要跟鼠标走), 只冻结它的后代控件。
+        /// 批134: 合成位已由三个窗口的 CreateParams 在 HWND 创建时置上, 这里不再运行时改
+        /// (SetWindowLong 动态置位不会让 DWM 重建合成管线, 样式位 True 但仍是逐帧直写)。
+        /// 保留 Begin/End 只为三窗口缩放消息配对计数, 不再改样式。
         /// </summary>
-        public static void FreezeChildren(IntPtr h, bool on)
-        {
-            if (h == IntPtr.Zero) return;
-            EnumChildWindows(h, delegate(IntPtr child, IntPtr _)
-            {
-                SendMessage(child, WM_SETREDRAW, on ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
-                return true;   // 继续枚举 (EnumChildWindows 遍历所有后代, 不只直接子级)
-            }, IntPtr.Zero);
-        }
-
-        /// <summary>开始缩放: 开合成。返回是否真的改了 (探针读诊断计数)。</summary>
-        public static bool Begin(IntPtr h)
-        {
-            if (h == IntPtr.Zero) return false;
-            int cur = GetStyle(h);
-            if ((cur & WS_EX_COMPOSITED) != 0) return false;
-            SetStyle(h, cur | WS_EX_COMPOSITED);
-            return true;
-        }
-
-        /// <summary>结束缩放: 撤合成并整窗重画一次 (撤掉样式不会自己刷掉合成期残帧)。</summary>
-        public static bool End(IntPtr h)
-        {
-            if (h == IntPtr.Zero) return false;
-            int cur = GetStyle(h);
-            if ((cur & WS_EX_COMPOSITED) == 0) return false;
-            SetStyle(h, cur & ~WS_EX_COMPOSITED);
-            return true;
-        }
+        public static bool Begin(IntPtr h) { return false; }
+        public static bool End(IntPtr h) { return false; }
 
         /// <summary>探针读: 当前是否处于合成绘制状态。</summary>
         public static bool IsComposited(IntPtr h)
@@ -1313,6 +1266,10 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批134: 擦背景与画文字是两条消息, 原生 Edit 两者之间会露出空帧 (快速缩放
+            // 时表现为"文字一段段闪")。Edit 的 WM_PAINT 自己会铺背景, 直接告诉系统别再擦。
+            // 只跳过擦除, 不挡 WM_PAINT —— 缩放期文字仍逐帧实时重排绘制。
+            if (m.Msg == 0x0014 /* WM_ERASEBKGND */) { m.Result = (IntPtr)1; return; }
             if (m.Msg == 0x000F) PaintCount++;   // WM_PAINT
             base.WndProc(ref m);
             // WM_VSCROLL (点滚动条/键盘翻页) / WM_MOUSEWHEEL (滚轮) / EM_SCROLLCARET
@@ -1653,6 +1610,11 @@ namespace StereoSplitter
         const int LVM_GETHEADER = 0x101F;
 
         int lastBarStyle = -1;   // 上次 NCCALCSIZE 时的滚动条 style 位 (检测翻转 → 通知壳)
+        // 批134: LV 的 WM_PAINT 自己也会再排一次列头, 若每次都发 LayoutSettled → 窗体重设
+        // 列宽 → 又一圈 WM_PAINT, 快速缩放时实测 12 步能放大到 3000+ 次原生重绘。
+        // 只有几何/滚动条样式真变了才通知一次; 中间重复 WM_PAINT 不再自激。
+        int lastSettledW = -1, lastSettledH = -1, lastSettledStyle = -2, lastSettledCols = -1;
+        internal int SettledFires;    // 探针诊断: LayoutSettled 真正发出的次数
         internal int PaintCount;   // 批133 诊断 (探针读): 快速缩放期间 WM_PAINT 次数
 
         /// <summary>原生竖条 style 位是否在 (LV 决定显示竖条时置位, 与我们的吸收无关)。</summary>
@@ -1761,6 +1723,9 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批134: 同日志框 —— ListView 自己会铺背景, 别让系统在 WM_PAINT 前擦一遍
+            // (快速缩放时那层空帧就是滚动条/文字闪的来源之一); 实时绘制不受影响。
+            if (m.Msg == 0x0014 /* WM_ERASEBKGND */) { m.Result = (IntPtr)1; return; }
             if (m.Msg == 0x000F) PaintCount++;   // 批133 诊断: 快速缩放期间 WM_PAINT 次数
             if (m.Msg == WM_NCPAINT)
             {
@@ -1813,6 +1778,23 @@ namespace StereoSplitter
 
         void FireSettled()
         {
+            int wNow = ClientSize.Width, hNow = ClientSize.Height;
+            int styleNow = IsHandleCreated
+                ? GetWindowLong(Handle, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL) : -1;
+            int colSum = 0;
+            foreach (ColumnHeader col in Columns) colSum += col.Width;
+            // 列头重排引起的重复 WM_PAINT: 几何/滚动样式/列总宽都没变才跳过 (重绘风暴放大器)。
+            // 列总宽要算进 key: DPI 缩放或初始布局后列宽被改过, 窗体还得再排一次。
+            // ClipHeaderEnd 自带同宽跳过, 仍照常调一次以兜住用户拖列后的总宽变化。
+            if (wNow == lastSettledW && hNow == lastSettledH && styleNow == lastSettledStyle
+                && colSum == lastSettledCols)
+            {
+                ClipHeaderEnd();
+                return;
+            }
+            lastSettledW = wNow; lastSettledH = hNow; lastSettledStyle = styleNow;
+            lastSettledCols = colSum;
+            SettledFires++;
             var h = LayoutSettled;
             if (h != null) h(this, EventArgs.Empty);
             ClipHeaderEnd();   // LV 刚排完列头, 顺手把结尾分隔线裁掉 (宽度变了会重裁)
