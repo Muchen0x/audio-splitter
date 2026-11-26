@@ -995,7 +995,7 @@ namespace StereoSplitter
         /// <para>这里刻意不画投影 (用户要求): 窗口 Region 就是圆角, 任何"往外一层"的阴影
         /// 都落在裁剪区外、根本看不见。</para>
         /// </summary>
-        internal sealed class PopupRenderer : ToolStripProfessionalRenderer
+        internal class PopupRenderer : ToolStripProfessionalRenderer
         {
             /// <summary>超采样倍率。4 倍已经能把 45° 处的覆盖率差压到看不见, 再高只是变慢。</summary>
             const int Ss = 4;

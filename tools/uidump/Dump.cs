@@ -411,6 +411,18 @@ namespace StereoSplitter
                                 sbi.Append(" [").Append(it2.Bounds.X).Append(',').Append(it2.Bounds.Y)
                                    .Append(' ').Append(it2.Width).Append('x').Append(it2.Height).Append(']');
                             Console.Out.WriteLine(sbi.ToString());
+                            ToolStripItem it0 = pm.Items[Math.Min(bIdx0, pm.Items.Count - 1)];
+                            Padding sp = it0.Padding;
+                            int sPad = Dpi.S(8), sBarX = Dpi.S(2), sBarW = Dpi.S(3), sBarH = Dpi.S(16);
+                            bool padEven = sp.Left == sPad && sp.Top == sPad
+                                && sp.Right == sPad && sp.Bottom == sPad;
+                            int sGap = sPad - sBarX - sBarW;
+                            Console.Out.WriteLine("PROFILESEL pad=" + sp.Left + "/" + sp.Top + "/"
+                                + sp.Right + "/" + sp.Bottom + " itemH=" + it0.Height
+                                + " curIdx=" + bIdx0 + " textX=" + sPad + " barX=" + sBarX + " barW=" + sBarW
+                                + " barH=" + sBarH + " gap=" + sGap
+                                + " verdict=" + (padEven && sGap > 0 && sBarH < it0.Height
+                                    ? "OK" : "FAIL<<<"));
                             Point hoverPt = pm.PointToScreen(new Point(ib.X + ib.Width / 2, ib.Y + ib.Height / 2));
                             Point oldCur2 = Cursor.Position;
                             Cursor.Position = hoverPt;
@@ -420,6 +432,15 @@ namespace StereoSplitter
                                 using (var g = Graphics.FromImage(bmp))
                                     g.CopyFromScreen(fy.PointToScreen(Point.Empty), Point.Empty, bmp.Size);
                                 bmp.Save("profilemenu-live.png", System.Drawing.Imaging.ImageFormat.Png);
+                                Point shotOrigin = fy.PointToScreen(Point.Empty);
+                                Point pmOrigin = pm.PointToScreen(Point.Empty);
+                                Color barPixel = bmp.GetPixel(
+                                    pmOrigin.X - shotOrigin.X + sBarX + sBarW / 2,
+                                    pmOrigin.Y - shotOrigin.Y + it0.Bounds.Top + it0.Height / 2);
+                                bool barBlue = barPixel.B > 140 && barPixel.B - barPixel.R > 60
+                                    && barPixel.B - barPixel.G > 30;
+                                Console.Out.WriteLine("PROFILEBAR pixel=" + barPixel
+                                    + " verdict=" + (barBlue ? "OK" : "FAIL<<<"));
                             }
                             Console.Out.WriteLine("PROFILEMENU-SHOT -> profilemenu-live.png  cursor@" + hoverPt);
                             Cursor.Position = oldCur2;

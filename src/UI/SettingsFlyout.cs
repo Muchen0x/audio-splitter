@@ -208,7 +208,7 @@ namespace StereoSplitter
             foreach (Borrowed b in borrowed) if (b.C == c) b.Refresh();
         }
 
-        /// <summary>点"缓冲档位"行: 弹档位子菜单 (白底圆角, 当前档打勾)。
+        /// <summary>点"缓冲档位"行: 弹档位子菜单 (白底圆角, 当前档左侧蓝条)。
         /// <para>第二次点同一行 = "只收子菜单, 父弹层留着" (用户指定): 子菜单的非点选收起
         /// (鼠标按下点在外面) 会先于本次 Click 到达 —— 若点落在本弹层上, 记一个短闸,
         /// 让紧跟的这次行点击不重开; 若点落在弹层外面, 父层才跟着一起收。</para></summary>
@@ -403,7 +403,7 @@ namespace StereoSplitter
     }
 
     /// <summary>
-    /// "更多"弹层里的缓冲档位子菜单: 白底圆角 + 勾选标记, 与规格下拉同一套观感。
+    /// "更多"弹层里的缓冲档位子菜单: 白底圆角 + 左侧蓝条标记当前档 (用户给的直条样式)。
     /// 选项文本直接取缓冲档位下拉的 Items (含"总预估xxms"提示), 点选后由回调写回下拉。
     /// </summary>
     internal sealed class ProfileMenu : ToolStripDropDown
@@ -416,33 +416,23 @@ namespace StereoSplitter
             BackColor = Color.White;
             GripStyle = ToolStripGripStyle.Hidden;
             Padding = Padding.Empty;
-            Renderer = new ComboPopup.PopupRenderer();
+            Renderer = new ProfileMenuRenderer();
 
             int cur = cmb.SelectedIndex;
             for (int i = 0; i < cmb.Items.Count; i++)
             {
                 int idx = i;
-                var it = new ToolStripMenuItem(cmb.ItemTextAt(idx))
+                var it = new ProfileItem(cmb.ItemTextAt(idx), font)
                 {
-                    Checked = idx == cur,
-                    Font = font,
-                    BackColor = Color.White
+                    IsCurrent = idx == cur
                 };
                 it.Click += (s, e) => { if (pick != null) pick(idx); Close(); };
-                // 当前档的标记: PopupRenderer 不画勾, 给当前项挂一个左侧勾选图标 ——
-                // 只要有一项带 Image, 整个下拉就会留出统一的图标栏, 对勾不会再压到文字。
-                if (idx == cur)
-                {
-                    it.Image = MakeCheckGlyph();
-                    it.ImageScaling = ToolStripItemImageScaling.None;
-                }
                 Items.Add(it);
             }
-            // 宽度交给 AutoSize (有图标栏时 ToolStrip 自己会留), 只保证不小于最小宽
+            // 没有图标栏: PreferredSize 就是"最长文字 + 四边一致留白", 不再为勾选标记让位
             Size = new Size(Math.Max(PreferredSize.Width, Dpi.S(160)), PreferredSize.Height);
 
-            // 项拉通到弹层全宽: 否则每条只占自己的内容宽 (150/187/194/…), 悬停垫裹不到
-            // 整行, 与"更多"弹层的整行菜单行观感不一致 (用户要求两处悬停效果一样)
+            // 项拉通到弹层全宽: 悬停垫仍覆盖整行, 与"更多"弹层的菜单行观感一致
             foreach (ToolStripItem it in Items)
             {
                 int h = it.Height;
@@ -451,24 +441,66 @@ namespace StereoSplitter
             }
         }
 
-        /// <summary>勾选标记图标: 18×18 白底上画一支蓝对勾 (与启动钮/开关同一支蓝)。</summary>
-        static Bitmap MakeCheckGlyph()
+        /// <summary>
+        /// 档位项: 四边留白一致 (Dpi.S(8)), 文字起点由 Padding 决定, 与是否当前档无关。
+        /// 不用 ToolStripMenuItem.Checked —— 那会预留系统勾选栏, 把文字整体推右。
+        /// </summary>
+        sealed class ProfileItem : ToolStripMenuItem
         {
-            var bmp = new Bitmap(Dpi.S(18), Dpi.S(18));
-            using (Graphics g = Graphics.FromImage(bmp))
-            using (var p = new Pen(Color.FromArgb(26, 116, 192), Dpi.F(1.8f))
-            { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            internal bool IsCurrent;
+            internal ProfileItem(string text, Font font) : base(text)
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                float s = Dpi.S(18);
-                g.DrawLines(p, new[]
-                {
-                    new PointF(s * 0.24f, s * 0.52f),
-                    new PointF(s * 0.42f, s * 0.70f),
-                    new PointF(s * 0.78f, s * 0.28f)
-                });
+                Font = font;
+                BackColor = Color.White;
+                Padding = new Padding(Dpi.S(8));
             }
-            return bmp;
+        }
+
+        sealed class ProfileMenuRenderer : ComboPopup.PopupRenderer
+        {
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) { }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                ToolStripItem it = e.Item;
+                if (it == null) return;
+                Color fore = it.Enabled ? it.ForeColor : SystemColors.GrayText;
+                // 不用 ContentRectangle: ToolStrip 的菜单项会把勾选栏算进去 (实测 X=-8、
+                // 宽还比项宽), 文字会顶到蓝条上。按自己的均匀 Padding 摆文字, 起点与当前档无关。
+                int pad = Dpi.S(8);
+                Rectangle textRect = new Rectangle(pad, 0, Math.Max(1, it.Width - pad * 2), it.Height);
+                TextRenderer.DrawText(e.Graphics, it.Text ?? "", it.Font ?? e.TextFont,
+                    textRect, fore,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                ToolStripItem it = e.Item;
+                if (it == null) return;
+                ProfileItem pi = it as ProfileItem;
+
+                // 当前档: 只有左侧蓝条, 不套灰底 (目标样式里的选中态就是白底 + 蓝条)。
+                // 蓝条完全落在左留白内部, 文字起点不动 —— 标记不计入留白宽度。
+                if (pi != null && pi.IsCurrent)
+                {
+                    float bw = Dpi.F(3f), bh = Dpi.F(16f);
+                    float bx = Dpi.F(2f), by = (it.Height - bh) / 2f;
+                    using (var path = UiDraw.RoundRect(new RectangleF(bx, by, bw, bh), bw / 2f))
+                    using (var brush = new SolidBrush(Color.FromArgb(26, 116, 192)))
+                        e.Graphics.FillPath(brush, path);
+                    return;
+                }
+                if (!it.Selected) return;
+
+                float pad = Dpi.S(2);
+                float radius = Math.Min(6f * it.Height / 34f, (it.Height - pad * 2) / 2f);
+                using (var path = UiDraw.RoundRect(
+                    new RectangleF(pad, pad, it.Width - pad * 2, it.Height - pad * 2), radius))
+                using (var brush = new SolidBrush(RoundedCombo.RowHover))
+                    e.Graphics.FillPath(brush, path);
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -487,14 +519,6 @@ namespace StereoSplitter
         {
             base.OnSizeChanged(e);
             FlyoutChrome.RoundRegion(this);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            base.Dispose(disposing);
-            if (!disposing) return;
-            foreach (ToolStripItem it in Items)
-                if (it.Image != null) { it.Image.Dispose(); it.Image = null; }
         }
     }
 
