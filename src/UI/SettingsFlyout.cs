@@ -61,9 +61,12 @@ namespace StereoSplitter
         // 盖住圆角弧线内侧 (弧线在 y=2 处已内缩到 x=w-4), 放大看是弧线中间断了一截白缝。
         // 批117: 四边留白统一 —— 原来左右 = PadX(7)+host(4) = 11 设计px、上下 = PadY(4)+host(4)
         // = 8 设计px, 不对称; PadX 收到 4 后四边都是 8, 宽度跟着再收 6 (256 → 250)。
-        const int DesignW = 250;
+        // 批136: 整体再缩小 —— 宽 250 → 224、行高 34 → 28 设计px (125% 下 322×232 → 290×195
+        // 物理px)。字体是 pt 不随布局缩放, 图标仍按 Dpi 系数画 (MenuRow.DesignRowH 同步 28),
+        // 所以行距/外框收紧而字与图标的物理尺寸不变。
+        const int DesignW = 224;
         const int PadX = 4;
-        const int RowH = 34;
+        const int RowH = 28;
         const int PadY = 4;
         static readonly int DesignH = PadY + 5 * RowH + PadY;
 
@@ -141,7 +144,7 @@ namespace StereoSplitter
                 null, () => IsChecked(chkTray), false, chkTray,
                 "开启后点关闭只隐藏窗口、分流继续; 双击托盘图标恢复。",
                 () => FlipCheck(chkTray));
-            NewRow(MenuRow.IconKind.Stopwatch, "延迟校准…",
+            NewRow(MenuRow.IconKind.Stopwatch, "延迟校准",
                 null, null, false, btnCalib,
                 "用麦克风实测各路声音到达耳朵的时间差并自动补齐, 适合有线 + 无线混用对不齐; 需要一支可用麦克风。",
                 () => RaiseClick(btnCalib));  // 原按钮 Click → OpenLatencyCalibration (运行中可点, 启动中行已被镜像置灰)
@@ -499,7 +502,9 @@ namespace StereoSplitter
     {
         internal enum IconKind { Mixer, Clock, MicSlash, Tray, Stopwatch }
 
-        const int DesignRowH = 34;
+        // 批136: 与 SettingsFlyout.RowH 同步 28 —— 面板仍整体乘 Dpi 系数, k 仍是缩放系数,
+        // 图标/开关的物理尺寸不变, 只是行距与外框收紧。
+        const int DesignRowH = 28;
         static readonly Color Ink = Color.FromArgb(70, 74, 82);           // 图标
         static readonly Color InkDisabled = Color.FromArgb(176, 180, 186);
         static readonly Color TitleC = Color.FromArgb(44, 44, 42);
