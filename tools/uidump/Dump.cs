@@ -684,6 +684,53 @@ namespace StereoSplitter
                         Console.Out.WriteLine("CALIB-HFLIP flips=" + flipN + " recalcs=" + recalcN
                             + " verdict=" + (hflipOk ? "OK" : "FAIL<<<"));
 
+                        // 批133: 快速缩放防闪 —— ENTER 冻结子控件树期间, 原生 TextBox/ListView
+                        // 的 WM_PAINT 计数必须几乎不涨 (WM_SETREDRAW=0 确定性抑制); EXIT 解冻
+                        // 后一次性重绘。用独立窗体 cfF 隔离, 免得污染 cfZ 的缩放状态。
+                        using (var cfF = new LatencyCalibrationForm(lanes, 5, delegate { }))
+                        {
+                            cfF.Show();
+                            for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                            var lvF = Field(cfF, "lv") as ScrollListView;
+                            var lgF = Field(cfF, "logShell") as Control;
+                            var txtF = lgF != null ? Field(lgF, "Inner") as TextBox : null;
+                            int lvPaint0 = lvF != null ? RefInt(lvF, "PaintCount") : -1;
+                            int logPaint0 = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            SendMessage(cfF.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // ENTER
+                            for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                            int lvPaintEnter = lvF != null ? RefInt(lvF, "PaintCount") : -1;
+                            int logPaintEnter = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            // 快速连续缩放 12 步 (无 sleep, 模拟拖动边框逐帧) —— 尺寸每步都变,
+                            // 冻结前应产生 ~12 次原生 WM_PAINT (闪烁源), 冻结后应为 0。
+                            Size szF0 = cfF.ClientSize;
+                            for (int i = 1; i <= 12; i++)
+                            {
+                                cfF.ClientSize = new Size(szF0.Width + i * 4, szF0.Height + i * 3);
+                                Application.DoEvents();
+                            }
+                            int lvPaintFrozen = lvF != null ? RefInt(lvF, "PaintCount") : -1;
+                            int logPaintFrozen = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            SendMessage(cfF.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // EXIT
+                            for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                            int lvPaintAfter = lvF != null ? RefInt(lvF, "PaintCount") : -1;
+                            int logPaintAfter = txtF != null ? RefInt(txtF, "PaintCount") : -1;
+                            int lvFrozenDelta = lvPaintFrozen - lvPaintEnter;
+                            int logFrozenDelta = logPaintFrozen - logPaintEnter;
+                            int lvThawDelta = lvPaintAfter - lvPaintFrozen;
+                            int logThawDelta = logPaintAfter - logPaintFrozen;
+                            // 冻结期 ≤2 (枚举/首帧余量), 解冻后 ≥1 (一次性重绘真正发生)
+                            bool freezeOk = txtF != null && lvF != null
+                                && lvFrozenDelta <= 2 && logFrozenDelta <= 2
+                                && lvThawDelta >= 1 && logThawDelta >= 1;
+                            Console.Out.WriteLine("CALIB-FREEZE frozen lv=" + lvFrozenDelta + "/log=" + logFrozenDelta
+                                + " thaw lv=" + lvThawDelta + "/log=" + logThawDelta
+                                + " verdict=" + (freezeOk ? "OK" : "FAIL<<<"));
+                            cfF.Close();
+                            // 批133: cfF 抢了前台, 后续真实鼠标拖拽针对 cf —— 必须把焦点还回去
+                            cf.Activate();
+                            for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                        }
+
                         Console.Out.WriteLine("CALIB-RESIZE hit=" + hL + "/" + hR + "/"+ hT + "/" + hB
                             + " list " + lsH0 + "->" + (lsZ != null ? lsZ.Height : -1)
                             + " log " + lgH0 + "->" + (lgZ != null ? lgZ.Height : -1)
@@ -3202,6 +3249,30 @@ namespace StereoSplitter
                         + " -> " + dragPos + " (期望显著增大) starts=" + RefInt(ls, "DragStarts")
                         + " moves=" + RefInt(ls, "DragMoves") + " (诊断: 按上滑块次数/拖拽发消息次数)");
                     shotL("dragged");
+                }
+
+                // 批133: 主窗口快速缩放防闪 —— 同校准窗, ENTER 冻结子控件树期间主窗口
+                // 日志 TextBox 的 WM_PAINT 不该涨; EXIT 解冻后一次性重绘。
+                if (lt != null)
+                {
+                    int p0 = RefInt(lt, "PaintCount");
+                    SendMessage(mf.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // ENTER
+                    for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                    int pEnter = RefInt(lt, "PaintCount");
+                    Size szM0 = mf.ClientSize;
+                    for (int i = 1; i <= 12; i++)
+                    {
+                        mf.ClientSize = new Size(szM0.Width + i * 4, szM0.Height + i * 3);
+                        Application.DoEvents();
+                    }
+                    int pFrozen = RefInt(lt, "PaintCount");
+                    SendMessage(mf.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // EXIT
+                    for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                    int pAfter = RefInt(lt, "PaintCount");
+                    int frozenD = pFrozen - pEnter, thawD = pAfter - pFrozen;
+                    bool mfFreezeOk = frozenD <= 2 && thawD >= 1;
+                    Console.Out.WriteLine("LOGSHELL-FREEZE frozen=" + frozenD + " thaw=" + thawD
+                        + " verdict=" + (mfFreezeOk ? "OK" : "FAIL<<<"));
                 }
 
                 mf.Close();

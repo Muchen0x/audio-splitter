@@ -1573,6 +1573,7 @@ namespace StereoSplitter
                 watchRestoreTicks = -1;     // 用户手动拖动/缩放开始: 关观察窗
                 resizeDepth++;
                 ResizeFlickerGuard.Begin(Handle);   // 批131: 整窗合成绘制防缩放闪帧
+                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结子控件树
                 resizeGuardBegins++;
             }
             bool exitResize = m.Msg == 0x0232 /* WM_EXITSIZEMOVE */;
@@ -1623,6 +1624,7 @@ namespace StereoSplitter
                     try
                     {
                         if (IsDisposed || resizeDepth > 0) return;
+                        ResizeFlickerGuard.FreezeChildren(Handle, true);   // 批133: 解冻, 一次性重绘
                         if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
                     }
                     catch { }

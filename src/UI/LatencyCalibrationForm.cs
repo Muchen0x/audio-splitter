@@ -408,6 +408,7 @@ namespace StereoSplitter
             {
                 resizeDepth++;
                 ResizeFlickerGuard.Begin(Handle);
+                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结整棵子控件树
                 resizeGuardBegins++;
                 resizeBeginAfter = ResizeFlickerGuard.IsComposited(Handle);
                 base.WndProc(ref m);
@@ -427,7 +428,11 @@ namespace StereoSplitter
                 {
                     try
                     {
-                        if (IsDisposed || resizeDepth > 0) return;
+                        if (IsDisposed) return;
+                        // 批133: 先解冻子控件树, 再整窗一次性重绘 —— 缩放期攒下的所有
+                        // 布局变化在这一帧统一上屏。depth>0 = 又进新一轮缩放, 保持冻结。
+                        if (resizeDepth > 0) return;
+                        ResizeFlickerGuard.FreezeChildren(Handle, true);
                         if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
                         resizeEndAfter = ResizeFlickerGuard.IsComposited(Handle);
                     }

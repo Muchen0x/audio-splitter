@@ -247,6 +247,7 @@ namespace StereoSplitter
             {
                 resizeDepth++;
                 ResizeFlickerGuard.Begin(Handle);
+                ResizeFlickerGuard.FreezeChildren(Handle, false);   // 批133: 冻结子控件树
                 resizeGuardBegins++;
             }
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
@@ -278,6 +279,7 @@ namespace StereoSplitter
                     try
                     {
                         if (IsDisposed || resizeDepth > 0) return;
+                        ResizeFlickerGuard.FreezeChildren(Handle, true);   // 批133: 解冻, 一次性重绘
                         if (ResizeFlickerGuard.End(Handle)) Invalidate(true);
                     }
                     catch { }

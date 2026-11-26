@@ -47,6 +47,31 @@ namespace StereoSplitter
             else SetWindowLongW(h, GWL_EXSTYLE, v);
         }
 
+        const int WM_SETREDRAW = 0x000B;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool EnumChildWindows(IntPtr hWnd, EnumChildProc proc, IntPtr lParam);
+
+        /// <summary>
+        /// 批133: 缩放期间冻结**子控件树**的重绘 (WM_SETREDRAW=0)。与 WS_EX_COMPOSITED 不同,
+        /// 这是确定性的 —— 原生 TextBox/ListView 在快速连续尺寸变化时也会逐帧擦背景重绘,
+        /// 合成缓冲兜不住; 直接不让它们画, 松手时一次 Invalidate(true) 全部重画。
+        /// 顶层窗体本身不冻结 (边框/标题仍要跟鼠标走), 只冻结它的后代控件。
+        /// </summary>
+        public static void FreezeChildren(IntPtr h, bool on)
+        {
+            if (h == IntPtr.Zero) return;
+            EnumChildWindows(h, delegate(IntPtr child, IntPtr _)
+            {
+                SendMessage(child, WM_SETREDRAW, on ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+                return true;   // 继续枚举 (EnumChildWindows 遍历所有后代, 不只直接子级)
+            }, IntPtr.Zero);
+        }
+
         /// <summary>开始缩放: 开合成。返回是否真的改了 (探针读诊断计数)。</summary>
         public static bool Begin(IntPtr h)
         {
@@ -1278,6 +1303,7 @@ namespace StereoSplitter
     class LogTextBox : TextBox
     {
         public event EventHandler ScrollChanged;
+        internal int PaintCount;    // 批133 诊断 (探针读): 快速缩放期间 WM_PAINT 次数
 
         void Raise()
         {
@@ -1287,6 +1313,7 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x000F) PaintCount++;   // WM_PAINT
             base.WndProc(ref m);
             // WM_VSCROLL (点滚动条/键盘翻页) / WM_MOUSEWHEEL (滚轮) / EM_SCROLLCARET
             // (追加日志后 ScrollToCaret 追到底) —— 三条路径都会改变滚动位置
@@ -1626,6 +1653,7 @@ namespace StereoSplitter
         const int LVM_GETHEADER = 0x101F;
 
         int lastBarStyle = -1;   // 上次 NCCALCSIZE 时的滚动条 style 位 (检测翻转 → 通知壳)
+        internal int PaintCount;   // 批133 诊断 (探针读): 快速缩放期间 WM_PAINT 次数
 
         /// <summary>原生竖条 style 位是否在 (LV 决定显示竖条时置位, 与我们的吸收无关)。</summary>
         public bool VBarVisible
@@ -1733,6 +1761,7 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x000F) PaintCount++;   // 批133 诊断: 快速缩放期间 WM_PAINT 次数
             if (m.Msg == WM_NCPAINT)
             {
                 // 原生滚动条的绘制只发生在这里; 吞掉 = 任何状态下都看不到原生条残迹。
