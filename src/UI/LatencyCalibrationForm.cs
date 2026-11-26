@@ -117,9 +117,9 @@ namespace StereoSplitter
             DoubleBuffered = true;
             // 用设计像素写, Load 里的 Dpi.ScaleForm 会再乘一次因子 (与主窗口一致)。
             Padding = new Padding(0, TitleBarDesignHeight, 0, 0);
-            // 批129: 日志框高度减半 (202→101 设计px), 初始客户区高度同步减 101。
-            // 批130: 说明移入日志、lblTip 撤掉, 列表上移 52px, 窗口再收紧 52px。
-            ClientSize = new Size(580, 367 + TitleBarDesignHeight);
+            // 批135: 默认 400x400 (设计px, Load 时随 DPI 缩放)。400 总高含标题栏,
+            // LayoutBody 的 baseH=Dpi.S(399) 只余 1px 增量, 列表/日志布局几乎不变。
+            ClientSize = new Size(400, 400);
             Font = BaseFont;
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -236,6 +236,8 @@ namespace StereoSplitter
             lblState.Location = new Point(12, 192 + top);
             lblState.Size = new Size(556, 20);
             lblState.ForeColor = Color.FromArgb(90, 96, 106);
+            // 批135: 默认 400 宽下状态行放不下整句 —— 单行省略号截断, 拉宽窗口即完整显示。
+            lblState.AutoEllipsis = true;
 
             btnStart.Location = new Point(12, 216 + top);
             btnStart.Size = new Size(112, 28);

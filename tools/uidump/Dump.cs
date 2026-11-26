@@ -562,12 +562,23 @@ namespace StereoSplitter
                         + " paddingTop=" + cf.Padding.Top + " close=" + (titleClose != null ? titleClose.Bounds.ToString() : "null")
                         + " verdict=" + (styled ? "OK" : "FAIL<<<"));
 
+                    // 批135: 默认窗口 400x400 设计px (DPI 缩放后物理值, ±1 容差)。
+                    Size wantD = new Size(Dpi.S(400), Dpi.S(400));
+                    bool defSizeOk = Math.Abs(cf.ClientSize.Width - wantD.Width) <= 1
+                        && Math.Abs(cf.ClientSize.Height - wantD.Height) <= 1;
+                    Console.Out.WriteLine("CALIB-DEFSIZE client=" + cf.ClientSize
+                        + " want≈" + wantD
+                        + " verdict=" + (defSizeOk ? "OK" : "FAIL<<<"));
+
                     // 批128: 可缩放 —— 边缘 hit-test 热区 + 最小尺寸 + 改大小后控件跟随。
                     // 独立窗体做缩放测试 —— 自绘边框窗的 ClientSize setter 有 +16px 补偿,
                     // 改完恢复不会精确回到原值, 绝不能污染下面用 cf 做的列宽断言。
                     using (var cfZ = new LatencyCalibrationForm(lanes, 5, delegate { }))
                     {
                         cfZ.Show();
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        // 批135: 同 cf —— 默认 400 宽下列已压极限/横滚常开, 列宽类场景放到旧版 580 宽。
+                        cfZ.ClientSize = new Size(Dpi.S(580), cfZ.ClientSize.Height);
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                         MethodInfo hitM = typeof(LatencyCalibrationForm).GetMethod("HitTestBody",
                             BindingFlags.Instance | BindingFlags.NonPublic);
@@ -659,7 +670,7 @@ namespace StereoSplitter
                         bool oldBal = fBal != null && (bool)fBal.GetValue(cfZ);
                         if (fUser != null) fUser.SetValue(cfZ, true);   // 关自动分配
                         if (fBal != null) fBal.SetValue(cfZ, true);     // 关补差, 手动宽才留得住
-                        var lvZ = Field(cfZ, "lv") as ListView;
+                        var lvZ = Field(cfZ, "lv") as ScrollListView;
                         if (lvZ != null && lvZ.Columns.Count == 5)
                         {
                             int cw0 = lvZ.Columns[0].Width;
@@ -746,6 +757,10 @@ namespace StereoSplitter
                         {
                             cfW.Show();
                             for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                            // 批135: 默认 400 宽下各列已压到极限 —— 缩窗压列宽的前提是先有富余,
+                            // 放到旧版 580 设计宽记录初始列宽, 再走「430 中缩 / 280 极限」两阶段。
+                            cfW.ClientSize = new Size(Dpi.S(580), cfW.ClientSize.Height);
+                            for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                             var lvW = Field(cfW, "lv") as ListView;
                             var shellW = Field(cfW, "listShell") as Control;
                             int w0 = cfW.ClientSize.Width;
@@ -793,6 +808,12 @@ namespace StereoSplitter
                     Console.Out.WriteLine("CALIB-NOOWNER owner=" + (cf.Owner != null)
                         + " taskbar=" + cf.ShowInTaskbar + " start=" + cf.StartPosition
                         + " src=" + srcNoOwner + " verdict=" + (noOwner ? "OK" : "FAIL<<<"));
+                    // 批135: StartPosition=CenterScreen 会把窗体放到**光标所在显示器** —— 上一轮
+                    // 探针遗留的鼠标位置让窗体落到另一块 DPI 不同的屏上, PointToScreen (逻辑
+                    // 坐标) 与 SetCursorPos/mouse_event (物理坐标) 错位, 后面真实鼠标拖拽全部
+                    // 打空 (b135 曾随机 FAIL)。钉到主屏固定位置后再跑鼠标场景。
+                    cf.Location = new Point(120, 120);
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                     // 批119: 日志对齐主窗口风格 —— 裸 TextBox 换成 RoundLogShell 包 LogTextBox,
                     // 字体/底色/右键菜单与主窗口日志同款。
                     Control calibShell = Field(cf, "logShell") as Control;
@@ -832,6 +853,20 @@ namespace StereoSplitter
                     // 批120: 列表也对齐圆角壳 + 列宽动态分配 (数值列不截断, 尾部无空白列)。
                     // 批121: lv 换 ScrollListView, 原生滚动条被壳 Region 裁掉, 滑条由壳自绘
                     // (内容一屏放得下时不画)。
+                    // 批135: 默认 400x400 下 5 列已压到极限宽、横滚条常开 —— 列宽/分隔条类
+                    // 场景的前提是宽窗 (列有富余), 放到旧版 580 设计宽再做。注意必须放在
+                    // LOGHALF/APPEND 等绝对尺寸断言**之后**: 自绘边框窗的 ClientSize setter
+                    // 有 ±16px 补偿, 改宽会连带把客户区高度带偏。
+                    cf.ClientSize = new Size(Dpi.S(580), cf.ClientSize.Height);
+                    // 批135: 自绘边框窗的 ClientSize setter 在句柄创建后调用会存入请求值
+                    // (725x500), 而 NCCALCSIZE 全窗客户区的真实值是窗口尺寸 (741x516);
+                    // WinForms 迟后在某条消息里重读真值并触发一次 741 布局 —— 时机不定,
+                    // 曾让 HEADER/SEPMOVE 断言落在半新半旧的几何上。Size±1 强制立即重同步,
+                    // 之后所有列宽场景都基于稳态真值。
+                    cf.Size = new Size(cf.Size.Width + 1, cf.Size.Height);
+                    cf.Size = new Size(cf.Size.Width - 1, cf.Size.Height);
+                    for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+
                     Control listShellCtl = Field(cf, "listShell") as Control;
                     ListView lvCalib = listShellCtl != null && listShellCtl.Controls.Count > 0
                         ? listShellCtl.Controls[0] as ListView : null;
