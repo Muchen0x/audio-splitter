@@ -39,6 +39,156 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 批138: 四项设置"是否真的生效"的功能探针。把 ini 重定向到临时目录,
+            // 走真实菜单行点击 → 原控件事件 → SyncSettingsDict/FlushSettings → 磁盘,
+            // 再单独验证「关闭时收进托盘」的 FormClosing 分支。绝不碰用户真实配置。
+            if (args.Length >= 1 && args[0] == "settingsfx")
+            {
+                string fxDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fx-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(fxDir);
+                Type ap = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setAp = (fldName, v) =>
+                    ap.GetField(fldName, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setAp("dataDir", fxDir); setAp("portable", true);
+                setAp("resolved", true); setAp("resolveNote", null);
+                string fxIni = System.IO.Path.Combine(fxDir, "SplitterGUI.ini");
+                Func<string, string> iniGet = delegate(string key)
+                {
+                    if (!System.IO.File.Exists(fxIni)) return "<no-file>";
+                    foreach (string line in System.IO.File.ReadAllLines(fxIni))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq > 0 && line.Substring(0, eq).Trim()
+                            .Equals(key, StringComparison.OrdinalIgnoreCase))
+                            return line.Substring(eq + 1).Trim();
+                    }
+                    return "<missing>";
+                };
+
+                var mf = new MainForm();
+                mf.StartPosition = FormStartPosition.Manual;
+                mf.Location = new Point(60, 80);
+                mf.Show(); mf.Activate();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
+
+                Control cmb = Field(mf, "cmbLatency") as Control;
+                Control drift = Field(mf, "chkDrift") as Control;
+                Control muteCap = Field(mf, "chkMuteCapture") as Control;
+                Control tray = Field(mf, "chkMinimizeToTray") as Control;
+                MethodInfo onClick = typeof(Control).GetMethod("OnClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                MethodInfo scMethod = mf.GetType().GetMethod("SettingsControls",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                int idxAfter = -1;
+
+                using (var fy = new SettingsFlyout((Control[])scMethod.Invoke(mf, null)))
+                {
+                    fy.Show(new Point(1000, 60));
+                    for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                    Func<string, MenuRow> findRow = delegate(string prefix)
+                    {
+                        foreach (Control c in fy.Content.Controls)
+                            if (c is MenuRow && ((MenuRow)c).Text.StartsWith(prefix)) return (MenuRow)c;
+                        return null;
+                    };
+
+                    // 1) 缓冲档位: 点行 → 子菜单选另一档 → 原下拉 SelectedIndex 跟着变
+                    int idxBefore = SelOf(cmb);
+                    MenuRow bufRow = findRow("缓冲档位");
+                    if (bufRow != null) onClick.Invoke(bufRow, new object[] { EventArgs.Empty });
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    var pm = Field(fy, "profileMenu") as ToolStripDropDown;
+                    int target = (idxBefore + 1) % 5;
+                    if (pm != null && pm.Items.Count > 0)
+                        pm.Items[Math.Min(target, pm.Items.Count - 1)].PerformClick();
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    idxAfter = SelOf(cmb);
+                    Console.Out.WriteLine("FX-LATENCY " + idxBefore + "->" + idxAfter
+                        + " expect=" + target + " verdict="
+                        + (idxAfter == target ? "OK" : "FAIL<<<"));
+
+                    // 2~4) 三个开关行: 点行翻转借来的原 CheckBox
+                    string[] prefixes = { "自动时钟校正", "锁定捕获端静音", "关闭时收进托盘" };
+                    Control[] sources = { drift, muteCap, tray };
+                    string[] tags = { "FX-DRIFT", "FX-MUTECAP", "FX-TRAY" };
+                    for (int r = 0; r < prefixes.Length; r++)
+                    {
+                        MenuRow row = findRow(prefixes[r]);
+                        bool before = sources[r] is CheckBox && ((CheckBox)sources[r]).Checked;
+                        if (row != null) onClick.Invoke(row, new object[] { EventArgs.Empty });
+                        for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                        bool after = sources[r] is CheckBox && ((CheckBox)sources[r]).Checked;
+                        Console.Out.WriteLine(tags[r] + " " + before + "->" + after
+                            + " verdict=" + (after != before ? "OK" : "FAIL<<<"));
+                    }
+                    fy.ReturnControls();
+                    fy.Close();
+                }
+
+                FieldInfo dmField = mf.GetType().GetField("driftMode",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                int dm = dmField != null ? (int)dmField.GetValue(mf) : -1;
+                int wantDm = ((CheckBox)drift).Checked ? 1 : 0;
+                Console.Out.WriteLine("FX-DRIFTMODE field=" + dm + " expect=" + wantDm
+                    + " verdict=" + (dm == wantDm ? "OK" : "FAIL<<<"));
+
+                MethodInfo flush = mf.GetType().GetMethod("FlushSettings",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                if (flush != null) flush.Invoke(mf, null);
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                string[,] want =
+                {
+                    { "LatencyProfile", SelOf(cmb).ToString() },
+                    { "DriftMode", dm.ToString() },
+                    { "MuteCapture", ((CheckBox)muteCap).Checked ? "1" : "0" },
+                    { "MinimizeToTray", ((CheckBox)tray).Checked ? "1" : "0" }
+                };
+                string[] fxTags = { "FX-INI-LATENCY", "FX-INI-DRIFT", "FX-INI-MUTECAP", "FX-INI-TRAY" };
+                for (int k = 0; k < want.GetLength(0); k++)
+                {
+                    string got = iniGet(want[k, 0]);
+                    Console.Out.WriteLine(fxTags[k] + " " + want[k, 0] + "=" + got
+                        + " want=" + want[k, 1] + " verdict="
+                        + (got == want[k, 1] ? "OK" : "FAIL<<<"));
+                }
+
+                // 「关闭时收进托盘」的真实分支: Close() 应被 Cancel + Hide, 而不是 Dispose
+                bool trayOn = ((CheckBox)tray).Checked;
+                mf.Close();
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                bool closeOk = trayOn ? (!mf.Visible && !mf.IsDisposed) : mf.IsDisposed;
+                Console.Out.WriteLine("FX-TRAY-CLOSE checked=" + trayOn
+                    + " visible=" + mf.Visible + " disposed=" + mf.IsDisposed
+                    + " verdict=" + (closeOk ? "OK" : "FAIL<<<"));
+
+                // 再开一个新 MainForm: 从临时 ini 回读, 验证"设置有效"包含跨会话保留。
+                var mf2 = new MainForm();
+                mf2.StartPosition = FormStartPosition.Manual;
+                mf2.Location = new Point(60, 80);
+                mf2.Show();
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                Control cmb2 = Field(mf2, "cmbLatency") as Control;
+                Control drift2 = Field(mf2, "chkDrift") as Control;
+                Control mute2 = Field(mf2, "chkMuteCapture") as Control;
+                Control tray2 = Field(mf2, "chkMinimizeToTray") as Control;
+                bool reloaded = SelOf(cmb2) == idxAfter
+                    && ((CheckBox)drift2).Checked == ((CheckBox)drift).Checked
+                    && ((CheckBox)mute2).Checked == ((CheckBox)muteCap).Checked
+                    && ((CheckBox)tray2).Checked == ((CheckBox)tray).Checked;
+                Console.Out.WriteLine("FX-RELOAD latency=" + SelOf(cmb2) + "/" + idxAfter
+                    + " drift=" + ((CheckBox)drift2).Checked + "/" + ((CheckBox)drift).Checked
+                    + " muteCap=" + ((CheckBox)mute2).Checked + "/" + ((CheckBox)muteCap).Checked
+                    + " tray=" + ((CheckBox)tray2).Checked + "/" + ((CheckBox)tray).Checked
+                    + " verdict=" + (reloaded ? "OK" : "FAIL<<<"));
+                mf2.Dispose();
+
+                try { System.IO.Directory.Delete(fxDir, true); } catch { }
+                Console.Out.Flush();
+                Environment.Exit(0);
+            }
+
             // 设置弹层: 量菜单行的边界/重叠/溢出, 并验证"菜单行驱动原控件 + 改动保留"语义
             if (args.Length >= 1 && args[0] == "settings")
             {
@@ -850,6 +1000,10 @@ namespace StereoSplitter
                     // 坐标) 与 SetCursorPos/mouse_event (物理坐标) 错位, 后面真实鼠标拖拽全部
                     // 打空 (b135 曾随机 FAIL)。钉到主屏固定位置后再跑鼠标场景。
                     cf.Location = new Point(120, 120);
+                    // 批138: 桌面其他窗口可能压在 120,120 附近, 真实鼠标拖拽会打在别人身上
+                    // (HDRAG/VDRAG starts=0)。置顶后再做鼠标场景, 不影响任何几何断言。
+                    cf.TopMost = true;
+                    cf.BringToFront();
                     for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                     // 批119: 日志对齐主窗口风格 —— 裸 TextBox 换成 RoundLogShell 包 LogTextBox,
                     // 字体/底色/右键菜单与主窗口日志同款。
