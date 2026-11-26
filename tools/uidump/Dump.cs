@@ -460,20 +460,60 @@ namespace StereoSplitter
                                 + " verdict=" + (pads && h23 && sGap > 0 && sBarH < it0.Height
                                     ? "OK" : "FAIL<<<"));
 
-                            // 宽度依文字长度: 每项宽 = 文字宽 + 左右留白, 各项不再等宽
+                            // 弹层宽度仍由最长文案定, 但每项都拉到弹层宽: 悬停灰垫不再按各行文字长短变窄。
+                            int profileW = 0;
+                            foreach (ToolStripItem wi in pm.Items)
+                            {
+                                profileW = Math.Max(profileW, TextRenderer.MeasureText(wi.Text, wi.Font, Size.Empty,
+                                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + sPadX * 2);
+                            }
                             var sw = new StringBuilder("PROFILEWIDTHS");
                             bool widthsOk = true;
                             foreach (ToolStripItem wi in pm.Items)
                             {
-                                int expect = TextRenderer.MeasureText(wi.Text, wi.Font, Size.Empty,
-                                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + sPadX * 2;
-                                bool ok = wi.Width == expect;
+                                bool ok = wi.Width == profileW && wi.Width == pm.Width;
                                 widthsOk &= ok;
                                 sw.Append(" '").Append(wi.Text).Append("'=").Append(wi.Width)
-                                  .Append('/').Append(expect).Append(ok ? "" : "!!");
+                                  .Append('/').Append(profileW).Append(ok ? "" : "!!");
                             }
-                            Console.Out.WriteLine(sw.ToString() + " verdict="
-                                + (widthsOk ? "OK" : "FAIL<<<"));
+                            Console.Out.WriteLine(sw.ToString() + " width=" + pm.Width
+                                + " verdict=" + (widthsOk ? "OK" : "FAIL<<<"));
+
+                            // 悬停灰垫铺满弹层 (四周仅留 2px), 当前档被悬停时也要垫灰 + 蓝条。
+                            // 走 renderer 自己的 HoverPadRect, 避免桌面浮层遮挡导致截图像素判定偶发 FAIL。
+                            Point oldCurHover = Cursor.Position;
+                            Point curPt = pm.PointToScreen(new Point(it0.Bounds.X + it0.Bounds.Width / 2,
+                                it0.Bounds.Y + it0.Bounds.Height / 2));
+                            // 先移开再回到目标项, 保证 ToolStrip 收到一次真实的 WM_MOUSEMOVE。
+                            Cursor.Position = new Point(Math.Max(1, curPt.X - 80), Math.Max(1, curPt.Y - 80));
+                            for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                            Cursor.Position = curPt;
+                            for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                            MethodInfo hoverRectMi = pm.Renderer.GetType().GetMethod("HoverPadRect",
+                                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                            object hoverRectObj = hoverRectMi == null ? null
+                                : hoverRectMi.Invoke(null, new object[] { it0 });
+                            RectangleF hoverRect = hoverRectObj is RectangleF ? (RectangleF)hoverRectObj : RectangleF.Empty;
+                            float inset = Dpi.S(2);
+                            bool hoverWide = Math.Abs(hoverRect.X - inset) < 0.01f
+                                && Math.Abs(hoverRect.Y - inset) < 0.01f
+                                && Math.Abs(hoverRect.Width - (pm.Width - inset * 2)) < 0.01f
+                                && Math.Abs(hoverRect.Height - (it0.Height - inset * 2)) < 0.01f;
+                            Console.Out.WriteLine("PROFILEHOVER rect=" + hoverRect
+                                + " menuW=" + pm.Width + " selected=" + it0.Selected
+                                + " verdict=" + (hoverRectMi != null && hoverWide && it0.Selected
+                                    ? "OK" : "FAIL<<<"));
+                            object hoverTip = Field(pm, "itemTip");
+                            if (hoverTip is Form) ((Form)hoverTip).Hide();
+                            using (var bmpHover = new Bitmap(pm.Width, pm.Height))
+                            {
+                                using (var g = Graphics.FromImage(bmpHover))
+                                    g.CopyFromScreen(pm.PointToScreen(Point.Empty), Point.Empty, bmpHover.Size);
+                                bmpHover.Save("profilemenu-selected-hover.png", System.Drawing.Imaging.ImageFormat.Png);
+                            }
+                            Console.Out.WriteLine("PROFILEHOVER-SHOT -> profilemenu-selected-hover.png");
+                            Cursor.Position = oldCurHover;
+                            for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                             // 蓝条由当前档项的 IsCurrent + 专用 renderer 驱动。截图在桌面上会被
                             // WorkBuddy 的文本操作浮层随机遮挡, 所以判定走反射, 像素只留作人工参考。
                             object curFlag = it0.GetType().GetField("IsCurrent",

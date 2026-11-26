@@ -426,7 +426,15 @@ namespace StereoSplitter
             Renderer = new ProfileMenuRenderer();
 
             int cur = cmb.SelectedIndex;
+            // 弹层宽度仍由最长文案决定 (短名不会把弹层撑宽); 但每一项都拉到这个宽度,
+            // 这样悬停灰垫铺满整行而不是跟着各行文字长短变窄。
             int wMax = 0;
+            for (int i = 0; i < cmb.Items.Count; i++)
+            {
+                int tw = TextRenderer.MeasureText(cmb.ItemTextAt(i), font, Size.Empty,
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                wMax = Math.Max(wMax, tw + Dpi.S(PadXDesign) * 2);
+            }
             for (int i = 0; i < cmb.Items.Count; i++)
             {
                 int idx = i;
@@ -437,13 +445,8 @@ namespace StereoSplitter
                 {
                     IsCurrent = idx == cur
                 };
-                // 宽度只由文字长度定: 不再拉通整行, 也不设最小宽 —— 短名就该窄一点
-                int tw = TextRenderer.MeasureText(text, font, Size.Empty,
-                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
-                int w = tw + Dpi.S(PadXDesign) * 2;
                 it.AutoSize = false;
-                it.Size = new Size(w, Dpi.S(ItemHDesign));
-                wMax = Math.Max(wMax, w);
+                it.Size = new Size(wMax, Dpi.S(ItemHDesign));
 
                 it.Click += (s, e) => { if (pick != null) pick(idx); Close(); };
                 it.MouseEnter += (s, e) =>
@@ -500,30 +503,38 @@ namespace StereoSplitter
                     | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             }
 
+            /// <summary>
+            /// 悬停垫的四边内缩 2px。抽出给探针调用: 行宽已统一为弹层宽度,
+            /// 所以灰垫宽度 = 弹层宽 - 4, 不再随各行文字长短变化。
+            /// </summary>
+            internal static RectangleF HoverPadRect(ToolStripItem it)
+            {
+                float pad = Dpi.S(2);
+                return new RectangleF(pad, pad, it.Width - pad * 2, it.Height - pad * 2);
+            }
+
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
                 ToolStripItem it = e.Item;
                 if (it == null) return;
-                ProfileItem pi = it as ProfileItem;
 
-                // 当前档: 只有左侧蓝条, 不套灰底 (目标样式里的选中态就是白底 + 蓝条)。
+                // 当前档也要有鼠标悬浮阴影: 先垫灰, 再在灰底上画蓝条。
                 // 蓝条完全落在左留白内部, 文字起点不动 —— 标记不计入留白宽度。
-                if (pi != null && pi.IsCurrent)
+                if (it.Selected)
                 {
-                    float bw = Dpi.F(3f), bh = Dpi.F(16f);
-                    float bx = Dpi.F(2f), by = (it.Height - bh) / 2f;
-                    using (var path = UiDraw.RoundRect(new RectangleF(bx, by, bw, bh), bw / 2f))
-                    using (var brush = new SolidBrush(Color.FromArgb(26, 116, 192)))
+                    RectangleF r = HoverPadRect(it);
+                    float radius = Math.Min(6f * it.Height / 34f, r.Height / 2f);
+                    using (var path = UiDraw.RoundRect(r, radius))
+                    using (var brush = new SolidBrush(RoundedCombo.RowHover))
                         e.Graphics.FillPath(brush, path);
-                    return;
                 }
-                if (!it.Selected) return;
 
-                float pad = Dpi.S(2);
-                float radius = Math.Min(6f * it.Height / 34f, (it.Height - pad * 2) / 2f);
-                using (var path = UiDraw.RoundRect(
-                    new RectangleF(pad, pad, it.Width - pad * 2, it.Height - pad * 2), radius))
-                using (var brush = new SolidBrush(RoundedCombo.RowHover))
+                ProfileItem pi = it as ProfileItem;
+                if (pi == null || !pi.IsCurrent) return;
+                float bw = Dpi.F(3f), bh = Dpi.F(16f);
+                float bx = Dpi.F(2f), by = (it.Height - bh) / 2f;
+                using (var path = UiDraw.RoundRect(new RectangleF(bx, by, bw, bh), bw / 2f))
+                using (var brush = new SolidBrush(Color.FromArgb(26, 116, 192)))
                     e.Graphics.FillPath(brush, path);
             }
         }
