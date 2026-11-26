@@ -476,10 +476,11 @@ namespace StereoSplitter
             btnMin.Click += (s2, e2) => WindowState = FormWindowState.Minimized;
             btnMax = new CaptionButton(CaptionGlyph.Maximize) { AccessibleName = "最大化" };
             btnMax.Click += (s2, e2) => ToggleMaximize();
-            // 关闭键改成"收进托盘": 分流继续, 不是真退出 (批101, 用户指定)。
-            // 真退出走托盘图标右键菜单的「退出」(它先置 exiting=true 再 Close, 不会被拦截)。
-            btnClose = new CaptionButton(CaptionGlyph.Close) { AccessibleName = "关闭并收进托盘" };
-            btnClose.Click += (s2, e2) => HideToTray();
+            // 关闭键走正常 Close(): 由 MainForm_FormClosing 按「关闭时收进托盘」决定
+            // 收托盘还是真退出 (批141)。批101 曾让 × 直接 HideToTray(), 结果那个设置
+            // 对 × 完全无效 —— 不勾选时点 × 仍然收进托盘。显式收托盘仍走旁边的 btnTray。
+            btnClose = new CaptionButton(CaptionGlyph.Close) { AccessibleName = "关闭" };
+            btnClose.Click += (s2, e2) => Close();
 
             // 消音 / 缓冲档位 / 时钟校正 / 关闭行为 / 延迟校准 都已移入设置页:
             // 控件照旧在这里创建 (事件与持久化路径全留在 MainForm), 但不加入主面板,

@@ -196,7 +196,27 @@ namespace StereoSplitter
                     + " muteCap=" + ((CheckBox)mute2).Checked + "/" + ((CheckBox)muteCap).Checked
                     + " tray=" + ((CheckBox)tray2).Checked + "/" + ((CheckBox)tray).Checked
                     + " verdict=" + (reloaded ? "OK" : "FAIL<<<"));
-                mf2.Dispose();
+                // 批141: 标题栏 × 必须受「关闭时收进托盘」控制。批101 起 × 直接 HideToTray(),
+                // 设置形同虚设 —— 这里走真实按钮 PerformClick 验证勾选/不勾选两条分支。
+                Control closeBtn = Field(mf2, "btnClose") as Control;
+                bool trayOn2 = ((CheckBox)tray2).Checked;
+                if (closeBtn != null) onClick.Invoke(closeBtn, new object[] { EventArgs.Empty });
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                bool xOnOk = trayOn2 ? (!mf2.Visible && !mf2.IsDisposed) : mf2.IsDisposed;
+                Console.Out.WriteLine("FX-CLOSEBTN-ON checked=" + trayOn2
+                    + " visible=" + mf2.Visible + " disposed=" + mf2.IsDisposed
+                    + " verdict=" + (xOnOk ? "OK" : "FAIL<<<"));
+
+                if (!mf2.IsDisposed)
+                {
+                    ((CheckBox)tray2).Checked = false;
+                    if (closeBtn != null) onClick.Invoke(closeBtn, new object[] { EventArgs.Empty });
+                    for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                }
+                Console.Out.WriteLine("FX-CLOSEBTN-OFF checked=False"
+                    + " visible=" + mf2.Visible + " disposed=" + mf2.IsDisposed
+                    + " verdict=" + (mf2.IsDisposed ? "OK" : "FAIL<<<"));
+                if (!mf2.IsDisposed) mf2.Dispose();
 
                 try { System.IO.Directory.Delete(fxDir, true); } catch { }
                 Console.Out.Flush();
@@ -1365,7 +1385,12 @@ namespace StereoSplitter
                         int st0 = lvCalib.Columns[4].Width;
                         int sep0 = lvCalib.Columns[0].Width + lvCalib.Columns[1].Width
                             + lvCalib.Columns[2].Width + lvCalib.Columns[3].Width;  // 「建议」右分隔条位置
-                        lvCalib.Columns[3].Width += 60;
+                        // 批141: 增量按「状态」列实际能让出的空间取, 不写死 60 —— 100% 缩放下
+                        // 状态列初始只有 90px、最小宽 46px, 让不出 60px; 写死会让列总和超过列头宽,
+                        // 冒出横向滚条, 连带后面 DRAGNARROW/HDRLINE 三条断言全崩。125% 下仍为 60。
+                        int minStatus = TextRenderer.MeasureText("状态", lvCalib.Font).Width + Dpi.S(14);
+                        int step = Math.Min(Dpi.S(48), Math.Max(0, st0 - minStatus));
+                        lvCalib.Columns[3].Width += step;
                         for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                         int st1 = lvCalib.Columns[4].Width;
                         int sep1 = lvCalib.Columns[0].Width + lvCalib.Columns[1].Width
@@ -1374,8 +1399,8 @@ namespace StereoSplitter
                         IntPtr hHB = SendMessage(lvCalib.Handle, 0x101F, IntPtr.Zero, IntPtr.Zero);
                         var rcHB = new RECT(); GetWindowRect(hHB, ref rcHB);
                         int hdrB = rcHB.Right - rcHB.Left;
-                        // 分隔条必须右移 60 (sep1-sep0==60), 右邻「状态」-60, 总宽不变无溢出
-                        bool balOk = st1 == st0 - 60 && sep1 - sep0 == 60 && Math.Abs(sumB - hdrB) <= 1
+                        // 分隔条必须右移 step, 右邻「状态」等量回缩, 总宽不变无溢出
+                        bool balOk = st1 == st0 - step && sep1 - sep0 == step && Math.Abs(sumB - hdrB) <= 1
                             && ScrollInfoOf(lvCalib, 0) == null
                             && Equals(Field(dragShell, "hbar"), false)
                             && lvCalib.ClientSize.Height == hFull;
@@ -3305,12 +3330,14 @@ namespace StereoSplitter
                 Console.Out.WriteLine("TRAY-RESTORE visible=" + mf.Visible
                     + " verdict=" + (mf.Visible ? "OK" : "FAIL<<<"));
 
+                // 批141: × 已改为走正常 Close(), 由「关闭时收进托盘」决定结果。
+                // 此探针不勾该设置 (真实 ini 默认 0) → 点 × 应真退出; 勾选分支见
+                // settingsfx 的 FX-CLOSEBTN-ON。显式收托盘仍由上面的 btnTray 覆盖。
                 onClick.Invoke(close, new object[] { EventArgs.Empty });
                 for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
-                Console.Out.WriteLine("TRAY-CLOSE-HIDE visible=" + mf.Visible + " disposed=" + mf.IsDisposed
+                Console.Out.WriteLine("TRAY-CLOSE-OFF visible=" + mf.Visible + " disposed=" + mf.IsDisposed
                     + " trayVisible=" + (icon != null && icon.Visible)
-                    + " verdict=" + (!mf.Visible && !mf.IsDisposed && icon != null && icon.Visible ? "OK" : "FAIL<<<"));
-                mf.Close();
+                    + " verdict=" + (mf.IsDisposed ? "OK" : "FAIL<<<"));
                 return;
             }
 
@@ -4836,7 +4863,10 @@ namespace StereoSplitter
             if (bmp == null || target == null || !target.IsHandleCreated) return res;
             Point tl = host.PointToClient(target.PointToScreen(Point.Empty));
             int right = tl.X + target.ClientSize.Width;
-            int x0 = Math.Max(0, right - 70);
+            // 批141: 只扫最右缘 (结尾分隔线所在处)。原扫右缘 70px, 在 100% 缩放 +「建议」
+            // 列被拖宽后, 第 5 列左边界会落进这个范围 —— 那是 ListView 正常的列间分隔线
+            // (列头有、数据行没有), 被误报成批124/125 的悬空结尾线。
+            int x0 = Math.Max(0, right - Dpi.S(10));
             for (int x = x0; x < right; x++)
             {
                 int darkHdr = 0, darkRow = 0, run = 0, maxRun = 0;
