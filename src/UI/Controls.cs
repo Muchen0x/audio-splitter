@@ -1,4 +1,4 @@
-﻿﻿using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -3967,8 +3967,10 @@ namespace StereoSplitter
 
     /// <summary>
     /// 全局提示框: 白底 + 1px 描边 + 圆角, 弧度与窗口/卡片同源 (<see cref="NoFocusSplitContainer.WindowRadiusPx"/>)。
-    /// <para>用 OwnerDraw 画背景与文字, 再在 Popup 时给原生 TOOLTIPS_CLASS 窗口套同半径 Region ——
-    /// 只画圆角而不裁窗口的话, 四个角仍是系统的方角白块, 放大看就是"圆角外面挂了一圈白牙"。</para>
+    /// <para>批148 起不再用 GDI Region 硬裁窗口 (弹出时 native 会先 Popup 后缩放, 按旧尺寸
+    /// 栅格化的 Region 会切掉新尺寸窗口的底部, 就是"偶发显示不全")。改为把整块圆角气泡画进
+    /// 32bpp PArgb 离屏位图, 用 UpdateLayeredWindow 一次提交成分层窗口 —— 透明角由 alpha
+    /// 决定, 弧边是真抗锯齿, 与窗口何时缩放完全无关。</para>
     /// </summary>
     internal sealed class RoundedToolTip : ToolTip
     {
@@ -4019,89 +4021,122 @@ namespace StereoSplitter
         public RoundedToolTip()
         {
             OwnerDraw = true;
+            // 批148: 原生淡入/滑入会与叠加层打架 (旧帧残留/闪一下), 直接关掉。
+            UseAnimation = false;
+            UseFading = false;
             Popup += OnPopup;
             Draw += OnDraw;
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (syncTimer != null) { syncTimer.Stop(); syncTimer.Dispose(); syncTimer = null; }
+                if (pendingBmp != null) { pendingBmp.Dispose(); pendingBmp = null; }
+                if (overlay != null) { overlay.Close(); overlay.Dispose(); overlay = null; }
+            }
+            base.Dispose(disposing);
+        }
+
+        // 批148: ULW 在 tooltips_class32 窗口上无条件 ERROR_INVALID_PARAMETER(87)
+        // (普通 ToolTip / RoundedToolTip 都复现; 同一套 P/Invoke 在自建 Form 上 OK) ——
+        // 那个窗口类不接受 ULW 提交。改法: 让原生提示窗保持"透明但仍走 OwnerDraw",
+        // 真正显示的是下面这个创建时就带 WS_EX_LAYERED 的叠加窗; 圆角画进 PArgb 位图,
+        // ULW 提交, alpha 决定透明角, 与 native 何时缩放完全无关。
+        LayeredTipOverlay overlay;
+        IntPtr nativeTip;
+        System.Windows.Forms.Timer syncTimer;
 
         void OnPopup(object sender, PopupEventArgs e)
         {
             ToolTip tip = (ToolTip)sender;
             string text = e.AssociatedControl == null ? "" : tip.GetToolTip(e.AssociatedControl);
-            Size ts = TextRenderer.MeasureText(text, SystemFonts.MessageBoxFont, new Size(1000, 1000),
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+            // 批148: 测量与绘制统一用 MessageBoxFont —— 批146 遗留的问题是 OnPopup 按
+            // MessageBoxFont 量、OnDraw 用 e.Font 画, 虽然当前两者行高相同, 但任何主题
+            // 切换都可能让它们再次分叉, 造成窗口偏矮、底部文字被裁。
+            Font font = SystemFonts.MessageBoxFont;
+            TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix
+                | TextFormatFlags.ExpandTabs;
+            Size ts = TextRenderer.MeasureText(text, font, new Size(1000, 1000), flags);
             e.ToolTipSize = new Size(ts.Width + Dpi.S(PadX) * 2, ts.Height + Dpi.S(PadY) * 2);
+            DiagTipSize = e.ToolTipSize;
 
-            // 批146: 圆角 Region 必须套在**提示框自己的窗口**上 —— e.AssociatedWindow 是
-            // 关联控件 (按钮) 的窗口, 以前 Region 全裁在按钮上: 按钮被裁成提示框大小的
-            // 圆角矩形 (提示框比按钮小时按钮直接缺角), 而提示框本体一直是方角白块。
-            // 那句柄只能反射取 (ToolTip.window 私有字段)。
             IntPtr h = TipWindowHandle(tip);
             if (h == IntPtr.Zero) return;
-            TipHooks.Attach(h);      // 抢在 comctl32 之后把裁剪区改回 8px 圆角 (见 TipHooks)
-            ApplyRoundRegion(h);
+            RECT drc;
+            DiagPopupClient = GetClientRect(h, out drc)
+                ? new Size(drc.Right - drc.Left, drc.Bottom - drc.Top) : Size.Empty;
+            nativeTip = h;
+            // 原生窗口只做尺寸测量与 Draw 事件源, 画面全透明; 可见内容走叠加层。
+            SetLayeredWindowAttributes(h, 0, 0, 0x00000002);   // LWA_ALPHA, alpha=0
+            if (overlay == null) overlay = new LayeredTipOverlay();
+            if (syncTimer == null)
+            {
+                syncTimer = new System.Windows.Forms.Timer();
+                syncTimer.Interval = 40;
+                syncTimer.Tick += SyncOverlay;
+            }
+            syncTimer.Start();
         }
 
-        [ThreadStatic] static bool inApplyRgn;
-        [ThreadStatic] static int rgnRetry;   // 兜底补裁的尝试次数 (系统若一直改回去就放弃, 防死循环)
-
-        /// <summary>
-        /// 把窗口裁成与描边同源的圆角矩形: Region 由**同一条 GDI+ 路径**栅格化而来,
-        /// 与 OnDraw 画的圆角同心同半径。用 CreateRoundRectRgn 不行 —— 那是 GDI 自己
-        /// 的弧, 与 GDI+ 的弧在弧端差 1~3px, 差值那圈被 FillRectangle 铺成白色, 就成了
-        /// "圆角描边外面挂一块白色方角"。
-        /// </summary>
-        static void ApplyRoundRegion(IntPtr h)
+        /// <summary>原生提示窗移动/隐藏时同步叠加层 (40ms 轮询, 比窗口过程钩子稳)。</summary>
+        void SyncOverlay(object sender, EventArgs e)
         {
-            if (inApplyRgn) return;    // SetWindowRgn 会再触发 WM_SIZE/WM_WINDOWPOSCHANGED, 防递归
+            if (nativeTip == IntPtr.Zero || overlay == null) return;
+            if (!IsWindowVisible(nativeTip) || !IsWindow(nativeTip))
+            {
+                overlay.Hide();
+                syncTimer.Stop();
+                return;
+            }
             RECT rc;
-            if (h == IntPtr.Zero || !GetClientRect(h, out rc)) return;
-            int w = rc.Right - rc.Left, hh = rc.Bottom - rc.Top;
-            if (w <= 0 || hh <= 0) return;
-            IntPtr hr;
-            // 路径 = **描边的外轮廓**: 描边笔心画在 (0,0,W-1,H-1) 上并吸附到整像素 (占满
-            // 首/末行末列), 外沿就是 -0.5 与 W/H, 弧的外沿半径也多 0.5 —— 正好是下面这条
-            // 外偏 0.5 的路径。Region 用内缩的版本会切掉描边的外半像素 (边框发虚变细)。
-            float rx = NoFocusSplitContainer.WindowRadiusPx;
-            using (var path = UiDraw.RoundRect(new RectangleF(-0.5f, -0.5f, w, hh), rx + 0.5f))
-            using (var rgn = new Region(path))
-            using (var g = Graphics.FromHwnd(IntPtr.Zero))
+            if (GetWindowRect(nativeTip, out rc) && overlay.Visible)
             {
-                hr = rgn.GetHrgn(g);
+                SetWindowPos(overlay.Handle, new IntPtr(-1), rc.Left, rc.Top, 0, 0,
+                    0x0001 | 0x0010 | 0x0004);   // NOSIZE | NOACTIVATE | NOZORDER
             }
-            // SetWindowRgn 成功后 HRGN 归系统所有 (随窗口销毁释放), 不能再删;
-            // 失败才自己删, 否则泄漏 GDI 对象。
-            inApplyRgn = true;
-            try
-            {
-                if (hr != IntPtr.Zero && SetWindowRgn(h, hr, false) == 0) DeleteObject(hr);
-            }
-            finally { inApplyRgn = false; }
+            // comctl32 偶尔会重置 alpha; 持续压成 0, 免得原生方角框漏出来。
+            SetLayeredWindowAttributes(nativeTip, 0, 0, 0x00000002);
         }
 
-        /// <summary>当前裁剪区是否还是"方角"(四角该切的地方没切) —— 系统会周期性改回去。</summary>
-        static bool CornerNotCut(IntPtr h)
+        /// <summary>批148 诊断: popupClient 是 OnPopup 拿到的旧 client 尺寸, tip 是 ToolTipSize。</summary>
+        internal static Size DiagPopupClient;
+        internal static Size DiagTipSize;
+        internal static int DiagUlwUpdates;      // 成功 UpdateLayeredWindow 的次数
+        internal static bool DiagUlwLastOk;      // 最近一次 ULW 是否成功
+        internal static Size DiagRenderSize;     // 最近一次离屏位图尺寸
+        internal static string DiagUlwError;     // 最近一次失败原因 (探针用)
+
+        /// <summary>真正承载 ULW 画面的分层叠加窗 (创建时就带样式位)。</summary>
+        sealed class LayeredTipOverlay : Form
         {
-            if (h == IntPtr.Zero) return false;
-            // 采样点取角尖那 1 个像素 (1,1): 半径 8~12 的圆角在那里一定被切掉, 而系统自带的
-            // "经典 2px 圆角"仍把它包在里面 —— 正好能区分"我们的圆角"和"被改回去的方角"。
-            // (别用 R/2: 它落在弧内 = 圆角矩形内部, 永远判成"没切", 会死循环失效。)
-            const int q = 1;
-            IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
-            if (rgn == IntPtr.Zero) return true;
-            bool bad = true;
-            try
+            public LayeredTipOverlay()
             {
-                int t = GetWindowRgn(h, rgn);            // 0=查询失败 1=NULL 2=SIMPLE 3=COMPLEX
-                bad = t < 2 || PtInRegion(rgn, q, q);    // 没有区域/方角区域都算"没切"
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                TopMost = true;
             }
-            finally { DeleteObject(rgn); }
-            return bad;
+            protected override bool ShowWithoutActivation { get { return true; } }
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    var p = base.CreateParams;
+                    p.ExStyle |= 0x00080000   // WS_EX_LAYERED
+                        | 0x00000020          // WS_EX_TRANSPARENT (不挡鼠标)
+                        | 0x00000080          // WS_EX_TOOLWINDOW
+                        | 0x08000000;         // WS_EX_NOACTIVATE
+                    return p;
+                }
+            }
         }
 
         /// <summary>
         /// 反射取 ToolTip 自己的 TOOLTIPS_CLASS 窗口句柄 (`ToolTip.window` 私有字段)。
-        /// 取不到返回 Zero —— 调用方就当没有 Region; 绝不能退回 AssociatedWindow
-        /// (那是关联控件的窗口, 裁上去会切到真实控件)。
+        /// 取不到返回 Zero —— 调用方就跳过 ULW; 绝不能退回 AssociatedWindow
+        /// (那是关联控件的窗口, 不是提示框本身)。
         /// </summary>
         static IntPtr TipWindowHandle(ToolTip tip)
         {
@@ -4125,115 +4160,166 @@ namespace StereoSplitter
         static System.Reflection.FieldInfo winField;
         static System.Reflection.PropertyInfo handleProp;
 
+        // 位图暂存后用关联控件 BeginInvoke 提交, 避免在本帧 WM_PAINT 里改另一窗口的分层表面。
+        Bitmap pendingBmp;
+        int pendingW, pendingH;
+
         void OnDraw(object sender, DrawToolTipEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            Rectangle r = e.Bounds;
-            // 兜底: comctl32 在弹出/改尺寸时会把窗口裁剪区改回它自己的"经典 2px 圆角",
-            // 钩子没抢到的那一帧这里再补一次 (redraw=false 免得在 WM_PAINT 里递归,
-            // 补完主动失效一次让下一帧带上正确裁剪)。
+            // 批148: 层窗口的画面只由 UpdateLayeredWindow 决定, 这里完全不碰 e.Graphics
+            // (DrawBackground/DrawText 是只读标志, 但 OwnerDraw 模式下原生自己不画)。
+
             IntPtr h = TipWindowHandle(sender as ToolTip);
-            if (CornerNotCut(h) && rgnRetry < 3)
+            int w = e.Bounds.Width, hh = e.Bounds.Height;
+            if (h == IntPtr.Zero || w <= 0 || hh <= 0 || overlay == null) return;
+            try
             {
-                rgnRetry++;
-                ApplyRoundRegion(h);
-                InvalidateRect(h, IntPtr.Zero, false);
+                var bmp = new Bitmap(w, hh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    // 真抗锯齿圆角: 白色只填进圆角路径, 弧外保持 alpha=0 —— 不像
+                    // GDI Region 那样硬切出锯齿, 也不会在弧外留白色方角。
+                    using (var path = UiDraw.RoundRect(
+                        new RectangleF(0.5f, 0.5f, w - 1f, hh - 1f),
+                        NoFocusSplitContainer.WindowRadiusPx))
+                    {
+                        using (var brush = new SolidBrush(Color.White)) g.FillPath(brush, path);
+                        using (var pen = new Pen(OutputCardControl.BorderColor)) g.DrawPath(pen, path);
+                    }
+                    int px = Dpi.S(PadX), py = Dpi.S(PadY);
+                    Rectangle textRect = new Rectangle(px, py,
+                        Math.Max(1, w - 2 * px), Math.Max(1, hh - 2 * py));
+                    TextRenderer.DrawText(g, e.ToolTipText, SystemFonts.MessageBoxFont, textRect,
+                        Color.FromArgb(44, 44, 42),
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
+                        | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+                }
+                // 上一帧还没提交就先丢掉 (短→长快速切换时只显示最新一帧)。
+                if (pendingBmp != null) pendingBmp.Dispose();
+                pendingBmp = bmp;
+                pendingW = w;
+                pendingH = hh;
+                Control anchor = e.AssociatedControl;
+                if (anchor != null && anchor.IsHandleCreated && !anchor.IsDisposed)
+                    anchor.BeginInvoke((Action)FlushLayered);
+                else
+                    FlushLayered();
             }
-            else if (!CornerNotCut(h)) rgnRetry = 0;
-            // Region 圆角是 GDI 硬裁剪(无抗锯齿), 其圆心与下面 GDI+ 绘制圆角差约 0.5px:
-            // 两条弧之间那圈月牙若保留系统色, 就会在四角露出浅黄(255,255,225)或深色黑边。
-            // 改为整块铺白: 月牙与圆角内部同为白色, 圆角外的部分由 Region 裁掉。
-            using (var bg = new SolidBrush(Color.White))
-                g.FillRectangle(bg, r);
-            using (var path = UiDraw.RoundRect(
-                new RectangleF(r.X, r.Y, r.Width - 1f, r.Height - 1f),
-                NoFocusSplitContainer.WindowRadiusPx))
-            using (var pen = new Pen(OutputCardControl.BorderColor))
-                g.DrawPath(pen, path);
-            Rectangle textRect = Rectangle.Inflate(r, -Dpi.S(PadX), -Dpi.S(PadY));
-            TextRenderer.DrawText(g, e.ToolTipText, e.Font, textRect, Color.FromArgb(44, 44, 42),
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
-                | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
+            catch (Exception ex)
+            {
+                DiagUlwLastOk = false;
+                DiagUlwError = ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        void FlushLayered()
+        {
+            Bitmap bmp = pendingBmp;
+            if (bmp == null || overlay == null) return;
+            pendingBmp = null;
+            try
+            {
+                // 先对齐原生提示窗的位置, 再由 SubmitLayered 用同一个 rect 做 ULW 目标点。
+                RECT rc;
+                if (GetWindowRect(nativeTip, out rc))
+                    SetWindowPos(overlay.Handle, new IntPtr(-1), rc.Left, rc.Top, 0, 0,
+                        0x0001 | 0x0010 | 0x0004);   // NOSIZE | NOACTIVATE | NOZORDER
+                if (!overlay.Visible) overlay.Show();
+                SubmitLayered(overlay.Handle, bmp, pendingW, pendingH);
+                DiagUlwUpdates++;
+                DiagUlwLastOk = true;
+                DiagRenderSize = new Size(pendingW, pendingH);
+                DiagUlwError = null;
+            }
+            catch (Exception ex)
+            {
+                DiagUlwLastOk = false;
+                DiagUlwError = ex.GetType().Name + ": " + ex.Message;
+            }
+            finally { bmp.Dispose(); }
+        }
+
+        /// <summary>把离屏 32bpp PArgb 位图以 alpha 混合一次提交成分层窗口画面。</summary>
+        static void SubmitLayered(IntPtr h, Bitmap bmp, int w, int hh)
+        {
+            var rc = new RECT();
+            if (!GetWindowRect(h, out rc)) throw new InvalidOperationException("GetWindowRect failed");
+            var dst = new POINT { X = rc.Left, Y = rc.Top };
+            var size = new SIZE { CX = w, CY = hh };
+            var src = new POINT { X = 0, Y = 0 };
+            var blend = new BLENDFUNCTION
+            {
+                BlendOp = 0,           // AC_SRC_OVER
+                BlendFlags = 0,
+                SourceConstantAlpha = 255,
+                AlphaFormat = 1        // AC_SRC_ALPHA (PArgb 位图自带逐像素 alpha)
+            };
+            // hdcDst 传 NULL 用默认调色板; 有些会话里 GetDC(NULL) 拿到的屏幕 DC 会让
+            // ULW 直接 ERROR_INVALID_PARAMETER(87)。
+            IntPtr screenDc = IntPtr.Zero;
+            IntPtr memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) throw new InvalidOperationException("CreateCompatibleDC failed");
+            IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));   // 保留 alpha 通道
+            IntPtr old = SelectObject(memDc, hbmp);
+            try
+            {
+                if (!UpdateLayeredWindow(h, screenDc, ref dst, ref size, memDc, ref src,
+                        0, ref blend, 0x00000002))    // ULW_ALPHA
+                    throw new InvalidOperationException("UpdateLayeredWindow failed err="
+                        + System.Runtime.InteropServices.Marshal.GetLastWin32Error()
+                        + " size=" + size.CX + "x" + size.CY);
+            }
+            finally
+            {
+                if (old != IntPtr.Zero) SelectObject(memDc, old);
+                if (hbmp != IntPtr.Zero) DeleteObject(hbmp);
+                DeleteDC(memDc);
+            }
         }
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         struct RECT { public int Left, Top, Right, Bottom; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct SIZE { public int CX, CY; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct BLENDFUNCTION
+        {
+            public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat;
+        }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool GetClientRect(IntPtr h, out RECT rc);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr h, out RECT rc);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetClassLongW")]
         static extern int GetClassLong(IntPtr h, int n);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetClassLongW")]
         static extern int SetClassLong(IntPtr h, int n, int v);
         [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+        static extern bool SetLayeredWindowAttributes(IntPtr h, uint crKey, byte alpha, uint flags);
         [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+        static extern bool IsWindowVisible(IntPtr h);
         [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern bool InvalidateRect(IntPtr hWnd, IntPtr rc, bool erase);
-        [System.Runtime.InteropServices.DllImport("gdi32.dll", EntryPoint = "CreateRectRgn")]
-        static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+        static extern bool IsWindow(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr hdcDst, ref POINT pptDst,
+            ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey,
+            ref BLENDFUNCTION pblend, uint dwFlags);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
-        static extern bool PtInRegion(IntPtr hRgn, int x, int y);
+        static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern bool DeleteDC(IntPtr dc);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
         static extern bool DeleteObject(IntPtr hObj);
-
-        /// <summary>
-        /// 提示框窗口的窗口过程钩子: comctl32 在弹出/定位/改尺寸时会把 Region 改回它
-        /// 自带的"经典 2px 圆角"(几乎方角), 于是我们画的 8px 圆角描边外面又露出白色
-        /// 方角。这里在**原窗口过程处理完之后**把裁剪区重设成圆角 —— 时序上必须
-        /// 在后, 所以用 NativeWindow 链住而不是定时器。
-        /// </summary>
-        sealed class TipWindowHook : NativeWindow
-        {
-            protected override void WndProc(ref Message m)
-            {
-                base.WndProc(ref m);
-                switch (m.Msg)
-                {
-                    case 0x0047:   // WM_WINDOWPOSCHANGED (弹出定位/改尺寸)
-                    case 0x0018:   // WM_SHOWWINDOW
-                        if (CornerNotCut(Handle)) ApplyRoundRegion(Handle);   // 幂等: 已经圆角就什么都不做
-                        break;
-                }
-            }
-        }
-
-        static class TipHooks
-        {
-            static readonly System.Collections.Generic.Dictionary<IntPtr, TipWindowHook> map =
-                new System.Collections.Generic.Dictionary<IntPtr, TipWindowHook>();
-
-            public static void Attach(IntPtr h)
-            {
-                if (h == IntPtr.Zero || map.ContainsKey(h)) return;
-                Prune();
-                try
-                {
-                    var hook = new TipWindowHook();
-                    hook.AssignHandle(h);      // 保存原窗口过程并链到前面
-                    map[h] = hook;
-                }
-                catch { }
-            }
-
-            /// <summary>清掉已销毁句柄 (ToolTip 会重建窗口), 免得句柄被系统复用后错链到别的窗口。</summary>
-            static void Prune()
-            {
-                var dead = new System.Collections.Generic.List<IntPtr>();
-                foreach (var kv in map)
-                    if (!IsWindow(kv.Key)) dead.Add(kv.Key);
-                foreach (IntPtr k in dead)
-                {
-                    try { map[k].ReleaseHandle(); } catch { }
-                    map.Remove(k);
-                }
-            }
-
-            [System.Runtime.InteropServices.DllImport("user32.dll")]
-            static extern bool IsWindow(IntPtr h);
-        }
     }
 
     /// <summary>

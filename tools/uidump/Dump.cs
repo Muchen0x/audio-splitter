@@ -358,8 +358,15 @@ namespace StereoSplitter
                                         if (cc.R >= 253 && cc.G >= 253 && cc.B >= 253) spill++;
                                     }
                             }
+                            // 批148: 可见内容是 ULW 叠加层; 原生窗口的 Region 只是被隐藏的旧机制,
+                            // 判溢出用解析圆角即可, 终态要求 ULW 真的提交过 + 弧外无白溢出。
+                            bool ulwOk = RoundedToolTip.DiagUlwUpdates > 0
+                                && RoundedToolTip.DiagUlwLastOk
+                                && RoundedToolTip.DiagRenderSize.Width == tr.Right - tr.Left
+                                && RoundedToolTip.DiagRenderSize.Height == tr.Bottom - tr.Top;
                             Console.Out.WriteLine("TIPPROBE-NOSPILL rgn=" + haveRgn + " white=" + spill
-                                + " verdict=" + (haveRgn && spill == 0 ? "OK" : "FAIL<<<"));
+                                + " ulw=" + RoundedToolTip.DiagUlwUpdates
+                                + " verdict=" + (spill == 0 && ulwOk ? "OK" : "FAIL<<<"));
                         }
                         Console.Out.WriteLine("TIP-RGNDUMP tooltipWindow type=" + RgnType(th)
                             + " box=" + RgnBoxStr(th)
@@ -403,11 +410,18 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
-            // 真机实拍: 主窗口里"日志"按钮的真实提示 (用户报障的同一个框), 四角压在白面板/
+            // 真机实拍 (批148): 主窗口"日志"按钮的真实提示 (用户报障的同一个框), 四角压在白面板/
             // 深色边框上 —— tipprobe 的纯灰底测不到"弧外一圈白/方角"在真实背景上的样子。
+            // 用法: realtip [截图路径] [文案(字面\n转义, 缺省=btnLog原文案)]
+            // 批148 诊断:
+            //   REALTIP-FONT/SIZE/FIT —— 测量字体 vs 绘制字体行高不一致 → 窗口偏矮 → 底部截断
+            //   REALTIP-RGNBOX        —— Region box 必须等于窗口尺寸 (尺寸竞态 → 底部被 Region 裁掉)
+            //   REALTIP-RACE          —— 同一 tip 先短后长两次弹出 (OutputCard 六控件共享 tip 的复现)
+            //   REALTIP-RADIUS        —— 提示框 vs 卡片 顶边首枚边框像素 (圆角弧度一致性)
             if (args.Length >= 1 && args[0] == "realtip")
             {
                 string path = args.Length >= 2 ? args[1] : "realtip.png";
+                string textArg = args.Length >= 3 ? args[2].Replace("\\n", "\n") : null;
                 var mf = new MainForm();
                 mf.StartPosition = FormStartPosition.Manual;
                 mf.Location = new Point(60, 60);
@@ -423,28 +437,125 @@ namespace StereoSplitter
                 }
                 else
                 {
-                    string text = tip.GetToolTip(btn);
-                    tip.Show(text, btn, new Point(Dpi.S(40), Dpi.S(26)), 8000);
+                    // OnDraw 实际用的字体: 修复后读 RoundedToolTip.drawFont 缓存字段,
+                    // 修复前字段不存在 → 回退到 Draw 事件里捕获的 e.Font。
+                    Font eFont = null;
+                    tip.Draw += delegate(object s, DrawToolTipEventArgs de)
+                    {
+                        if (de != null) eFont = de.Font;
+                    };
+                    Func<IntPtr> tipHwnd = delegate
+                    {
+                        var wf = typeof(ToolTip).GetField("window",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        object tw = wf == null ? null : wf.GetValue(tip);
+                        var hp = tw == null ? null : tw.GetType().GetProperty("Handle",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        return hp == null ? IntPtr.Zero : (IntPtr)hp.GetValue(tw, null);
+                    };
+                    TextFormatFlags fl = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix
+                        | TextFormatFlags.ExpandTabs;
+                    int padX = Dpi.S(8), padY = Dpi.S(6);   // RoundedToolTip.PadX/PadY (设计px)
+
+                    string longText = textArg ?? tip.GetToolTip(btn);
+                    string shortText = "短";
+
+                    // —— 竞态用例: 同一 tip 实例先短后长 (批148 用户"偶发显示不全"的复现路径) ——
+                    tip.SetToolTip(btn, shortText);
+                    tip.Show(shortText, btn, new Point(Dpi.S(40), Dpi.S(26)), 8000);
                     for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
-                    var wf = typeof(ToolTip).GetField("window",
-                        BindingFlags.Instance | BindingFlags.NonPublic);
-                    object tw = wf == null ? null : wf.GetValue(tip);
-                    var hp = tw == null ? null : tw.GetType().GetProperty("Handle",
-                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                    IntPtr th = hp == null ? IntPtr.Zero : (IntPtr)hp.GetValue(tw, null);
+                    IntPtr th0 = tipHwnd();
+                    var tr0 = new RECT();
+                    bool has0 = th0 != IntPtr.Zero && GetWindowRect(th0, ref tr0);
+                    Console.Out.WriteLine("REALTIP-RACE short window="
+                        + (has0 ? (tr0.Right - tr0.Left) + "x" + (tr0.Bottom - tr0.Top) : "n/a")
+                        + " rgn=" + RgnBoxStr(th0)
+                        + " popupClient=" + RoundedToolTip.DiagPopupClient
+                        + " tip=" + RoundedToolTip.DiagTipSize
+                        + " ulw=" + RoundedToolTip.DiagUlwUpdates
+                        + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
+                            ? " RACE-WINDOW" : ""));
+
+                    tip.Hide(btn);
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                    tip.SetToolTip(btn, longText);
+                    tip.Show(longText, btn, new Point(Dpi.S(40), Dpi.S(26)), 8000);
+                    for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
+                    IntPtr th = tipHwnd();
                     var tr = new RECT();
                     bool hasH = th != IntPtr.Zero && GetWindowRect(th, ref tr);
+                    // 批148 竞态实锤: OnPopup 时窗口尺寸 (popupClient) vs 目标尺寸 (tip) 不等
+                    // = native 会在 OnPopup 之后再缩放 → 若钩子没补套, 旧 Region 裁新窗口。
+                    Console.Out.WriteLine("REALTIP-RACE long popupClient=" + RoundedToolTip.DiagPopupClient
+                        + " tip=" + RoundedToolTip.DiagTipSize
+                        + " ulw=" + RoundedToolTip.DiagUlwUpdates
+                        + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
+                            ? " RACE-WINDOW" : ""));
                     Console.Out.WriteLine("REALTIP hwnd=" + th + " hasH=" + hasH
                         + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
-                        + " text='" + (text == null ? "" : text.Replace("\n", "\\n")) + "'");
+                        + " text='" + (longText == null ? "" : longText.Replace("\n", "\\n")) + "'");
                     if (hasH)
                     {
                         int rw = tr.Right - tr.Left, rh = tr.Bottom - tr.Top;
-                        Console.Out.WriteLine("REALTIP-RGN type=" + RgnType(th) + " box=" + RgnBoxStr(th)
-                            + " pt(1,1)=" + PtInRgnStr(th, 1, 1)
-                            + " pt(312,0)=" + PtInRgnStr(th, 312, 0)
-                            + " pt(308,0)=" + PtInRgnStr(th, 308, 0)
-                            + " pt(312,30)=" + PtInRgnStr(th, 312, 30));
+
+                        // —— 字体诊断: 测量用的 vs 绘制用的 vs 关联控件 ——
+                        Font mb = SystemFonts.MessageBoxFont;
+                        Font ctrl = btn.Font;
+                        Font df = Field(tip, "drawFont") as Font ?? eFont ?? ctrl;
+                        Size nMb = TextRenderer.MeasureText(longText, mb, new Size(1000, 1000), fl);
+                        Size nDf = TextRenderer.MeasureText(longText, df, new Size(1000, 1000), fl);
+                        Size nCtrl = TextRenderer.MeasureText(longText, ctrl, new Size(1000, 1000), fl);
+                        Console.Out.WriteLine("REALTIP-FONT measure='" + mb.Name + " h=" + mb.Height
+                            + "' draw='" + df.Name + " h=" + df.Height
+                            + "' control='" + ctrl.Name + " h=" + ctrl.Height + "'");
+                        Console.Out.WriteLine("REALTIP-SIZE measureNeed="
+                            + (nMb.Width + 2 * padX) + "x" + (nMb.Height + 2 * padY)
+                            + " drawNeed=" + (nDf.Width + 2 * padX) + "x" + (nDf.Height + 2 * padY)
+                            + " ctrlNeed=" + (nCtrl.Width + 2 * padX) + "x" + (nCtrl.Height + 2 * padY)
+                            + " window=" + rw + "x" + rh);
+
+                        // FIT: 按绘制字体在**实际绘制宽度** (窗口宽-左右内衬) 下需要的高度。
+                        int txtW = Math.Max(40, rw - 2 * padX);
+                        Size drawn = TextRenderer.MeasureText(longText, df, new Size(txtW, 1000), fl);
+                        int needH = drawn.Height + 2 * padY;
+                        Console.Out.WriteLine("REALTIP-FIT windowH=" + rh + " need(draw)=" + needH
+                            + " verdict=" + (rh >= needH ? "OK" : "FAIL<<<"));
+
+                        // —— 原生窗口 Region 只作诊断: 批148 后它被压成全透明, 可见形状交给叠加层 ——
+                        string boxStr = "none"; bool boxOk = false;
+                        IntPtr wrgn = CreateRectRgn(0, 0, 0, 0);
+                        int rt = GetWindowRgn(th, wrgn);
+                        if (rt >= 2)
+                        {
+                            var rc = new RECT();
+                            if (GetRgnBox(wrgn, ref rc) != 0)
+                            {
+                                boxStr = rc.Left + "," + rc.Top + "," + rc.Right + "," + rc.Bottom;
+                                boxOk = rc.Left == 0 && rc.Top == 0
+                                    && rc.Right - rc.Left == rw && rc.Bottom - rc.Top == rh;
+                            }
+                        }
+                        int ex = GetWindowLong(th, -20);              // GWL_EXSTYLE
+                        bool layered = (ex & 0x00080000) != 0;        // WS_EX_LAYERED (系统 tooltip 自带, 仅打印)
+                        // 只要求原生 Region 不比窗口小 (旧尺寸 Region 会裁掉底部); 可见内容
+                        // 是否 ULW 成功由下一行 REALTIP-ULW 判定。
+                        bool boxVerdict = rt < 2 || boxOk;
+                        Console.Out.WriteLine("REALTIP-RGNBOX box=" + boxStr + " window=" + rw + "x" + rh
+                            + " type=" + rt + " layered=" + layered
+                            + " verdict=" + (boxVerdict ? "OK" : "FAIL<<<"));
+                        // 批148: 新机制的存在性断言 —— ULW 必须真的提交过, 且渲染尺寸与窗口一致。
+                        bool ulwOk = RoundedToolTip.DiagUlwUpdates > 0
+                            && RoundedToolTip.DiagUlwLastOk
+                            && RoundedToolTip.DiagRenderSize.Width == rw
+                            && RoundedToolTip.DiagRenderSize.Height == rh
+                            && layered;
+                        Console.Out.WriteLine("REALTIP-ULW updates=" + RoundedToolTip.DiagUlwUpdates
+                            + " lastOk=" + RoundedToolTip.DiagUlwLastOk
+                            + " err=" + (RoundedToolTip.DiagUlwError ?? "-")
+                            + " render=" + RoundedToolTip.DiagRenderSize
+                            + " window=" + rw + "x" + rh
+                            + " verdict=" + (ulwOk ? "OK" : "FAIL<<<"));
+
                         using (var shot = new Bitmap(rw, rh))
                         {
                             using (var sg = Graphics.FromImage(shot))
@@ -456,6 +567,46 @@ namespace StereoSplitter
                                     wg.CopyFromScreen(tr.Left - 10, tr.Top - 10, 0, 0, wide.Size);
                                 wide.Save(path, System.Drawing.Imaging.ImageFormat.Png);
                             }
+
+                            // —— 圆角半径: 顶边首枚边框色 (203,208,216) 像素, 提示框 vs 卡片 ——
+                            int tipFirst = -1;
+                            for (int x = 0; x < rw; x++)
+                            {
+                                Color c = shot.GetPixel(x, 0);
+                                if (Math.Abs(c.R - 203) <= 25 && Math.Abs(c.G - 208) <= 25
+                                    && Math.Abs(c.B - 216) <= 25) { tipFirst = x; break; }
+                            }
+                            int cardFirst = -1;
+                            var host = Field(mf, "cardHost") as Control;
+                            if (host != null)
+                            {
+                                foreach (Control cc in host.Controls)
+                                {
+                                    var oc = cc as OutputCardControl;
+                                    if (oc == null || !oc.Visible) continue;
+                                    Rectangle cardR = oc.RectangleToScreen(oc.ClientRectangle);
+                                    if (cardR.Width < 12) break;
+                                    using (var cb = new Bitmap(24, 4))
+                                    {
+                                        using (var cg = Graphics.FromImage(cb))
+                                            cg.CopyFromScreen(cardR.Location, Point.Empty, new Size(24, 4));
+                                        for (int x = 0; x < 24; x++)
+                                        {
+                                            Color c = cb.GetPixel(x, 0);
+                                            if (Math.Abs(c.R - 203) <= 25 && Math.Abs(c.G - 208) <= 25
+                                                && Math.Abs(c.B - 216) <= 25) { cardFirst = x; break; }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            bool radOk = cardFirst >= 0
+                                ? Math.Abs(tipFirst - cardFirst) <= 1
+                                : tipFirst >= 0 && Math.Abs(tipFirst - (NoFocusSplitContainer.WindowRadiusPx - 2)) <= 2;
+                            Console.Out.WriteLine("REALTIP-RADIUS tip=" + tipFirst + " card=" + cardFirst
+                                + " rx=" + NoFocusSplitContainer.WindowRadiusPx
+                                + " verdict=" + (radOk ? "OK" : "FAIL<<<"));
+
                             // 判溢出 (纯白底不能用"数白像素", 白压白本就看不出来; 也不能只做差分 ——
                             // 背后深色日志面板两次截图间自己会动, maxdiff 实测可到 130+):
                             // 只看**圆角 Region 之外的窗口矩形**里, 显示态是亮白、而藏掉提示框后同一
@@ -467,10 +618,8 @@ namespace StereoSplitter
                             {
                                 using (var bgg = Graphics.FromImage(bg))
                                     bgg.CopyFromScreen(tr.Left, tr.Top, 0, 0, bg.Size);
-                                // 用窗口**真实 Region** 判内外 (批146 的 Region 外扩 0.5px, 与解析
-                                // 圆角差一像素弧边 —— 拿解析式判会把它误算成 Region 外)。
-                                IntPtr wrgn = CreateRectRgn(0, 0, 0, 0);
-                                bool haveRgn = GetWindowRgn(th, wrgn) >= 2;
+                                // 批148: 可见内容是 ULW 叠加层画的圆角, 原生窗口的 Region 已经被
+                                // 压成全透明, 不再代表可见形状 —— 判内外一律用解析圆角。
                                 int rr2 = NoFocusSplitContainer.WindowRadiusPx, spill = 0, painted = 0;
                                 int[] qOutMax = new int[4];
                                 for (int yy = 0; yy < rh; yy++)
@@ -478,9 +627,7 @@ namespace StereoSplitter
                                     {
                                         Color a = shot.GetPixel(xx, yy), b = bg.GetPixel(xx, yy);
                                         int d = Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B);
-                                        bool inside = haveRgn
-                                            ? PtInRegion(wrgn, xx, yy)
-                                            : InsideRoundRect(xx, yy, rw, rh, rr2);
+                                        bool inside = InsideRoundRect(xx, yy, rw, rh, rr2);
                                         if (inside)
                                         {
                                             if (d > 30) painted++;
@@ -501,6 +648,71 @@ namespace StereoSplitter
                             }
                         }
                     }
+
+                    // —— 自动悬停阶段 (用户真实操作路径): 短→长, 抓"OnPopup 套 Region 时窗口
+                    // 还是旧尺寸"的竞态窗口 (apply≠tip)。手动 tip.Show 可能走不同缩放时序,
+                    // 用户报障的是鼠标悬停自动弹出 —— 这里复刻它。 ——
+                    Func<string, string, string> autoHover = delegate(string label, string hoverText)
+                    {
+                        IntPtr thA = tipHwnd();
+                        bool vis = false;
+                        for (int i = 0; i < 40; i++)
+                        {
+                            Application.DoEvents(); System.Threading.Thread.Sleep(50);
+                            thA = tipHwnd();
+                            if (thA != IntPtr.Zero && IsWindowVisible(thA)) { vis = true; break; }
+                        }
+                        var trA = new RECT();
+                        bool hasA = vis && GetWindowRect(thA, ref trA);
+                        int winW = hasA ? trA.Right - trA.Left : 0;
+                        int winH = hasA ? trA.Bottom - trA.Top : 0;
+                        // Region box
+                        string boxA = "none"; bool boxOkA = false;
+                        IntPtr rgA = CreateRectRgn(0, 0, 0, 0);
+                        int rtA = thA == IntPtr.Zero ? 0 : GetWindowRgn(thA, rgA);
+                        if (rtA >= 2)
+                        {
+                            var rcA = new RECT();
+                            if (GetRgnBox(rgA, ref rcA) != 0)
+                            {
+                                boxA = rcA.Left + "," + rcA.Top + "," + rcA.Right + "," + rcA.Bottom;
+                                boxOkA = rcA.Left == 0 && rcA.Top == 0
+                                    && rcA.Right - rcA.Left == winW && rcA.Bottom - rcA.Top == winH;
+                            }
+                        }
+                        Size needA = TextRenderer.MeasureText(hoverText, SystemFonts.MessageBoxFont,
+                            new Size(Math.Max(40, winW - 2 * padX), 1000), fl);
+                        int needAH = needA.Height + 2 * padY;
+                        bool fitA = winH >= needAH;
+                        Console.Out.WriteLine("REALTIP-AUTO-" + label
+                            + " visible=" + vis + " window=" + winW + "x" + winH
+                            + " rgn=" + boxA + " type=" + rtA
+                            + " popupClient=" + RoundedToolTip.DiagPopupClient
+                            + " tip=" + RoundedToolTip.DiagTipSize
+                            + " need=" + needAH
+                            + " FIT=" + (fitA ? "OK" : "FAIL<<<")
+                            + " RGNBOX=" + ((rtA < 2 || boxOkA) ? "OK" : "FAIL<<<")
+                            + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
+                                ? " RACE-WINDOW" : ""));
+                        return "";
+                    };
+                    // 短: 悬停 → 记录 → 藏 → 移开
+                    tip.SetToolTip(btn, shortText);
+                    Cursor.Position = btn.PointToScreen(new Point(btn.Width / 2, btn.Height / 2));
+                    autoHover("short", shortText);
+                    tip.Hide(btn);
+                    Cursor.Position = new Point(5, 5);
+                    for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                    // 长: 换文案 → 再悬停 → 竞态窗口在此 (旧尺寸 Region vs 新尺寸窗口)
+                    tip.SetToolTip(btn, longText);
+                    Cursor.Position = btn.PointToScreen(new Point(btn.Width / 2, btn.Height / 2));
+                    autoHover("long", longText);
+                    Console.Out.WriteLine("REALTIP-AUTO ulwUpdates=" + RoundedToolTip.DiagUlwUpdates
+                        + " lastOk=" + RoundedToolTip.DiagUlwLastOk);
+                    tip.Hide(btn);
+                    Cursor.Position = new Point(5, 5);
+                    for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+
                     tip.Hide(btn);
                 }
                 mf.Close();
@@ -5218,6 +5430,8 @@ namespace StereoSplitter
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hWnd);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
         static extern int GetRgnBox(IntPtr hRgn, ref RECT rc);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
