@@ -127,6 +127,19 @@ namespace StereoSplitter
                         + " flyout=" + (flyTip == null ? "null" : flyTip.GetType().Name)
                         + " verdict=" + (mainTip is RoundedToolTip && flyTip is RoundedToolTip
                             ? "OK" : "FAIL<<<"));
+
+                    // 批153: 规格行标注与运行状态字都要有提示框, 且文案同时解释角标含义
+                    // 与"开始分流后显示水位"。两者共用同一块空地, 运行/空闲两态都能悬停读到。
+                    ToolTip topTip = mainTip as ToolTip;
+                    Control badge = Field(mf, "flwSpecChannels") as Control;
+                    Control runState = Field(mf, "lblRunState") as Control;
+                    string badgeTip = topTip != null && badge != null ? topTip.GetToolTip(badge) : "";
+                    string stateTip = topTip != null && runState != null ? topTip.GetToolTip(runState) : "";
+                    bool tipOk = !string.IsNullOrEmpty(badgeTip) && badgeTip == stateTip
+                        && badgeTip.Contains("水位") && badgeTip.Contains("分流")
+                        && badgeTip.Contains("声道");
+                    Console.Out.WriteLine("SPEC-TIP badge='" + badgeTip + "' state='" + stateTip
+                        + "' verdict=" + (tipOk ? "OK" : "FAIL<<<"));
                     Func<string, MenuRow> findRow = delegate(string prefix)
                     {
                         foreach (Control c in fy.Content.Controls)
@@ -416,7 +429,8 @@ namespace StereoSplitter
             if (args.Length >= 1 && args[0] == "realtip")
             {
                 string path = args.Length >= 2 ? args[1] : "realtip.png";
-                string textArg = args.Length >= 3 ? args[2].Replace("\\n", "\n") : null;
+                string textArg = args.Length >= 3 && args[2].Length > 0
+                    ? args[2].Replace("\\n", "\n") : null;   // 空串 = 用关联控件的实际文案 (批153)
                 var mf = new MainForm();
                 mf.StartPosition = FormStartPosition.Manual;
                 mf.Location = new Point(60, 60);
@@ -424,7 +438,9 @@ namespace StereoSplitter
                 mf.Show();
                 mf.Activate();
                 for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
-                Control btn = Field(mf, "btnLog") as Control;
+                // 批153: 可选第4参 = 关联控件字段名 (缺省 btnLog), 用来实拍规格行标注的提示框。
+                string ctrlField = args.Length >= 4 ? args[3] : "btnLog";
+                Control btn = Field(mf, ctrlField) as Control;
                 ToolTip tip = Field(mf, "tipTop") as ToolTip;
                 if (btn == null || tip == null)
                 {
@@ -3920,7 +3936,8 @@ namespace StereoSplitter
                         for (int i = 0; i < 5; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
                     }
                     int repaints = (int)Field(mf, "restoreRepaints");
-                    bool composited = (bool)Field(mf, "ResizeComposited");
+                    // ResizeComposited 是属性不是字段 (Field 只反射字段, 读到 null → 拆箱抛异常)
+                    bool composited = Property(mf, "ResizeComposited");
                     Console.Out.WriteLine("MINFADE worst=" + worst + " repaints=" + repaints
                         + " composited=" + composited
                         + " verdict=" + (worst == 0 && repaints >= 6 && composited ? "OK" : "FAIL<<<"));

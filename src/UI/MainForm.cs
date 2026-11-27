@@ -117,6 +117,13 @@ namespace StereoSplitter
         const int TitleBarDesignHeight = 32;
         SettingsFlyout settingsFlyout;     // 打开中的"更多"弹层 (null = 未打开)
         ToolTip tipTop;                    // 顶部控件提示 (需要随状态刷新设置按钮的文案)
+        /// <summary>
+        /// 规格行标注与运行状态字共用的提示文案 (批153)。两者占同一块空地、随分流状态互相替换,
+        /// 文案同时解释角标含义与"开始分流后这一行改显示水位", 运行/空闲两态悬停都有说明。
+        /// </summary>
+        internal const string SpecBadgeTipText =
+            "当前规格下各逻辑声道的输出路数: 声道名旁的蓝色数字 = 接了几路输出, 灰色 = 还没接。\n" +
+            "开始分流后这一行改为显示运行状态与缓冲水位（调节/最低/欠载），详情见日志。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -724,6 +731,11 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
             tipTop.SetToolTip(nudWaterInterval, "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n随时可改，回车提交。");
+            // 批153: 规格行标注 (声道名 + 输出路数角标) 原先是唯一没提示框的顶部控件。
+            // 它与 lblRunState 共用同一块空地、开始分流后互相替换 —— 两个都要挂, 文案里
+            // 一并说清角标含义与"开始分流后这一行显示水位", 免得运行时悬停没说明。
+            tipTop.SetToolTip(flwSpecChannels, SpecBadgeTipText);
+            tipTop.SetToolTip(lblRunState, SpecBadgeTipText);
             RefreshSettingsTip();
             // 增益/主音量两行的滑条宽度跟面板宽度走 (窗口拉宽自动变长);
             // 顶部三行与日志标题行同理, 窗口变窄时右侧控件贴右缘, 不会越界截断
