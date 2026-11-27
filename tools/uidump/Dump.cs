@@ -415,6 +415,7 @@ namespace StereoSplitter
             // 用法: realtip [截图路径] [文案(字面\n转义, 缺省=btnLog原文案)]
             // 批148 诊断:
             //   REALTIP-FONT/SIZE/FIT —— 测量字体 vs 绘制字体行高不一致 → 窗口偏矮 → 底部截断
+            //   REALTIP-UIFONT        —— 批149: 提示框字体必须与关联控件 (项目基准字体) 完全一致
             //   REALTIP-RGNBOX        —— Region box 必须等于窗口尺寸 (尺寸竞态 → 底部被 Region 裁掉)
             //   REALTIP-RACE          —— 同一 tip 先短后长两次弹出 (OutputCard 六控件共享 tip 的复现)
             //   REALTIP-RADIUS        —— 提示框 vs 卡片 顶边首枚边框像素 (圆角弧度一致性)
@@ -437,8 +438,8 @@ namespace StereoSplitter
                 }
                 else
                 {
-                    // OnDraw 实际用的字体: 修复后读 RoundedToolTip.drawFont 缓存字段,
-                    // 修复前字段不存在 → 回退到 Draw 事件里捕获的 e.Font。
+                    // OnDraw 实际用的字体: 批149 起从 RoundedToolTip.DiagTipFont 读
+                    // (UiDraw.UiFont, 与其余组件同源); 拿不到时回退到 Draw 事件的 e.Font。
                     Font eFont = null;
                     tip.Draw += delegate(object s, DrawToolTipEventArgs de)
                     {
@@ -499,15 +500,23 @@ namespace StereoSplitter
                         int rw = tr.Right - tr.Left, rh = tr.Bottom - tr.Top;
 
                         // —— 字体诊断: 测量用的 vs 绘制用的 vs 关联控件 ——
-                        Font mb = SystemFonts.MessageBoxFont;
+                        Font mb = RoundedToolTip.DiagTipFont ?? SystemFonts.MessageBoxFont;
                         Font ctrl = btn.Font;
-                        Font df = Field(tip, "drawFont") as Font ?? eFont ?? ctrl;
+                        Font df = RoundedToolTip.DiagTipFont ?? eFont ?? ctrl;
                         Size nMb = TextRenderer.MeasureText(longText, mb, new Size(1000, 1000), fl);
                         Size nDf = TextRenderer.MeasureText(longText, df, new Size(1000, 1000), fl);
                         Size nCtrl = TextRenderer.MeasureText(longText, ctrl, new Size(1000, 1000), fl);
                         Console.Out.WriteLine("REALTIP-FONT measure='" + mb.Name + " h=" + mb.Height
                             + "' draw='" + df.Name + " h=" + df.Height
                             + "' control='" + ctrl.Name + " h=" + ctrl.Height + "'");
+                        // 批149: 提示框字体与关联控件 (MainForm 基准字体) 必须同源。
+                        bool fontSame = df.Name == ctrl.Name
+                            && Math.Abs(df.Size - ctrl.Size) < 0.01f
+                            && df.Style == ctrl.Style
+                            && df.Height == ctrl.Height;
+                        Console.Out.WriteLine("REALTIP-UIFONT tip='" + df.Name + " " + df.Size + "pt h=" + df.Height
+                            + "' control='" + ctrl.Name + " " + ctrl.Size + "pt h=" + ctrl.Height
+                            + "' verdict=" + (fontSame ? "OK" : "FAIL<<<"));
                         Console.Out.WriteLine("REALTIP-SIZE measureNeed="
                             + (nMb.Width + 2 * padX) + "x" + (nMb.Height + 2 * padY)
                             + " drawNeed=" + (nDf.Width + 2 * padX) + "x" + (nDf.Height + 2 * padY)
@@ -680,7 +689,8 @@ namespace StereoSplitter
                                     && rcA.Right - rcA.Left == winW && rcA.Bottom - rcA.Top == winH;
                             }
                         }
-                        Size needA = TextRenderer.MeasureText(hoverText, SystemFonts.MessageBoxFont,
+                        Size needA = TextRenderer.MeasureText(hoverText,
+                            RoundedToolTip.DiagTipFont ?? SystemFonts.MessageBoxFont,
                             new Size(Math.Max(40, winW - 2 * padX), 1000), fl);
                         int needAH = needA.Height + 2 * padY;
                         bool fitA = winH >= needAH;

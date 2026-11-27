@@ -4052,10 +4052,10 @@ namespace StereoSplitter
         {
             ToolTip tip = (ToolTip)sender;
             string text = e.AssociatedControl == null ? "" : tip.GetToolTip(e.AssociatedControl);
-            // 批148: 测量与绘制统一用 MessageBoxFont —— 批146 遗留的问题是 OnPopup 按
-            // MessageBoxFont 量、OnDraw 用 e.Font 画, 虽然当前两者行高相同, 但任何主题
-            // 切换都可能让它们再次分叉, 造成窗口偏矮、底部文字被裁。
-            Font font = SystemFonts.MessageBoxFont;
+            // 批149: 测量与绘制统一用项目基准字体 (UiDraw.UiFont), 与其余组件同源 ——
+            // 原先用的 SystemFonts.MessageBoxFont 随系统主题/语言漂移, 会和控件字体分叉,
+            // 造成窗口偏矮、底部文字被裁或字重不一致。
+            Font font = UiDraw.UiFont;
             TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix
                 | TextFormatFlags.ExpandTabs;
             Size ts = TextRenderer.MeasureText(text, font, new Size(1000, 1000), flags);
@@ -4103,6 +4103,7 @@ namespace StereoSplitter
         /// <summary>批148 诊断: popupClient 是 OnPopup 拿到的旧 client 尺寸, tip 是 ToolTipSize。</summary>
         internal static Size DiagPopupClient;
         internal static Size DiagTipSize;
+        internal static Font DiagTipFont { get { return UiDraw.UiFont; } }   // 批149: 实际测量/绘制字体 (探针断言)
         internal static int DiagUlwUpdates;      // 成功 UpdateLayeredWindow 的次数
         internal static bool DiagUlwLastOk;      // 最近一次 ULW 是否成功
         internal static Size DiagRenderSize;     // 最近一次离屏位图尺寸
@@ -4192,7 +4193,7 @@ namespace StereoSplitter
                     int px = Dpi.S(PadX), py = Dpi.S(PadY);
                     Rectangle textRect = new Rectangle(px, py,
                         Math.Max(1, w - 2 * px), Math.Max(1, hh - 2 * py));
-                    TextRenderer.DrawText(g, e.ToolTipText, SystemFonts.MessageBoxFont, textRect,
+                    TextRenderer.DrawText(g, e.ToolTipText, UiDraw.UiFont, textRect,
                         Color.FromArgb(44, 44, 42),
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
                         | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
@@ -4350,7 +4351,7 @@ namespace StereoSplitter
         {
             if (string.IsNullOrEmpty(text)) { Hide(); return; }
             tipText = text;
-            Size ts = TextRenderer.MeasureText(text, SystemFonts.MessageBoxFont, new Size(1000, 1000),
+            Size ts = TextRenderer.MeasureText(text, UiDraw.UiFont, new Size(1000, 1000),
                 TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
             Size = new Size(ts.Width + Dpi.S(PadX) * 2, ts.Height + Dpi.S(PadY) * 2);
             Rectangle wa = Screen.FromPoint(screenPoint).WorkingArea;
@@ -4389,7 +4390,7 @@ namespace StereoSplitter
                 e.Graphics.FillPath(bg, path);
                 e.Graphics.DrawPath(pen, path);
             }
-            TextRenderer.DrawText(e.Graphics, tipText, SystemFonts.MessageBoxFont,
+            TextRenderer.DrawText(e.Graphics, tipText, UiDraw.UiFont,
                 Rectangle.Inflate(ClientRectangle, -Dpi.S(PadX), -Dpi.S(PadY)),
                 Color.FromArgb(44, 44, 42),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
@@ -4400,6 +4401,13 @@ namespace StereoSplitter
     /// <summary>自绘用的公共绘制工具。</summary>
     static class UiDraw
     {
+        /// <summary>
+        /// 项目统一 UI 字体: 与 MainForm / AddOutputDialog / SettingsFlyout / 校准窗的基准字体
+        /// 完全同源 (Microsoft YaHei UI 9pt)。提示框测量与绘制必须共用它 —— 不用
+        /// SystemFonts.MessageBoxFont: 那个随系统主题/语言漂移, 会和其余组件字体分叉。
+        /// </summary>
+        public static readonly Font UiFont = new Font("Microsoft YaHei UI", 9F);
+
         /// <summary>
         /// 圆角矩形路径 (浮点版)。**1px 描边必须用它**: 传 (0.5, 0.5, W-1, H-1) 让笔心落在像素中心,
         /// 线正好覆盖一整列像素, 是纯黑; 用整数矩形时笔心在像素边界上, 抗锯齿把 1px 拆成
