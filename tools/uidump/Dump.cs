@@ -358,15 +358,9 @@ namespace StereoSplitter
                                         if (cc.R >= 253 && cc.G >= 253 && cc.B >= 253) spill++;
                                     }
                             }
-                            // 批148: 可见内容是 ULW 叠加层; 原生窗口的 Region 只是被隐藏的旧机制,
-                            // 判溢出用解析圆角即可, 终态要求 ULW 真的提交过 + 弧外无白溢出。
-                            bool ulwOk = RoundedToolTip.DiagUlwUpdates > 0
-                                && RoundedToolTip.DiagUlwLastOk
-                                && RoundedToolTip.DiagRenderSize.Width == tr.Right - tr.Left
-                                && RoundedToolTip.DiagRenderSize.Height == tr.Bottom - tr.Top;
+                            // 批150: 回到 owner-draw + Region 裁剪 —— 必须有 Region, 且弧外无白溢出。
                             Console.Out.WriteLine("TIPPROBE-NOSPILL rgn=" + haveRgn + " white=" + spill
-                                + " ulw=" + RoundedToolTip.DiagUlwUpdates
-                                + " verdict=" + (spill == 0 && ulwOk ? "OK" : "FAIL<<<"));
+                                + " verdict=" + (haveRgn && spill == 0 ? "OK" : "FAIL<<<"));
                         }
                         Console.Out.WriteLine("TIP-RGNDUMP tooltipWindow type=" + RgnType(th)
                             + " box=" + RgnBoxStr(th)
@@ -416,7 +410,7 @@ namespace StereoSplitter
             // 批148 诊断:
             //   REALTIP-FONT/SIZE/FIT —— 测量字体 vs 绘制字体行高不一致 → 窗口偏矮 → 底部截断
             //   REALTIP-UIFONT        —— 批149: 提示框字体必须与关联控件 (项目基准字体) 完全一致
-            //   REALTIP-RGNBOX        —— Region box 必须等于窗口尺寸 (尺寸竞态 → 底部被 Region 裁掉)
+            //   REALTIP-RGNBOX        —— 批150: Region box 必须覆盖窗口尺寸 (尺寸竞态 → 底部被裁)
             //   REALTIP-RACE          —— 同一 tip 先短后长两次弹出 (OutputCard 六控件共享 tip 的复现)
             //   REALTIP-RADIUS        —— 提示框 vs 卡片 顶边首枚边框像素 (圆角弧度一致性)
             if (args.Length >= 1 && args[0] == "realtip")
@@ -473,7 +467,7 @@ namespace StereoSplitter
                         + " rgn=" + RgnBoxStr(th0)
                         + " popupClient=" + RoundedToolTip.DiagPopupClient
                         + " tip=" + RoundedToolTip.DiagTipSize
-                        + " ulw=" + RoundedToolTip.DiagUlwUpdates
+                        + " rgnFixes=" + RoundedToolTip.DiagRegionFixes
                         + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
                             ? " RACE-WINDOW" : ""));
 
@@ -489,7 +483,7 @@ namespace StereoSplitter
                     // = native 会在 OnPopup 之后再缩放 → 若钩子没补套, 旧 Region 裁新窗口。
                     Console.Out.WriteLine("REALTIP-RACE long popupClient=" + RoundedToolTip.DiagPopupClient
                         + " tip=" + RoundedToolTip.DiagTipSize
-                        + " ulw=" + RoundedToolTip.DiagUlwUpdates
+                        + " rgnFixes=" + RoundedToolTip.DiagRegionFixes
                         + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
                             ? " RACE-WINDOW" : ""));
                     Console.Out.WriteLine("REALTIP hwnd=" + th + " hasH=" + hasH
@@ -530,7 +524,10 @@ namespace StereoSplitter
                         Console.Out.WriteLine("REALTIP-FIT windowH=" + rh + " need(draw)=" + needH
                             + " verdict=" + (rh >= needH ? "OK" : "FAIL<<<"));
 
-                        // —— 原生窗口 Region 只作诊断: 批148 后它被压成全透明, 可见形状交给叠加层 ——
+                        // —— 原生窗口 Region 是可见裁剪形状 (批150 回到 owner-draw + Region) ——
+                        // box 必须**覆盖**窗口尺寸: Region 按外扩 0.5px 路径栅格化, GetRgnBox
+                        // 会有 ±1px 偏差, 用精确相等会误报。旧尺寸 Region 裁新窗口 = 底部截断,
+                        // 这里用 >= rw-2 / rh-2 判据 (Region 按外扩 0.5px 路径栅格化)。
                         string boxStr = "none"; bool boxOk = false;
                         IntPtr wrgn = CreateRectRgn(0, 0, 0, 0);
                         int rt = GetWindowRgn(th, wrgn);
@@ -540,30 +537,15 @@ namespace StereoSplitter
                             if (GetRgnBox(wrgn, ref rc) != 0)
                             {
                                 boxStr = rc.Left + "," + rc.Top + "," + rc.Right + "," + rc.Bottom;
-                                boxOk = rc.Left == 0 && rc.Top == 0
-                                    && rc.Right - rc.Left == rw && rc.Bottom - rc.Top == rh;
+                                boxOk = (rc.Right - rc.Left) >= rw - 2 && (rc.Bottom - rc.Top) >= rh - 2;
                             }
                         }
-                        int ex = GetWindowLong(th, -20);              // GWL_EXSTYLE
-                        bool layered = (ex & 0x00080000) != 0;        // WS_EX_LAYERED (系统 tooltip 自带, 仅打印)
-                        // 只要求原生 Region 不比窗口小 (旧尺寸 Region 会裁掉底部); 可见内容
-                        // 是否 ULW 成功由下一行 REALTIP-ULW 判定。
-                        bool boxVerdict = rt < 2 || boxOk;
                         Console.Out.WriteLine("REALTIP-RGNBOX box=" + boxStr + " window=" + rw + "x" + rh
-                            + " type=" + rt + " layered=" + layered
-                            + " verdict=" + (boxVerdict ? "OK" : "FAIL<<<"));
-                        // 批148: 新机制的存在性断言 —— ULW 必须真的提交过, 且渲染尺寸与窗口一致。
-                        bool ulwOk = RoundedToolTip.DiagUlwUpdates > 0
-                            && RoundedToolTip.DiagUlwLastOk
-                            && RoundedToolTip.DiagRenderSize.Width == rw
-                            && RoundedToolTip.DiagRenderSize.Height == rh
-                            && layered;
-                        Console.Out.WriteLine("REALTIP-ULW updates=" + RoundedToolTip.DiagUlwUpdates
-                            + " lastOk=" + RoundedToolTip.DiagUlwLastOk
-                            + " err=" + (RoundedToolTip.DiagUlwError ?? "-")
-                            + " render=" + RoundedToolTip.DiagRenderSize
-                            + " window=" + rw + "x" + rh
-                            + " verdict=" + (ulwOk ? "OK" : "FAIL<<<"));
+                            + " type=" + rt
+                            + " verdict=" + (rt >= 2 && boxOk ? "OK" : "FAIL<<<"));
+                        // 批150: Region 尺寸竞态的兜底修复次数 (Popup 按目标尺寸套 + Draw/hook 补套)。
+                        Console.Out.WriteLine("REALTIP-REGION fixes=" + RoundedToolTip.DiagRegionFixes
+                            + " window=" + rw + "x" + rh);
 
                         using (var shot = new Bitmap(rw, rh))
                         {
@@ -685,8 +667,8 @@ namespace StereoSplitter
                             if (GetRgnBox(rgA, ref rcA) != 0)
                             {
                                 boxA = rcA.Left + "," + rcA.Top + "," + rcA.Right + "," + rcA.Bottom;
-                                boxOkA = rcA.Left == 0 && rcA.Top == 0
-                                    && rcA.Right - rcA.Left == winW && rcA.Bottom - rcA.Top == winH;
+                                boxOkA = (rcA.Right - rcA.Left) >= winW - 2
+                                    && (rcA.Bottom - rcA.Top) >= winH - 2;
                             }
                         }
                         Size needA = TextRenderer.MeasureText(hoverText,
@@ -701,7 +683,7 @@ namespace StereoSplitter
                             + " tip=" + RoundedToolTip.DiagTipSize
                             + " need=" + needAH
                             + " FIT=" + (fitA ? "OK" : "FAIL<<<")
-                            + " RGNBOX=" + ((rtA < 2 || boxOkA) ? "OK" : "FAIL<<<")
+                            + " RGNBOX=" + ((rtA >= 2 && boxOkA) ? "OK" : "FAIL<<<")
                             + (RoundedToolTip.DiagPopupClient != RoundedToolTip.DiagTipSize
                                 ? " RACE-WINDOW" : ""));
                         return "";
@@ -717,8 +699,7 @@ namespace StereoSplitter
                     tip.SetToolTip(btn, longText);
                     Cursor.Position = btn.PointToScreen(new Point(btn.Width / 2, btn.Height / 2));
                     autoHover("long", longText);
-                    Console.Out.WriteLine("REALTIP-AUTO ulwUpdates=" + RoundedToolTip.DiagUlwUpdates
-                        + " lastOk=" + RoundedToolTip.DiagUlwLastOk);
+                    Console.Out.WriteLine("REALTIP-AUTO rgnFixes=" + RoundedToolTip.DiagRegionFixes);
                     tip.Hide(btn);
                     Cursor.Position = new Point(5, 5);
                     for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
