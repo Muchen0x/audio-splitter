@@ -118,12 +118,19 @@ namespace StereoSplitter
         SettingsFlyout settingsFlyout;     // 打开中的"更多"弹层 (null = 未打开)
         ToolTip tipTop;                    // 顶部控件提示 (需要随状态刷新设置按钮的文案)
         /// <summary>
-        /// 规格行标注与运行状态字共用的提示文案 (批153)。两者占同一块空地、随分流状态互相替换,
-        /// 文案同时解释角标含义与"开始分流后这一行改显示水位", 运行/空闲两态悬停都有说明。
+        /// 规格行标注的提示文案 (批154)。只解释标注本身 —— 声道名与输出路数角标。
+        /// 未分流时标注在场, 那时没有水位可讲, 所以这里不掺任何水位/分流描述。
         /// </summary>
         internal const string SpecBadgeTipText =
-            "当前规格下各逻辑声道的输出路数: 声道名旁的蓝色数字 = 接了几路输出, 灰色 = 还没接。\n" +
-            "开始分流后这一行改为显示运行状态与缓冲水位（调节/最低/欠载），详情见日志。";
+            "当前规格下各逻辑声道的输出路数: 声道名旁的蓝色数字 = 该声道接了几路输出, 灰色 = 还没接。";
+
+        /// <summary>
+        /// 运行状态字的提示文案 (批154)。分流后这一行替换标注、显示状态与缓冲水位,
+        /// 提示只解释水位监控这一功能本身 (定时写日志的间隔、0=关闭), 不掺标注的角标说明。
+        /// </summary>
+        internal const string RunStateTipText =
+            "这一行分流后显示运行状态与缓冲水位。\n" +
+            "缓冲水位由日志标题行的「水位 N 秒」监控定时写入日志（0 = 关闭监控）; 这里只显示简版, 完整数值见日志。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -731,11 +738,11 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
             tipTop.SetToolTip(nudWaterInterval, "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n随时可改，回车提交。");
-            // 批153: 规格行标注 (声道名 + 输出路数角标) 原先是唯一没提示框的顶部控件。
-            // 它与 lblRunState 共用同一块空地、开始分流后互相替换 —— 两个都要挂, 文案里
-            // 一并说清角标含义与"开始分流后这一行显示水位", 免得运行时悬停没说明。
+            // 批154: 规格行标注与运行状态字各挂各的提示 —— 标注只讲角标 (未分流时在场,
+            // 没有水位可讲), 状态字只讲水位监控 (分流后替换标注)。批153 两者共用一份文案
+            // 导致标注描述掺了水位、水位描述掺了标注, 已拆开。
             tipTop.SetToolTip(flwSpecChannels, SpecBadgeTipText);
-            tipTop.SetToolTip(lblRunState, SpecBadgeTipText);
+            tipTop.SetToolTip(lblRunState, RunStateTipText);
             RefreshSettingsTip();
             // 增益/主音量两行的滑条宽度跟面板宽度走 (窗口拉宽自动变长);
             // 顶部三行与日志标题行同理, 窗口变窄时右侧控件贴右缘, 不会越界截断

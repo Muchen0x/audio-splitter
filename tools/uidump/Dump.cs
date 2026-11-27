@@ -128,18 +128,28 @@ namespace StereoSplitter
                         + " verdict=" + (mainTip is RoundedToolTip && flyTip is RoundedToolTip
                             ? "OK" : "FAIL<<<"));
 
-                    // 批153: 规格行标注与运行状态字都要有提示框, 且文案同时解释角标含义
-                    // 与"开始分流后显示水位"。两者共用同一块空地, 运行/空闲两态都能悬停读到。
+                    // 批154: 标注与状态字各挂各的提示 —— 标注只讲角标 (未分流时在场, 不掺水位),
+                    // 状态字只讲水位监控 (分流后在场, 不掺角标)。两份文案不得相同、不得串味。
                     ToolTip topTip = mainTip as ToolTip;
                     Control badge = Field(mf, "flwSpecChannels") as Control;
                     Control runState = Field(mf, "lblRunState") as Control;
                     string badgeTip = topTip != null && badge != null ? topTip.GetToolTip(badge) : "";
                     string stateTip = topTip != null && runState != null ? topTip.GetToolTip(runState) : "";
-                    bool tipOk = !string.IsNullOrEmpty(badgeTip) && badgeTip == stateTip
-                        && badgeTip.Contains("水位") && badgeTip.Contains("分流")
-                        && badgeTip.Contains("声道");
+                    // 标注: 有声道/角标, 无水位/分流/监控
+                    bool badgeOk = !string.IsNullOrEmpty(badgeTip)
+                        && badgeTip.Contains("声道") && badgeTip.Contains("蓝色数字")
+                        && !badgeTip.Contains("水位") && !badgeTip.Contains("分流")
+                        && !badgeTip.Contains("监控");
+                    // 状态字: 有水位监控/日志/间隔, 无角标/声道名
+                    bool stateOk = !string.IsNullOrEmpty(stateTip)
+                        && stateTip.Contains("水位") && stateTip.Contains("监控")
+                        && stateTip.Contains("日志") && stateTip.Contains("关闭")
+                        && !stateTip.Contains("角标") && !stateTip.Contains("蓝色数字");
+                    bool tipOk = badgeOk && stateOk && badgeTip != stateTip;
                     Console.Out.WriteLine("SPEC-TIP badge='" + badgeTip + "' state='" + stateTip
-                        + "' verdict=" + (tipOk ? "OK" : "FAIL<<<"));
+                        + "' badge=" + (badgeOk ? "OK" : "FAIL<<<")
+                        + " state=" + (stateOk ? "OK" : "FAIL<<<")
+                        + " verdict=" + (tipOk ? "OK" : "FAIL<<<"));
                     Func<string, MenuRow> findRow = delegate(string prefix)
                     {
                         foreach (Control c in fy.Content.Controls)
@@ -440,6 +450,9 @@ namespace StereoSplitter
                 for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
                 // 批153: 可选第4参 = 关联控件字段名 (缺省 btnLog), 用来实拍规格行标注的提示框。
                 string ctrlField = args.Length >= 4 ? args[3] : "btnLog";
+                // RADIUS (与卡片比弧度) 和 AUTO (真鼠标悬停竞态) 两段专为 btnLog 设计:
+                // 指定别的控件时跳过 —— 如规格行状态字未分流时隐藏, 悬停不到; 它也远离卡片, 无可比弧度。
+                bool isDefaultCtrl = ctrlField == "btnLog";
                 Control btn = Field(mf, ctrlField) as Control;
                 ToolTip tip = Field(mf, "tipTop") as ToolTip;
                 if (btn == null || tip == null)
@@ -612,7 +625,9 @@ namespace StereoSplitter
                                 : tipFirst >= 0 && Math.Abs(tipFirst - (NoFocusSplitContainer.WindowRadiusPx - 2)) <= 2;
                             Console.Out.WriteLine("REALTIP-RADIUS tip=" + tipFirst + " card=" + cardFirst
                                 + " rx=" + NoFocusSplitContainer.WindowRadiusPx
-                                + " verdict=" + (radOk ? "OK" : "FAIL<<<"));
+                                + (isDefaultCtrl
+                                    ? " verdict=" + (radOk ? "OK" : "FAIL<<<")
+                                    : " verdict=SKIP(非btnLog)"));
 
                             // 判溢出 (纯白底不能用"数白像素", 白压白本就看不出来; 也不能只做差分 ——
                             // 背后深色日志面板两次截图间自己会动, maxdiff 实测可到 130+):
@@ -659,6 +674,9 @@ namespace StereoSplitter
                     // —— 自动悬停阶段 (用户真实操作路径): 短→长, 抓"OnPopup 套 Region 时窗口
                     // 还是旧尺寸"的竞态窗口 (apply≠tip)。手动 tip.Show 可能走不同缩放时序,
                     // 用户报障的是鼠标悬停自动弹出 —— 这里复刻它。 ——
+                    // 批154: 仅默认 btnLog 跑 (指定控件如未分流时隐藏的 lblRunState 悬停不到)。
+                    if (isDefaultCtrl)
+                    {
                     Func<string, string, string> autoHover = delegate(string label, string hoverText)
                     {
                         IntPtr thA = tipHwnd();
@@ -721,6 +739,7 @@ namespace StereoSplitter
                     for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
 
                     tip.Hide(btn);
+                    } // isDefaultCtrl
                 }
                 mf.Close();
                 mf.Dispose();
