@@ -1328,6 +1328,7 @@ namespace StereoSplitter
         // 批131: 缩放防闪合成开关的诊断计数 (探针读)。
         internal int resizeGuardBegins, resizeGuardEnds;
         internal int resizeDepth;   // 批132: ENTER/EXIT 配对深度 (EXIT 后可能紧接新一轮 ENTER)
+        internal int restoreRepaints;  // 批152: 最小化恢复强刷次数 (探针读)
         internal bool ResizeComposited { get { return IsHandleCreated && ResizeFlickerGuard.IsComposited(Handle); } }
 
         protected override void OnResize(EventArgs e)
@@ -1353,8 +1354,30 @@ namespace StereoSplitter
                 if (lastWindowState != FormWindowState.Normal && !normalBounds.IsEmpty)
                 {
                     // 恢复瞬间: 只在从**最小化**来时开观察窗 (最大化还原走下面的下一轮路径)。
-                    watchRestoreTicks = lastWindowState == FormWindowState.Minimized
-                        ? Environment.TickCount : -1;
+                    bool fromMin = lastWindowState == FormWindowState.Minimized;
+                    watchRestoreTicks = fromMin ? Environment.TickCount : -1;
+                    // 批152: 常开 WS_EX_COMPOSITED 时恢复那一帧只有子控件重画, 父窗口/容器
+                    // 背景的 WM_PAINT 没来 → 窗口空白处透出后面的程序。排队强刷整窗一次。
+                    if (fromMin)
+                    {
+                        restoreRepaints++;
+                        BeginInvoke((Action)(() =>
+                        {
+                            try
+                            {
+                                if (IsDisposed || WindowState != FormWindowState.Normal) return;
+                                // 批152: 合成位常开时恢复帧只合成子控件、父窗背景 WM_PAINT
+                                // 被 DWM 跳过。短暂摘掉合成位, 让窗口走普通逐 HWND 绘制补一次
+                                // 整窗背景, 再挂回去 (批134 "动态改不生效" 指的是缩放防闪,
+                                // 这里只用一次强刷, 不依赖它持续生效)。
+                                ResizeFlickerGuard.SetComposited(Handle, false);
+                                RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero,
+                                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                                ResizeFlickerGuard.SetComposited(Handle, true);
+                            }
+                            catch { }
+                        }));
+                    }
                     Size target = normalBounds.Size;
                     if (Bounds.Size != target)
                     {
@@ -1481,6 +1504,17 @@ namespace StereoSplitter
         const int SWP_NOSIZE = 0x0001;
         const int WM_WINDOWPOSCHANGING = 0x0046;
         const int WM_ENTERSIZEMOVE = 0x0231;
+
+        // 批152: 最小化恢复后的整窗强制重绘所需的 RedrawWindow 标志。
+        // 常开 WS_EX_COMPOSITED 时恢复那一帧 DWM 只合成子控件, 父窗口/容器背景的
+        // WM_PAINT 被跳过 —— 窗口空白处就会透出后面的程序 (见 ClampRestoredBounds)。
+        const uint RDW_INVALIDATE = 0x0001;
+        const uint RDW_ERASE = 0x0004;
+        const uint RDW_ALLCHILDREN = 0x0080;
+        const uint RDW_UPDATENOW = 0x0100;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern IntPtr MonitorFromWindow(IntPtr hwnd, int dwFlags);

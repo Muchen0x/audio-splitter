@@ -3851,6 +3851,85 @@ namespace StereoSplitter
                 return;
             }
 
+            // 批152: 快速最小化/恢复后窗口背景部分透明 —— 复现探针。
+            // 背后放一块纯品红窗口, 主窗口 TopMost 压在上面。若恢复后主窗口内部
+            // 出现品红像素, 说明"窗口/容器背景没画"而透出了后面的窗口。
+            if (args.Length >= 1 && args[0] == "minfade")
+            {
+                Func<Form, int, Bitmap> snap = delegate(Form target, int tag)
+                {
+                    Rectangle r = target.RectangleToScreen(target.ClientRectangle);
+                    r.Inflate(-14, -14);   // 避开自绘圆角 (圆角处本就该透出背景)
+                    if (r.Width <= 8 || r.Height <= 8) return null;
+                    var bmp = new Bitmap(r.Width, r.Height);
+                    using (var g = Graphics.FromImage(bmp))
+                        g.CopyFromScreen(r.Location, Point.Empty, r.Size);
+                    bmp.Save("minfade-" + tag + ".png", System.Drawing.Imaging.ImageFormat.Png);
+                    return bmp;
+                };
+                Func<Bitmap, int> magenta = delegate(Bitmap bmp)
+                {
+                    if (bmp == null) return -1;
+                    int hits = 0;
+                    for (int y = 0; y < bmp.Height; y += 2)
+                        for (int x = 0; x < bmp.Width; x += 2)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            if (c.R > 200 && c.G < 70 && c.B > 200) hits++;
+                        }
+                    return hits;
+                };
+
+                using (var bg = new Form())
+                {
+                    bg.FormBorderStyle = FormBorderStyle.None;
+                    bg.StartPosition = FormStartPosition.Manual;
+                    bg.Location = new Point(40, 40);
+                    bg.Size = new Size(980, 760);
+                    bg.BackColor = Color.Magenta;
+                    bg.Show();
+                    Application.DoEvents();
+
+                    var mf = new MainForm();
+                    mf.StartPosition = FormStartPosition.Manual;
+                    mf.Location = new Point(70, 70);
+                    mf.Size = new Size(860, 660);
+                    mf.TopMost = true;
+                    mf.Show();
+                    mf.Activate();
+                    for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+
+                    using (var b0 = snap(mf, 0))
+                        Console.Out.WriteLine("MINFADE base magenta=" + magenta(b0)
+                            + " verdict=" + (magenta(b0) == 0 ? "OK" : "FAIL<<<"));
+
+                    int worst = 0;
+                    for (int k = 0; k < 6; k++)
+                    {
+                        mf.WindowState = FormWindowState.Minimized;
+                        for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
+                        mf.WindowState = FormWindowState.Normal;
+                        Application.DoEvents();
+                        using (var bk = snap(mf, k + 1))
+                        {
+                            int m = magenta(bk);
+                            if (m > worst) worst = m;
+                            Console.Out.WriteLine("MINFADE round" + (k + 1) + " state=" + mf.WindowState
+                                + " size=" + mf.Size + " magenta=" + m);
+                        }
+                        for (int i = 0; i < 5; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                    }
+                    int repaints = (int)Field(mf, "restoreRepaints");
+                    bool composited = (bool)Field(mf, "ResizeComposited");
+                    Console.Out.WriteLine("MINFADE worst=" + worst + " repaints=" + repaints
+                        + " composited=" + composited
+                        + " verdict=" + (worst == 0 && repaints >= 6 && composited ? "OK" : "FAIL<<<"));
+                    mf.Close();
+                }
+                Environment.Exit(0);
+                return;
+            }
+
             // 圆角锯齿检查: 按控件真实位置抓左上角, 打印像素灰度矩阵 + 存 16x 放大图
             // 批101: 收进托盘 —— 标题栏新增 btnTray + 关闭键×改成收托盘(分流继续)。
             // 验证: 按钮存在/顺序(托盘在日志左边)/点击后窗口隐藏但进程仍在/托盘图标仍 Visible;

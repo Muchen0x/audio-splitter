@@ -31,10 +31,20 @@ namespace StereoSplitter
         static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
         static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+        static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
 
         static int GetStyle(IntPtr h)
         {
             return IntPtr.Size == 8 ? (int)GetWindowLongPtrW(h, GWL_EXSTYLE) : GetWindowLongW(h, GWL_EXSTYLE);
+        }
+
+        static void SetStyleBits(IntPtr h, int value)
+        {
+            if (IntPtr.Size == 8) SetWindowLongPtrW(h, GWL_EXSTYLE, (IntPtr)value);
+            else SetWindowLongW(h, GWL_EXSTYLE, value);
         }
 
         /// <summary>
@@ -44,6 +54,18 @@ namespace StereoSplitter
         /// </summary>
         public static bool Begin(IntPtr h) { return false; }
         public static bool End(IntPtr h) { return false; }
+
+        /// <summary>
+        /// 批152: 最小化恢复后短暂摘掉/挂回合成位, 强制走一次普通逐 HWND 绘制。
+        /// 注意这不用于缩放防闪 (批134 已证实动态改对防闪无效), 只用于恢复帧补背景。
+        /// </summary>
+        public static void SetComposited(IntPtr h, bool on)
+        {
+            if (h == IntPtr.Zero) return;
+            int style = GetStyle(h);
+            int want = on ? (style | WS_EX_COMPOSITED) : (style & ~WS_EX_COMPOSITED);
+            if (want != style) SetStyleBits(h, want);
+        }
 
         /// <summary>探针读: 当前是否处于合成绘制状态。</summary>
         public static bool IsComposited(IntPtr h)
