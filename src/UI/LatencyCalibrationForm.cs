@@ -65,6 +65,12 @@ namespace StereoSplitter
         /// 测量本身不再需要上层静音, 运行与停止两种状态下走的是同一条路。
         /// </summary>
         readonly bool hostRunning;
+        /// <summary>
+        /// 主窗口外框 (物理像素)。批151: 校准窗开在主窗口正中央 —— 仍不挂 owner
+        /// (批128: owned 窗会永远压在主窗口上面), 只借它的几何做定位。
+        /// 空 = 调用方没给 (探针直接 new 的场景), 退回主屏居中。
+        /// </summary>
+        readonly Rectangle parentBounds;
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
@@ -90,19 +96,21 @@ namespace StereoSplitter
         bool closeAfterStop;
 
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
-            bool hostRunning = false)
+            bool hostRunning = false, Rectangle parentBounds = default(Rectangle))
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
             this.applyDelay = applyDelay;
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
             this.hostRunning = hostRunning;
+            this.parentBounds = parentBounds;
 
             Text = "延迟校准";
             // 批128: 窗口不再挂在 MainForm 之下 —— 主窗口获得焦点时可以盖住校准窗,
             // 不会永远浮在最上面。独立任务栏按钮让它被盖住后仍能一键切回来。
-            // 无 owner 时 CenterParent 会退化成屏幕居中, 索性写清楚。
-            StartPosition = FormStartPosition.CenterScreen;
+            // 批151: 用户要求"在主窗口中间打开"。无 owner 时 CenterParent 会退化成屏幕
+            // 居中, 所以改 Manual + Load 里按主窗口 Bounds 自己算中心 (见 CenterOverParent)。
+            StartPosition = FormStartPosition.Manual;
             // 批105: 同步主窗口风格 —— 收掉系统标题栏, 自己画同色标题栏 + 圆角边框。
             // 保留 WS_THICKFRAME 让 DWM 给出 Win11 圆角与边框几何 (与主窗口同一手法);
             // 批128: 边缘缩放热区由 WM_NCHITTEST 手工给出 (与主窗口 HitTestCaption 同一套),
@@ -147,6 +155,10 @@ namespace StereoSplitter
 
             cmbMic.Location = new Point(72, 12 + top);
             cmbMic.Width = 400;
+            // 批151: 弹窗里的下拉不画蓝色焦点框 (与添加设备弹窗的 cmbDevice/cmbChannel 一致)。
+            // 窗口打开时 WinForms 自动把焦点给第一个可 Tab 控件, keyboardFocusCues 默认 true,
+            // 不关掉的话麦克风下拉一圈蓝边就挂在刚打开的窗口上。
+            cmbMic.FocusCueEnabled = false;
             // 弹层宽度跟着本体走 (RoundedCombo.DropDownWidth 默认 0 = 同宽): 比本体宽出来的那一截,
             // 视觉上就是两个错开的框。名字太长时靠行内省略号收尾。
 
@@ -293,9 +305,26 @@ namespace StereoSplitter
                 colsUser = false;
                 LayoutListCols();
                 ApplyWindowFrame();
+                CenterOverParent();
             };
             // 批128: 用户拖边缘改大小 → 所有控件按当前客户区重新摆 (水平跟随, 列表/日志分高度)
             ClientSizeChanged += (s2, e2) => { if (IsHandleCreated) LayoutBody(); };
+        }
+
+        /// <summary>
+        /// 批151: 把窗口摆到主窗口正中央。Load 里 Dpi.ScaleForm 已经把 Size 放大到物理像素,
+        /// 这里的 Width/Height 与 parentBounds 同坐标系。夹到主窗口所在显示器的工作区:
+        /// 主窗口贴边时校准窗不能被切到屏幕外 (多屏不同 DPI 时也靠这里挑对显示器)。
+        /// </summary>
+        void CenterOverParent()
+        {
+            Rectangle anchor = parentBounds.IsEmpty
+                ? Screen.PrimaryScreen.WorkingArea : parentBounds;
+            Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+            int x = anchor.Left + (anchor.Width - Width) / 2;
+            int y = anchor.Top + (anchor.Height - Height) / 2;
+            Location = new Point(Math.Max(work.Left, Math.Min(x, work.Right - Width)),
+                                 Math.Max(work.Top, Math.Min(y, work.Bottom - Height)));
         }
 
         /// <summary>

@@ -1621,12 +1621,54 @@ namespace StereoSplitter
                     bool srcNoOwner = !System.IO.File.Exists(cardsSrcPath)
                         || (System.IO.File.ReadAllText(cardsSrcPath).Contains("calibForm.Show();")
                             && !System.IO.File.ReadAllText(cardsSrcPath).Contains("calibForm.Show(this)"));
+                    // 批151: 不再用 CenterScreen —— 无 owner 时它只会居中到光标所在屏, 不是主窗口。
+                    // 改 Manual + Load 里按主窗口 Bounds 自己算中心 (CALIB-CENTER 断言)。
                     bool noOwner = cf.Owner == null && cf.ShowInTaskbar
-                        && cf.StartPosition == FormStartPosition.CenterScreen && srcNoOwner;
+                        && cf.StartPosition == FormStartPosition.Manual && srcNoOwner;
                     Console.Out.WriteLine("CALIB-NOOWNER owner=" + (cf.Owner != null)
                         + " taskbar=" + cf.ShowInTaskbar + " start=" + cf.StartPosition
                         + " src=" + srcNoOwner + " verdict=" + (noOwner ? "OK" : "FAIL<<<"));
-                    // 批135: StartPosition=CenterScreen 会把窗体放到**光标所在显示器** —— 上一轮
+
+                    // 批151: 麦克风下拉打开时不能有蓝色焦点框 (与添加设备弹窗同款)。
+                    // 窗口刚显示时 WinForms 自动把焦点给第一个可 Tab 控件; 只有 FocusCueEnabled=false
+                    // 能保证 ShowFocusCue 恒 false。直接读 internal 成员 (Dump 与 src 同 assembly)。
+                    RoundedCombo micCombo = Field(cf, "cmbMic") as RoundedCombo;
+                    cf.Activate();
+                    if (micCombo != null) micCombo.Focus();
+                    for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                    bool cueEnabled = micCombo != null && micCombo.FocusCueEnabled;
+                    bool cueShown = micCombo != null && micCombo.ShowFocusCue;
+                    Console.Out.WriteLine("CALIB-FOCUSCUE enabled=" + cueEnabled
+                        + " focused=" + (micCombo != null && micCombo.Focused)
+                        + " shown=" + cueShown
+                        + " verdict=" + (!cueEnabled && !cueShown ? "OK" : "FAIL<<<"));
+
+                    // 批151: 校准窗开在主窗口正中央 —— 传明确的主窗口外框, 验证 Load 里算的
+                    // 中心点 (含工作区 clamp)。src 断言确保 MainForm 真的把 Bounds 传进来了。
+                    Rectangle hostRect = new Rectangle(Screen.PrimaryScreen.WorkingArea.Left + 40,
+                        Screen.PrimaryScreen.WorkingArea.Top + 40,
+                        Math.Min(700, Screen.PrimaryScreen.WorkingArea.Width - 80),
+                        Math.Min(500, Screen.PrimaryScreen.WorkingArea.Height - 80));
+                    bool centerSrc = !System.IO.File.Exists(cardsSrcPath)
+                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds)");
+                    using (var cfC = new LatencyCalibrationForm(lanes, 5, delegate { }, false, hostRect))
+                    {
+                        cfC.Show();
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        Rectangle workC = Screen.FromRectangle(hostRect).WorkingArea;
+                        int ex = hostRect.Left + (hostRect.Width - cfC.Width) / 2;
+                        int ey = hostRect.Top + (hostRect.Height - cfC.Height) / 2;
+                        ex = Math.Max(workC.Left, Math.Min(ex, workC.Right - cfC.Width));
+                        ey = Math.Max(workC.Top, Math.Min(ey, workC.Bottom - cfC.Height));
+                        bool centerOk = Math.Abs(cfC.Location.X - ex) <= 2
+                            && Math.Abs(cfC.Location.Y - ey) <= 2;
+                        Console.Out.WriteLine("CALIB-CENTER host=" + hostRect + " got=" + cfC.Location
+                            + " want=" + new Point(ex, ey) + " src=" + centerSrc + " start=" + cfC.StartPosition
+                            + " verdict=" + (centerOk && centerSrc ? "OK" : "FAIL<<<"));
+                    }
+                    cf.Activate();
+                    cf.BringToFront();
+                    // 批135: StartPosition=CenterScreen 的老行为会把窗体放到**光标所在显示器** —— 上一轮
                     // 探针遗留的鼠标位置让窗体落到另一块 DPI 不同的屏上, PointToScreen (逻辑
                     // 坐标) 与 SetCursorPos/mouse_event (物理坐标) 错位, 后面真实鼠标拖拽全部
                     // 打空 (b135 曾随机 FAIL)。钉到主屏固定位置后再跑鼠标场景。
