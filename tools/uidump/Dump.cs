@@ -312,6 +312,29 @@ namespace StereoSplitter
                                     + " l=" + cl + " r=" + cr + " verdict="
                                     + (borderOk ? "OK" : "FAIL<<<"));
                             }
+                            // 批144: 四角裁剪缝 —— 绘制圆角与 Region 圆心错开 0.5px 时,
+                            // 缝里会露出系统浅黄(255,255,225)或深色黑边。四角各取 10x10 扫描,
+                            // 两类残留像素都必须为 0 (四边中点由 TIPPROBE-BORDER 覆盖)。
+                            using (var shot = new Bitmap(tr.Right - tr.Left, tr.Bottom - tr.Top))
+                            {
+                                using (var sg = Graphics.FromImage(shot))
+                                    sg.CopyFromScreen(tr.Left, tr.Top, 0, 0, shot.Size);
+                                int cs = Math.Min(10, Math.Min(shot.Width, shot.Height)), bad = 0;
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    int ox = (k == 0 || k == 2) ? 0 : shot.Width - cs;
+                                    int oy = (k < 2) ? 0 : shot.Height - cs;
+                                    for (int yy = 0; yy < cs; yy++)
+                                        for (int xx = 0; xx < cs; xx++)
+                                        {
+                                            Color cc = shot.GetPixel(ox + xx, oy + yy);
+                                            if ((cc.R >= 250 && cc.G >= 245 && cc.B >= 215 && cc.B < 245)
+                                                || Math.Max(cc.R, Math.Max(cc.G, cc.B)) < 100) bad++;
+                                        }
+                                }
+                                Console.Out.WriteLine("TIPPROBE-CORNERS bad=" + bad
+                                    + " verdict=" + (bad == 0 ? "OK" : "FAIL<<<"));
+                            }
                         }
                         Console.Out.WriteLine("TIPPROBE -> " + path + " hwnd=" + th
                             + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
@@ -1494,10 +1517,17 @@ namespace StereoSplitter
                             int sepBefore = 0; for (int k = 0; k <= ci; k++) sepBefore += lvCalib.Columns[k].Width;
                             int flexBefore = lvCalib.Columns[flexI].Width;
                             int sumBefore = SumCols(lvCalib);
-                            lvCalib.Columns[ci].Width += 40;
+                            // 批144: 步长按右邻可让空间动态取, 不写死 40 —— 100% 缩放下
+                            // 「状态」列初始只 63px、最小 53px, 让不出 40, 写死 shrinkTotal
+                            // 就永远对不上 (批141 已对下方单列拖动做过同样处理)。
+                            int minFlex = TextRenderer.MeasureText(lvCalib.Columns[flexI].Text,
+                                lvCalib.Font).Width + Dpi.S(14);
+                            int dragStep = Math.Min(Dpi.S(40), Math.Max(0, flexBefore - minFlex));
+                            if (dragStep < 8) dragStep = Math.Min(8, Math.Max(0, flexBefore - minFlex));
+                            lvCalib.Columns[ci].Width += dragStep;
                             for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                             int sepAfter = 0; for (int k = 0; k <= ci; k++) sepAfter += lvCalib.Columns[k].Width;
-                            // 批127 级联: 分隔条必须右移 40 (跟鼠标); 右侧链收缩合计=40
+                            // 批127 级联: 分隔条必须右移 step (跟鼠标); 右侧链收缩合计=step
                             // (右邻不够时继续吃下一列), 且各列不低于自身最小宽。
                             int shrink = 0;   // 各列都不低于自己的最小宽
                             for (int k = 0; k < 5; k++)
@@ -1507,14 +1537,16 @@ namespace StereoSplitter
                             }
                             // 实际收缩合计 = 拖前总宽 + 被拖列增量 - 拖后总宽
                             int afterSum = SumCols(lvCalib);
-                            int shrinkTotal = sumBefore + 40 - afterSum;
-                            bool ok = sepAfter - sepBefore == 40 && shrinkTotal == 40 && shrink != -1;
+                            int shrinkTotal = sumBefore + dragStep - afterSum;
+                            bool ok = dragStep > 0 && sepAfter - sepBefore == dragStep
+                                && shrinkTotal == dragStep && shrink != -1;
                             if (!ok) sepAllOk = false;
                             Console.Out.WriteLine("CALIB-SEPMOVE col" + ci + " flex" + flexI
+                                + " step+" + dragStep
                                 + " sep+" + (sepAfter - sepBefore) + " shrink=" + shrinkTotal
                                 + " flex " + flexBefore + "->" + lvCalib.Columns[flexI].Width
                                 + " verdict=" + (ok ? "OK" : "FAIL<<<"));
-                            lvCalib.Columns[ci].Width -= 40;
+                            lvCalib.Columns[ci].Width -= dragStep;
                             for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                         }
                         Console.Out.WriteLine("CALIB-SEPALL verdict=" + (sepAllOk ? "OK" : "FAIL<<<"));

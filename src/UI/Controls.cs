@@ -4000,20 +4000,19 @@ namespace StereoSplitter
         void OnDraw(object sender, DrawToolTipEventArgs e)
         {
             Graphics g = e.Graphics;
-            // 先把整块原生窗口铺成系统提示底色: 只画圆角路径时, 圆角外那几像素
-            // 保留的是原生窗口默认背景, 在某些主题下会露出深色/黑边。
-            e.DrawBackground();
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Rectangle r = e.Bounds;
+            // Region 圆角是 GDI 硬裁剪(无抗锯齿), 其圆心与下面 GDI+ 绘制圆角差约 0.5px:
+            // 两条弧之间那圈月牙若保留系统色, 就会在四角露出浅黄(255,255,225)或深色黑边。
+            // 批143 的 e.DrawBackground() 只把黑边换成了黄边, 根因未除。
+            // 改为整块铺白: 月牙与圆角内部同为白色, 圆角外的部分由 Region 裁掉, 不再露异常色。
+            using (var bg = new SolidBrush(Color.White))
+                g.FillRectangle(bg, r);
             using (var path = UiDraw.RoundRect(
                 new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f),
                 NoFocusSplitContainer.WindowRadiusPx))
-            using (var bg = new SolidBrush(Color.White))
             using (var pen = new Pen(OutputCardControl.BorderColor))
-            {
-                g.FillPath(bg, path);
                 g.DrawPath(pen, path);
-            }
             Rectangle textRect = Rectangle.Inflate(r, -Dpi.S(PadX), -Dpi.S(PadY));
             TextRenderer.DrawText(g, e.ToolTipText, e.Font, textRect, Color.FromArgb(44, 44, 42),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak
@@ -4063,8 +4062,11 @@ namespace StereoSplitter
             if (x + Width > wa.Right) x = wa.Right - Width;
             if (y + Height > wa.Bottom) y = wa.Bottom - Height;
             Location = new Point(Math.Max(wa.Left, x), Math.Max(wa.Top, y));
+            // 与 OnPaint 的绘制路径同心: 旧版 Region 用 (0,0,W,H), 绘制用 (0.5,0.5,W-1,H-1),
+            // 两弧错开 0.5px 留下一圈未裁剪干净的月牙。统一到 0.5 内缩后四角干净闭合。
             using (var path = UiDraw.RoundRect(
-                new Rectangle(0, 0, Width, Height), NoFocusSplitContainer.WindowRadiusPx))
+                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f),
+                NoFocusSplitContainer.WindowRadiusPx))
             {
                 Region oldRegion = Region;
                 Region = new Region(path);
