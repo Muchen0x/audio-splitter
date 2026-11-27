@@ -258,7 +258,7 @@ namespace StereoSplitter
                 {
                     tf.StartPosition = FormStartPosition.Manual;
                     tf.Location = new Point(80, 80);
-                    tf.ClientSize = new Size(460, 260);
+                    tf.ClientSize = new Size(700, 300);   // 够宽: 提示框四角全落在表单内, 探针采样不到桌面
                     tf.BackColor = Color.FromArgb(245, 246, 248);
                     tf.Text = "tipprobe";
                     var btn = new Button { Text = "悬停", Location = new Point(40, 40), Size = new Size(90, 32) };
@@ -336,6 +336,36 @@ namespace StereoSplitter
                                     + " verdict=" + (bad == 0 ? "OK" : "FAIL<<<"));
                             }
                         }
+                        if (hasH)
+                        {
+                            // 批146: "白色方角块" = 圆角**弧线之外**的窗口矩形里还铺着白色。
+                            // 判据不能拿窗口自己的 Region 当基准 (Region 本身就是过宽的那个,
+                            // 拿它当基准永远自证清白), 要用"应该画的圆角"去比: 弧外 1px 以上
+                            // 的像素必须是背景色, 不许接近纯白。
+                            int spill = 0;
+                            int rr = NoFocusSplitContainer.WindowRadiusPx;
+                            IntPtr wrgn = CreateRectRgn(0, 0, 0, 0);
+                            bool haveRgn = GetWindowRgn(th, wrgn) >= 2;
+                            using (var shot = new Bitmap(tr.Right - tr.Left, tr.Bottom - tr.Top))
+                            {
+                                using (var sg = Graphics.FromImage(shot))
+                                    sg.CopyFromScreen(tr.Left, tr.Top, 0, 0, shot.Size);
+                                for (int y = 0; y < shot.Height; y++)
+                                    for (int x = 0; x < shot.Width; x++)
+                                    {
+                                        if (InsideRoundRect(x, y, shot.Width, shot.Height, rr)) continue;
+                                        Color cc = shot.GetPixel(x, y);
+                                        if (cc.R >= 253 && cc.G >= 253 && cc.B >= 253) spill++;
+                                    }
+                            }
+                            Console.Out.WriteLine("TIPPROBE-NOSPILL rgn=" + haveRgn + " white=" + spill
+                                + " verdict=" + (haveRgn && spill == 0 ? "OK" : "FAIL<<<"));
+                        }
+                        Console.Out.WriteLine("TIP-RGNDUMP tooltipWindow type=" + RgnType(th)
+                            + " box=" + RgnBoxStr(th)
+                            + " pt(2,2)=" + PtInRgnStr(th, 2, 2)
+                            + " pt(6,10)=" + PtInRgnStr(th, 6, 10)
+                            + " pt(2,30)=" + PtInRgnStr(th, 2, 30));
                         Console.Out.WriteLine("TIPPROBE -> " + path + " hwnd=" + th
                             + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
                             + " text='" + text.Replace("\n", "\\n") + "'");
@@ -5017,6 +5047,56 @@ namespace StereoSplitter
             if (!GetScrollInfo(c.Handle, 0, ref si)) return -1;
             return si.nPos;
         }
+
+        /// <summary>像素中心是否落在"应该画的圆角矩形"内 (容差 tol 像素, 给描边抗锯齿留余量)。</summary>
+        static bool InsideRoundRect(int x, int y, int w, int h, int r)
+        {
+            const double tol = 1.0;
+            double cx = x + 0.5, cy = y + 0.5;
+            double right = w - 1, bottom = h - 1;
+            Func<double, double, double, double, bool> inCorner =
+                delegate(double px, double py, double ax, double ay)
+                {
+                    double dx = px - ax, dy = py - ay;
+                    return Math.Sqrt(dx * dx + dy * dy) <= r + tol;
+                };
+            if (cx < r && cy < r) return inCorner(cx, cy, r, r);
+            if (cx > right - r && cy < r) return inCorner(cx, cy, right - r, r);
+            if (cx < r && cy > bottom - r) return inCorner(cx, cy, r, bottom - r);
+            if (cx > right - r && cy > bottom - r) return inCorner(cx, cy, right - r, bottom - r);
+            return cx >= -tol && cy >= -tol && cx <= right + tol && cy <= bottom + tol;
+        }
+
+        static string RgnType(IntPtr hh)
+        {
+            if (hh == IntPtr.Zero) return "nohandle";
+            IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+            int type = GetWindowRgn(hh, rgn);
+            return type.ToString();
+        }
+
+        static string RgnBoxStr(IntPtr hh)
+        {
+            if (hh == IntPtr.Zero) return "nohandle";
+            IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+            int type = GetWindowRgn(hh, rgn);
+            if (type == 0) return "nullregion";
+            var rc = new RECT();
+            if (GetRgnBox(rgn, ref rc) == 0) return "nobox";
+            return rc.Left + "," + rc.Top + "," + rc.Right + "," + rc.Bottom;
+        }
+
+        static string PtInRgnStr(IntPtr hh, int x, int y)
+        {
+            if (hh == IntPtr.Zero) return "nohandle";
+            IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+            int type = GetWindowRgn(hh, rgn);
+            if (type == 0) return "nullregion";
+            return PtInRegion(rgn, x, y).ToString();
+        }
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern bool PtInRegion(IntPtr hRgn, int x, int y);
 
         /// <summary>读控件列头子窗口当前 Region 框 (批124 诊断); 没套 Region 返回 "none"。</summary>
         static string HeaderRgnDump(ListView lv)

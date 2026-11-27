@@ -4002,13 +4002,7 @@ namespace StereoSplitter
                     {
                         warm.SetToolTip(anchor, "w");
                         warm.Show("w", anchor, new Point(0, 0), 100);   // 同步建出 ToolTip 窗口
-                        var fld = typeof(ToolTip).GetField("window",
-                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                        object nw = fld == null ? null : fld.GetValue(warm);
-                        var hProp = nw == null ? null : nw.GetType().GetProperty("Handle",
-                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
-                            | System.Reflection.BindingFlags.NonPublic);
-                        IntPtr h = hProp == null ? IntPtr.Zero : (IntPtr)hProp.GetValue(nw, null);
+                        IntPtr h = TipWindowHandle(warm);
                         if (h != IntPtr.Zero)
                         {
                             int cls = GetClassLong(h, -26);              // GCL_STYLE
@@ -4037,22 +4031,119 @@ namespace StereoSplitter
                 TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
             e.ToolTipSize = new Size(ts.Width + Dpi.S(PadX) * 2, ts.Height + Dpi.S(PadY) * 2);
 
-            IntPtr h = e.AssociatedWindow == null ? IntPtr.Zero : e.AssociatedWindow.Handle;
+            // 批146: 圆角 Region 必须套在**提示框自己的窗口**上 —— e.AssociatedWindow 是
+            // 关联控件 (按钮) 的窗口, 以前 Region 全裁在按钮上: 按钮被裁成提示框大小的
+            // 圆角矩形 (提示框比按钮小时按钮直接缺角), 而提示框本体一直是方角白块。
+            // 那句柄只能反射取 (ToolTip.window 私有字段)。
+            IntPtr h = TipWindowHandle(tip);
             if (h == IntPtr.Zero) return;
-            int d = NoFocusSplitContainer.WindowRadiusPx * 2;
-            IntPtr rgn = CreateRoundRectRgn(0, 0, e.ToolTipSize.Width + 1, e.ToolTipSize.Height + 1, d, d);
-            SetWindowRgn(h, rgn, true);
+            TipHooks.Attach(h);      // 抢在 comctl32 之后把裁剪区改回 8px 圆角 (见 TipHooks)
+            ApplyRoundRegion(h);
         }
+
+        [ThreadStatic] static bool inApplyRgn;
+        [ThreadStatic] static int rgnRetry;   // 兜底补裁的尝试次数 (系统若一直改回去就放弃, 防死循环)
+
+        /// <summary>
+        /// 把窗口裁成与描边同源的圆角矩形: Region 由**同一条 GDI+ 路径**栅格化而来,
+        /// 与 OnDraw 画的圆角同心同半径。用 CreateRoundRectRgn 不行 —— 那是 GDI 自己
+        /// 的弧, 与 GDI+ 的弧在弧端差 1~3px, 差值那圈被 FillRectangle 铺成白色, 就成了
+        /// "圆角描边外面挂一块白色方角"。
+        /// </summary>
+        static void ApplyRoundRegion(IntPtr h)
+        {
+            if (inApplyRgn) return;    // SetWindowRgn 会再触发 WM_SIZE/WM_WINDOWPOSCHANGED, 防递归
+            RECT rc;
+            if (h == IntPtr.Zero || !GetClientRect(h, out rc)) return;
+            int w = rc.Right - rc.Left, hh = rc.Bottom - rc.Top;
+            if (w <= 0 || hh <= 0) return;
+            IntPtr hr;
+            // 路径 = **描边的外轮廓**: 描边笔心画在 (0,0,W-1,H-1) 上并吸附到整像素 (占满
+            // 首/末行末列), 外沿就是 -0.5 与 W/H, 弧的外沿半径也多 0.5 —— 正好是下面这条
+            // 外偏 0.5 的路径。Region 用内缩的版本会切掉描边的外半像素 (边框发虚变细)。
+            float rx = NoFocusSplitContainer.WindowRadiusPx;
+            using (var path = UiDraw.RoundRect(new RectangleF(-0.5f, -0.5f, w, hh), rx + 0.5f))
+            using (var rgn = new Region(path))
+            using (var g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                hr = rgn.GetHrgn(g);
+            }
+            // SetWindowRgn 成功后 HRGN 归系统所有 (随窗口销毁释放), 不能再删;
+            // 失败才自己删, 否则泄漏 GDI 对象。
+            inApplyRgn = true;
+            try
+            {
+                if (hr != IntPtr.Zero && SetWindowRgn(h, hr, false) == 0) DeleteObject(hr);
+            }
+            finally { inApplyRgn = false; }
+        }
+
+        /// <summary>当前裁剪区是否还是"方角"(四角该切的地方没切) —— 系统会周期性改回去。</summary>
+        static bool CornerNotCut(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return false;
+            // 采样点取角尖那 1 个像素 (1,1): 半径 8~12 的圆角在那里一定被切掉, 而系统自带的
+            // "经典 2px 圆角"仍把它包在里面 —— 正好能区分"我们的圆角"和"被改回去的方角"。
+            // (别用 R/2: 它落在弧内 = 圆角矩形内部, 永远判成"没切", 会死循环失效。)
+            const int q = 1;
+            IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+            if (rgn == IntPtr.Zero) return true;
+            bool bad = true;
+            try
+            {
+                int t = GetWindowRgn(h, rgn);            // 0=查询失败 1=NULL 2=SIMPLE 3=COMPLEX
+                bad = t < 2 || PtInRegion(rgn, q, q);    // 没有区域/方角区域都算"没切"
+            }
+            finally { DeleteObject(rgn); }
+            return bad;
+        }
+
+        /// <summary>
+        /// 反射取 ToolTip 自己的 TOOLTIPS_CLASS 窗口句柄 (`ToolTip.window` 私有字段)。
+        /// 取不到返回 Zero —— 调用方就当没有 Region; 绝不能退回 AssociatedWindow
+        /// (那是关联控件的窗口, 裁上去会切到真实控件)。
+        /// </summary>
+        static IntPtr TipWindowHandle(ToolTip tip)
+        {
+            if (tip == null) return IntPtr.Zero;
+            try
+            {
+                if (winField == null)
+                    winField = typeof(ToolTip).GetField("window",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                object nw = winField == null ? null : winField.GetValue(tip);
+                if (nw == null) return IntPtr.Zero;
+                if (handleProp == null || handleProp.DeclaringType != nw.GetType())
+                    handleProp = nw.GetType().GetProperty("Handle",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                        | System.Reflection.BindingFlags.NonPublic);
+                return handleProp == null ? IntPtr.Zero : (IntPtr)handleProp.GetValue(nw, null);
+            }
+            catch { return IntPtr.Zero; }
+        }
+
+        static System.Reflection.FieldInfo winField;
+        static System.Reflection.PropertyInfo handleProp;
 
         void OnDraw(object sender, DrawToolTipEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Rectangle r = e.Bounds;
+            // 兜底: comctl32 在弹出/改尺寸时会把窗口裁剪区改回它自己的"经典 2px 圆角",
+            // 钩子没抢到的那一帧这里再补一次 (redraw=false 免得在 WM_PAINT 里递归,
+            // 补完主动失效一次让下一帧带上正确裁剪)。
+            IntPtr h = TipWindowHandle(sender as ToolTip);
+            if (CornerNotCut(h) && rgnRetry < 3)
+            {
+                rgnRetry++;
+                ApplyRoundRegion(h);
+                InvalidateRect(h, IntPtr.Zero, false);
+            }
+            else if (!CornerNotCut(h)) rgnRetry = 0;
             // Region 圆角是 GDI 硬裁剪(无抗锯齿), 其圆心与下面 GDI+ 绘制圆角差约 0.5px:
             // 两条弧之间那圈月牙若保留系统色, 就会在四角露出浅黄(255,255,225)或深色黑边。
-            // 批143 的 e.DrawBackground() 只把黑边换成了黄边, 根因未除。
-            // 改为整块铺白: 月牙与圆角内部同为白色, 圆角外的部分由 Region 裁掉, 不再露异常色。
+            // 改为整块铺白: 月牙与圆角内部同为白色, 圆角外的部分由 Region 裁掉。
             using (var bg = new SolidBrush(Color.White))
                 g.FillRectangle(bg, r);
             using (var path = UiDraw.RoundRect(
@@ -4066,15 +4157,83 @@ namespace StereoSplitter
                 | TextFormatFlags.NoPrefix | TextFormatFlags.ExpandTabs);
         }
 
-        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
-        static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool GetClientRect(IntPtr h, out RECT rc);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetClassLongW")]
         static extern int GetClassLong(IntPtr h, int n);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetClassLongW")]
         static extern int SetClassLong(IntPtr h, int n, int v);
-
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool InvalidateRect(IntPtr hWnd, IntPtr rc, bool erase);
+        [System.Runtime.InteropServices.DllImport("gdi32.dll", EntryPoint = "CreateRectRgn")]
+        static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern bool PtInRegion(IntPtr hRgn, int x, int y);
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr hObj);
+
+        /// <summary>
+        /// 提示框窗口的窗口过程钩子: comctl32 在弹出/定位/改尺寸时会把 Region 改回它
+        /// 自带的"经典 2px 圆角"(几乎方角), 于是我们画的 8px 圆角描边外面又露出白色
+        /// 方角。这里在**原窗口过程处理完之后**把裁剪区重设成圆角 —— 时序上必须
+        /// 在后, 所以用 NativeWindow 链住而不是定时器。
+        /// </summary>
+        sealed class TipWindowHook : NativeWindow
+        {
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                switch (m.Msg)
+                {
+                    case 0x0047:   // WM_WINDOWPOSCHANGED (弹出定位/改尺寸)
+                    case 0x0018:   // WM_SHOWWINDOW
+                        if (CornerNotCut(Handle)) ApplyRoundRegion(Handle);   // 幂等: 已经圆角就什么都不做
+                        break;
+                }
+            }
+        }
+
+        static class TipHooks
+        {
+            static readonly System.Collections.Generic.Dictionary<IntPtr, TipWindowHook> map =
+                new System.Collections.Generic.Dictionary<IntPtr, TipWindowHook>();
+
+            public static void Attach(IntPtr h)
+            {
+                if (h == IntPtr.Zero || map.ContainsKey(h)) return;
+                Prune();
+                try
+                {
+                    var hook = new TipWindowHook();
+                    hook.AssignHandle(h);      // 保存原窗口过程并链到前面
+                    map[h] = hook;
+                }
+                catch { }
+            }
+
+            /// <summary>清掉已销毁句柄 (ToolTip 会重建窗口), 免得句柄被系统复用后错链到别的窗口。</summary>
+            static void Prune()
+            {
+                var dead = new System.Collections.Generic.List<IntPtr>();
+                foreach (var kv in map)
+                    if (!IsWindow(kv.Key)) dead.Add(kv.Key);
+                foreach (IntPtr k in dead)
+                {
+                    try { map[k].ReleaseHandle(); } catch { }
+                    map.Remove(k);
+                }
+            }
+
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            static extern bool IsWindow(IntPtr h);
+        }
     }
 
     /// <summary>
@@ -4113,12 +4272,12 @@ namespace StereoSplitter
             if (x + Width > wa.Right) x = wa.Right - Width;
             if (y + Height > wa.Bottom) y = wa.Bottom - Height;
             Location = new Point(Math.Max(wa.Left, x), Math.Max(wa.Top, y));
-            // 裁剪区留在整数像素边界: 描边画在 (0.5,0.5,W-1,H-1) 让笔心落在像素中心,
-            // Region 若也缩到 0.5 会把这条 1px 线的外侧半像素切掉, 边框就变成两条 50% 灰
-            // (用户要求"边框和其他组件一样"——卡片/下拉都是清晰 1px 203,208,216)。
+            // 裁剪区取**描边外轮廓**: 描边笔心在 (0,0,W-1,H-1) 上吸附到整像素 (占满首/末行末列),
+            // 外沿就是 -0.5/W,H, 弧的外沿半径也多 0.5 —— 内缩的 Region 会切掉描边外半像素 (边框发虚),
+            // 而等于客户区的 Region 又比弧宽 1px, 右下角会漏出 1~2px 白点 (批146 用户报的"白色方角块")。
             using (var path = UiDraw.RoundRect(
-                new RectangleF(0f, 0f, Width, Height),
-                NoFocusSplitContainer.WindowRadiusPx))
+                new RectangleF(-0.5f, -0.5f, Width, Height),
+                NoFocusSplitContainer.WindowRadiusPx + 0.5f))
             {
                 Region oldRegion = Region;
                 Region = new Region(path);
