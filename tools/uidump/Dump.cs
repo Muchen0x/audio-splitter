@@ -403,6 +403,111 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 真机实拍: 主窗口里"日志"按钮的真实提示 (用户报障的同一个框), 四角压在白面板/
+            // 深色边框上 —— tipprobe 的纯灰底测不到"弧外一圈白/方角"在真实背景上的样子。
+            if (args.Length >= 1 && args[0] == "realtip")
+            {
+                string path = args.Length >= 2 ? args[1] : "realtip.png";
+                var mf = new MainForm();
+                mf.StartPosition = FormStartPosition.Manual;
+                mf.Location = new Point(60, 60);
+                mf.TopMost = true;
+                mf.Show();
+                mf.Activate();
+                for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
+                Control btn = Field(mf, "btnLog") as Control;
+                ToolTip tip = Field(mf, "tipTop") as ToolTip;
+                if (btn == null || tip == null)
+                {
+                    Console.Out.WriteLine("REALTIP noref btn=" + (btn != null) + " tip=" + (tip != null));
+                }
+                else
+                {
+                    string text = tip.GetToolTip(btn);
+                    tip.Show(text, btn, new Point(Dpi.S(40), Dpi.S(26)), 8000);
+                    for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
+                    var wf = typeof(ToolTip).GetField("window",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    object tw = wf == null ? null : wf.GetValue(tip);
+                    var hp = tw == null ? null : tw.GetType().GetProperty("Handle",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    IntPtr th = hp == null ? IntPtr.Zero : (IntPtr)hp.GetValue(tw, null);
+                    var tr = new RECT();
+                    bool hasH = th != IntPtr.Zero && GetWindowRect(th, ref tr);
+                    Console.Out.WriteLine("REALTIP hwnd=" + th + " hasH=" + hasH
+                        + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
+                        + " text='" + (text == null ? "" : text.Replace("\n", "\\n")) + "'");
+                    if (hasH)
+                    {
+                        int rw = tr.Right - tr.Left, rh = tr.Bottom - tr.Top;
+                        Console.Out.WriteLine("REALTIP-RGN type=" + RgnType(th) + " box=" + RgnBoxStr(th)
+                            + " pt(1,1)=" + PtInRgnStr(th, 1, 1)
+                            + " pt(312,0)=" + PtInRgnStr(th, 312, 0)
+                            + " pt(308,0)=" + PtInRgnStr(th, 308, 0)
+                            + " pt(312,30)=" + PtInRgnStr(th, 312, 30));
+                        using (var shot = new Bitmap(rw, rh))
+                        {
+                            using (var sg = Graphics.FromImage(shot))
+                                sg.CopyFromScreen(tr.Left, tr.Top, 0, 0, shot.Size);
+                            // 带 10px 边距另存, 方便人眼比对四角与背后的深色边框
+                            using (var wide = new Bitmap(rw + 20, rh + 20))
+                            {
+                                using (var wg = Graphics.FromImage(wide))
+                                    wg.CopyFromScreen(tr.Left - 10, tr.Top - 10, 0, 0, wide.Size);
+                                wide.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                            }
+                            // 判溢出 (纯白底不能用"数白像素", 白压白本就看不出来; 也不能只做差分 ——
+                            // 背后深色日志面板两次截图间自己会动, maxdiff 实测可到 130+):
+                            // 只看**圆角 Region 之外的窗口矩形**里, 显示态是亮白、而藏掉提示框后同一
+                            // 点背后是深色 —— 那才是用户看到的"白色方角块压在深色线上"。真溢出时
+                            // 白压深底差值 ≈600, 而背景自身动画两点同深同浅, 不会误报。
+                            tip.Hide(btn);
+                            for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(70); }
+                            using (var bg = new Bitmap(rw, rh))
+                            {
+                                using (var bgg = Graphics.FromImage(bg))
+                                    bgg.CopyFromScreen(tr.Left, tr.Top, 0, 0, bg.Size);
+                                // 用窗口**真实 Region** 判内外 (批146 的 Region 外扩 0.5px, 与解析
+                                // 圆角差一像素弧边 —— 拿解析式判会把它误算成 Region 外)。
+                                IntPtr wrgn = CreateRectRgn(0, 0, 0, 0);
+                                bool haveRgn = GetWindowRgn(th, wrgn) >= 2;
+                                int rr2 = NoFocusSplitContainer.WindowRadiusPx, spill = 0, painted = 0;
+                                int[] qOutMax = new int[4];
+                                for (int yy = 0; yy < rh; yy++)
+                                    for (int xx = 0; xx < rw; xx++)
+                                    {
+                                        Color a = shot.GetPixel(xx, yy), b = bg.GetPixel(xx, yy);
+                                        int d = Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B);
+                                        bool inside = haveRgn
+                                            ? PtInRegion(wrgn, xx, yy)
+                                            : InsideRoundRect(xx, yy, rw, rh, rr2);
+                                        if (inside)
+                                        {
+                                            if (d > 30) painted++;
+                                        }
+                                        else
+                                        {
+                                            int q = (yy < rh / 2 ? 0 : 2) + (xx < rw / 2 ? 0 : 1);
+                                            if (d > qOutMax[q]) qOutMax[q] = d;
+                                            bool shotWhite = a.R >= 200 && a.G >= 200 && a.B >= 200;
+                                            bool bgDark = b.R + b.G + b.B <= 600;
+                                            if (shotWhite && bgDark) spill++;
+                                        }
+                                    }
+                                Console.Out.WriteLine("REALTIP-OUT maxdiff tl=" + qOutMax[0] + " tr=" + qOutMax[1]
+                                    + " bl=" + qOutMax[2] + " br=" + qOutMax[3]);
+                                Console.Out.WriteLine("REALTIP-NOSPILL spill=" + spill + " painted=" + painted
+                                    + " verdict=" + (spill == 0 && painted > 0 ? "OK" : "FAIL<<<"));
+                            }
+                        }
+                    }
+                    tip.Hide(btn);
+                }
+                mf.Close();
+                mf.Dispose();
+                Environment.Exit(0);
+            }
+
             // 设置弹层: 量菜单行的边界/重叠/溢出, 并验证"菜单行驱动原控件 + 改动保留"语义
             if (args.Length >= 1 && args[0] == "settings")
             {
