@@ -3975,6 +3975,53 @@ namespace StereoSplitter
         /// <summary>文字到边框的水平/垂直间距 (设计px)。</summary>
         const int PadX = 8, PadY = 6;
 
+        // 批145: WinForms 注册的 tooltips_class32 窗口类带 CS_DROPSHADOW, 系统按**窗口矩形**
+        // (不是圆角 Region)投方角阴影 —— 圆角白框外面因此还套一个方角灰框, 放大看就是"两个框"。
+        // 阴影在 CreateWindow 时按类样式一次性决定, 窗口建好后再 SetClassLong 对已建窗口无效;
+        // 所以在任何真实 ToolTip 窗口创建之前, 先用一个离屏小窗把该类注册出来 → 清
+        // CS_DROPSHADOW → 关掉离屏窗。之后本进程所有 ToolTip 窗口都按已清的类样式创建,
+        // 只剩自绘圆角框, 边框与卡片/下拉同一支 (OutputCardControl.BorderColor + 半像素对齐路径)。
+        // 静态构造在首次 new 之前跑, 时机正好; 全程不泵消息, 避免构造期重入。
+        static RoundedToolTip()
+        {
+            try
+            {
+                using (var host = new Form
+                {
+                    FormBorderStyle = FormBorderStyle.None,
+                    ShowInTaskbar = false,
+                    StartPosition = FormStartPosition.Manual,
+                    Location = new Point(-4000, -4000),   // 离屏, 不可见
+                    Size = new Size(8, 8),
+                    Opacity = 0.01
+                })
+                {
+                    host.Show();
+                    var anchor = new Button { Parent = host, Size = new Size(4, 4) };
+                    using (var warm = new ToolTip())
+                    {
+                        warm.SetToolTip(anchor, "w");
+                        warm.Show("w", anchor, new Point(0, 0), 100);   // 同步建出 ToolTip 窗口
+                        var fld = typeof(ToolTip).GetField("window",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        object nw = fld == null ? null : fld.GetValue(warm);
+                        var hProp = nw == null ? null : nw.GetType().GetProperty("Handle",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                            | System.Reflection.BindingFlags.NonPublic);
+                        IntPtr h = hProp == null ? IntPtr.Zero : (IntPtr)hProp.GetValue(nw, null);
+                        if (h != IntPtr.Zero)
+                        {
+                            int cls = GetClassLong(h, -26);              // GCL_STYLE
+                            if ((cls & 0x00020000) != 0)                 // CS_DROPSHADOW
+                                SetClassLong(h, -26, cls & ~0x00020000);
+                        }
+                    }
+                    host.Close();
+                }
+            }
+            catch { }   // 拿不到句柄就保持系统默认阴影, 不影响功能
+        }
+
         public RoundedToolTip()
         {
             OwnerDraw = true;
@@ -4009,7 +4056,7 @@ namespace StereoSplitter
             using (var bg = new SolidBrush(Color.White))
                 g.FillRectangle(bg, r);
             using (var path = UiDraw.RoundRect(
-                new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f),
+                new RectangleF(r.X, r.Y, r.Width - 1f, r.Height - 1f),
                 NoFocusSplitContainer.WindowRadiusPx))
             using (var pen = new Pen(OutputCardControl.BorderColor))
                 g.DrawPath(pen, path);
@@ -4021,6 +4068,10 @@ namespace StereoSplitter
 
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
         static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetClassLongW")]
+        static extern int GetClassLong(IntPtr h, int n);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetClassLongW")]
+        static extern int SetClassLong(IntPtr h, int n, int v);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
@@ -4062,10 +4113,11 @@ namespace StereoSplitter
             if (x + Width > wa.Right) x = wa.Right - Width;
             if (y + Height > wa.Bottom) y = wa.Bottom - Height;
             Location = new Point(Math.Max(wa.Left, x), Math.Max(wa.Top, y));
-            // 与 OnPaint 的绘制路径同心: 旧版 Region 用 (0,0,W,H), 绘制用 (0.5,0.5,W-1,H-1),
-            // 两弧错开 0.5px 留下一圈未裁剪干净的月牙。统一到 0.5 内缩后四角干净闭合。
+            // 裁剪区留在整数像素边界: 描边画在 (0.5,0.5,W-1,H-1) 让笔心落在像素中心,
+            // Region 若也缩到 0.5 会把这条 1px 线的外侧半像素切掉, 边框就变成两条 50% 灰
+            // (用户要求"边框和其他组件一样"——卡片/下拉都是清晰 1px 203,208,216)。
             using (var path = UiDraw.RoundRect(
-                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f),
+                new RectangleF(0f, 0f, Width, Height),
                 NoFocusSplitContainer.WindowRadiusPx))
             {
                 Region oldRegion = Region;
@@ -4080,8 +4132,11 @@ namespace StereoSplitter
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            // 本窗 Graphics 有半像素偏置: 路径写 0.5 时笔心落在整数处, 1px 描边被抗锯齿
+            // 拆成两条 50% 灰。写整数坐标才让笔心回到像素中心, 得到与卡片/下拉一致的
+            // 清晰 1px (203,208,216)。Region 也留在整数边界, 不切掉这条线的外侧半像素。
             using (var path = UiDraw.RoundRect(
-                new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f),
+                new RectangleF(0f, 0f, Width - 1f, Height - 1f),
                 NoFocusSplitContainer.WindowRadiusPx))
             using (var bg = new SolidBrush(Color.White))
             using (var pen = new Pen(OutputCardControl.BorderColor))

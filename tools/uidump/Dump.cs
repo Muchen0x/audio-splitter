@@ -339,6 +339,33 @@ namespace StereoSplitter
                         Console.Out.WriteLine("TIPPROBE -> " + path + " hwnd=" + th
                             + " rect=" + (hasH ? tr.Left + "," + tr.Top + " " + (tr.Right - tr.Left) + "x" + (tr.Bottom - tr.Top) : "n/a")
                             + " text='" + text.Replace("\n", "\\n") + "'");
+                        if (hasH)
+                        {
+                            int clsStyle = GetClassLong(th, -26);
+                            bool noShadowStyle = (clsStyle & 0x00020000) == 0;
+                            // 窗口矩形外一圈(右/下各 6px)不应再有深色阴影像素 —— 阴影按矩形投,
+                            // 一旦漏出就是"圆角框外套方角框"。
+                            int darkOut = 0;
+                            using (var shot = new Bitmap(tr.Right - tr.Left + 12, tr.Bottom - tr.Top + 12))
+                            {
+                                using (var sg = Graphics.FromImage(shot))
+                                    sg.CopyFromScreen(tr.Left - 3, tr.Top - 3, 0, 0, shot.Size);
+                                for (int y = 0; y < shot.Height; y++)
+                                    for (int x = 0; x < shot.Width; x++)
+                                    {
+                                        int ix = x - 3, iy = y - 3;   // 相对窗口左上角
+                                        bool outside = ix < 0 || iy < 0
+                                            || ix >= tr.Right - tr.Left || iy >= tr.Bottom - tr.Top;
+                                        if (!outside) continue;
+                                        Color cc = shot.GetPixel(x, y);
+                                        if (Math.Max(cc.R, Math.Max(cc.G, cc.B)) < 200) darkOut++;
+                                    }
+                            }
+                            Console.Out.WriteLine("TIPPROBE-NOSHADOW cls=0x" + clsStyle.ToString("X")
+                                + " dropShadow=" + ((clsStyle & 0x00020000) != 0)
+                                + " darkOutside=" + darkOut
+                                + " verdict=" + (noShadowStyle && darkOut == 0 ? "OK" : "FAIL<<<"));
+                        }
                         tip.Hide(btn);
                     }
                     tf.Close();
@@ -4884,6 +4911,15 @@ namespace StereoSplitter
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetClassLong(IntPtr hWnd, int nIndex);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int SetClassLong(IntPtr h, int n, int v);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, int flags);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, int flags);
