@@ -61,8 +61,8 @@ namespace StereoSplitter
         System.Windows.Forms.Timer powerTimer;   // 唤醒后延迟重建 (端点恢复要几百毫秒)
         System.Windows.Forms.Timer refreshKickTimer;   // 刷新: 等图标转完一圈再开始同步枚举
         System.Windows.Forms.Timer runNoteTimer;       // 运行期事件插播状态字的保留时长 (到点回"运行中")
-        System.Windows.Forms.Timer runWaterTimer;      // 批156f: 运行中状态字三拍交替 (运行中/水位数值/判定词)
-        int waterShowPhase;                            // 三拍相位: 0=运行中 1=数值 2=判定词
+        System.Windows.Forms.Timer runWaterTimer;      // 批156f: 运行中状态字交替 (水位数值/判定词)
+        int waterShowPhase;                            // 两拍相位: 0=数值 1=判定词 (无水位读数时显示「运行中」)
         List<long> lastWaterUnder;                     // 批156i: 上一拍各路欠载累计计数 (判定用增量)
         /// <summary>
         /// 点击「刷新」到真正开始枚举的间隔 (ms) = 转一圈 + 40ms。
@@ -143,15 +143,15 @@ namespace StereoSplitter
             "分流运行中这一行会被运行状态字暂时替换，停止后原样回来。";
 
         /// <summary>
-        /// 运行状态字的提示文案 (批154/156g)。讲三拍交替 (运行中 → 逐设备水位数值 → 逐设备
-        /// 判定词) 与事件插播; 判定词的判据指路到「水位 N 秒」的提示框, 这里不重复;
-        /// 日志里的水位行与此互不相连。
+        /// 运行状态字的提示文案 (批154/156j)。讲两拍交替 (逐设备水位数值 ↔ 逐设备判定词)
+        /// 与事件插播; 读不到水位才显示「运行中」。判定词的判据指路到「水位 N 秒」的
+        /// 提示框, 这里不重复; 日志里的水位行与此互不相连。
         /// </summary>
         internal const string RunStateTipText =
-            "运行状态字：运行中每 5 秒三拍交替 —— 「运行中」→ 逐设备水位数值（如 水位 [1] 79/80ms [0] 80/80ms）→ 逐设备判定词（如 [1] 健康(99%)）。\n" +
+            "运行状态字：运行中每 5 秒在 逐设备水位数值（如 水位 [1] 79/80ms [0] 80/80ms）与 逐设备判定词（如 [1] 健康(99%)）之间交替显示。\n" +
             "判定基于 2.1 秒低通后的平滑水位，不是实时值（滞后约 2 秒）；判定词档口与 % 对齐：" +
             "< 60% 偏低 / 60%–140% 健康 / > 140% 堆积；欠载 = 距上次读数有新增欠载（欠载计数是累计值，只看增量）。\n" +
-            "日志里的水位行与此互不相连。运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
+            "读不到水位（无输出设备）时显示「运行中」。日志里的水位行与此互不相连。运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -924,9 +924,11 @@ namespace StereoSplitter
                 if (state == AppState.Running) UpdateRunStateLabel(AppState.Running);
             };
 
-            // 批156f: 运行中状态字三拍交替 (用户要求"水位数值显示改为数值和状态交替显示",
+            // 批156f: 运行中状态字交替显示 (用户要求"水位数值显示改为数值和状态交替显示",
             // 位置=规格行状态字; 判定词只写判定词)。批156g: 改每 5 秒一跳 (用户要求) ——
-            // 判定基于 2.1s 低通平滑水位, 本身就不是实时的, 3s 一拍太赶。Running 时由
+            // 判定基于 2.1s 低通平滑水位, 本身就不是实时的, 3s 一拍太赶。批156j: 有水位
+            // 读数就只在「数值 → 判定词」两拍间交替, 不再显示「运行中」一拍 (用户要求
+            // "有水位的情况下不显示状态"); 读不到水位才显示「运行中」。Running 时由
             // UpdateRunStateLabel 启停。
             runWaterTimer = new System.Windows.Forms.Timer { Interval = 5000 };
             runWaterTimer.Tick += (s, e) => AdvanceWaterCaption();
@@ -1929,10 +1931,10 @@ namespace StereoSplitter
                     lblRunState.Visible = false;
                     if (flwSpecChannels != null) flwSpecChannels.Visible = true;   // 标注原样回来 (内容一直都在, 只是藏了)
                 }
-                if (runWaterTimer != null) runWaterTimer.Stop();   // 非运行态, 三拍交替退场
+                if (runWaterTimer != null) runWaterTimer.Stop();   // 非运行态, 交替退场
                 return;
             }
-            // 批156f: 三拍交替只在 Running 跑; 从别的状态/插播回收回到权威文案时相位归零
+            // 批156f: 交替只在 Running 跑; 从别的状态/插播回收回到权威文案时相位归零
             if (runWaterTimer != null)
             {
                 runWaterTimer.Stop();
@@ -1970,7 +1972,7 @@ namespace StereoSplitter
         void ShowRunStateNote(string txt, Color c)
         {
             if (lblRunState == null || !running || lblRunState.IsDisposed) return;
-            if (runWaterTimer != null) runWaterTimer.Stop();   // 批156f: 插播在场, 三拍交替让位 (回收后 UpdateRunStateLabel 重启)
+            if (runWaterTimer != null) runWaterTimer.Stop();   // 批156f: 插播在场, 交替让位 (回收后 UpdateRunStateLabel 重启)
             lblRunState.Text = txt;
             lblRunState.ForeColor = c;
             if (flwSpecChannels != null && flwSpecChannels.Visible) flwSpecChannels.Visible = false;
@@ -1980,7 +1982,7 @@ namespace StereoSplitter
             runNoteTimer.Start();
         }
 
-        // ---- 批156f: 状态字三拍交替的判定与文案 (静态: 判据与日志告警同源, 探针可直接反射断言) ----
+        // ---- 批156f: 状态字交替显示的判定与文案 (静态: 判据与日志告警同源, 探针可直接反射断言) ----
 
         /// <summary>
         /// 水位判定词 (单路) —— % 档口来自显示标尺 (批156h, 词与 % 必须自洽):
@@ -2015,19 +2017,19 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 三拍交替推进 (runWaterTimer.Tick, 5s 一拍, 批156g): 「运行中」(红, 与按钮 ■ 呼应) →
-        /// 水位数值 (蓝灰, 逐设备: 水位 [1] 79/80ms [0] 80/80ms) → 判定词 (逐设备:
-        /// [1] 健康(99%); 颜色按最差一路: 欠载红 / 偏低·堆积琥珀 / 健康蓝灰) → 循环。
-        /// 欠载按**增量**判 (批156i, 用户指出累计计数让「欠载(100%)」永久挂着跟 % 对不上):
-        /// 距上一拍有新增欠载才算欠载一拍, 否则按 % 档口判。引擎读不到读数就停在
-        /// 「运行中」; 插播在场时让位。日志里的水位行与此互不相连。
+        /// 两拍交替推进 (runWaterTimer.Tick, 5s 一拍): 有水位读数时在 水位数值 (蓝灰,
+        /// 逐设备: 水位 [1] 79/80ms [0] 80/80ms) → 判定词 (逐设备: [1] 健康(99%);
+        /// 颜色按最差一路: 欠载红 / 偏低·堆积琥珀 / 健康蓝灰) 之间交替 —— **不再显示
+        /// 「运行中」一拍** (批156j, 用户要求"有水位的情况下不显示状态")。引擎读不到
+        /// 读数 (无设备/链路拆除) 才显示「运行中」。欠载按**增量**判 (批156i, 用户指出
+        /// 累计计数让「欠载(100%)」永久挂着跟 % 对不上): 距上一拍有新增欠载才算欠载
+        /// 一拍, 否则按 % 档口判。插播在场时让位。日志里的水位行与此互不相连。
         /// </summary>
         void AdvanceWaterCaption()
         {
             if (lblRunState == null || lblRunState.IsDisposed) return;
             if (state != AppState.Running || engine == null) return;         // 计时器应已停, 双保险
             if (runNoteTimer != null && runNoteTimer.Enabled) return;        // 插播在场, 让位
-            waterShowPhase = (waterShowPhase + 1) % 3;
             string txt; Color c;
             List<AudioEngine.WaterReading> readings;
             if (!engine.TryWaterReadings(out readings) || readings.Count == 0)
@@ -2037,6 +2039,7 @@ namespace StereoSplitter
             }
             else
             {
+                waterShowPhase = (waterShowPhase + 1) % 2;   // 0=数值 1=判定词
                 // 每路欠载增量: provider 的 UnderrunSamples 是累计值 (只增不减), 直接拿它
                 // 判会让一次历史毛刺永久显示「欠载」。首拍只挂账不判; 链路重建计数清零时归零重挂。
                 if (lastWaterUnder == null || lastWaterUnder.Count != readings.Count)
@@ -2051,7 +2054,7 @@ namespace StereoSplitter
                     underDelta[i] = cur >= lastWaterUnder[i] ? cur - lastWaterUnder[i] : 0;
                     lastWaterUnder[i] = cur;
                 }
-                if (waterShowPhase == 1)
+                if (waterShowPhase == 0)
                 {
                     var parts = new System.Text.StringBuilder("水位");
                     for (int i = 0; i < readings.Count; i++)
@@ -2060,7 +2063,7 @@ namespace StereoSplitter
                     txt = parts.ToString();
                     c = RunNoteInfo;
                 }
-                else if (waterShowPhase == 2)
+                else   // waterShowPhase == 1: 判定词拍
                 {
                     var parts = new System.Text.StringBuilder("水位");
                     int worst = 0;   // 0=健康 1=偏低/堆积 2=欠载 —— 颜色按最差一路
@@ -2076,10 +2079,6 @@ namespace StereoSplitter
                     c = worst == 2 ? Color.FromArgb(0xC4, 0x2B, 0x1C)
                       : worst == 1 ? RunNoteWarn
                       : RunNoteInfo;
-                }
-                else
-                {
-                    txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
                 }
             }
             lblRunState.Text = txt;

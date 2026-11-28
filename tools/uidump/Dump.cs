@@ -4332,8 +4332,9 @@ namespace StereoSplitter
                     + " frameNeutral=" + frameNeutral + " vectorIcons=" + vectorIcons
                     + " verdict=" + ((frameNeutral && vectorIcons) ? "OK" : "FAIL<<<"));
 
-                // (b3) RUNWATER 批156g: 规格行状态字三拍交替 —— 判定阈值/逐路条目文案 (静态
-                // 函数, 不依赖引擎) + 交替计时器 (存在/3s/Ready 不跑) + RunStateTipText 讲交替。
+                // (b3) RUNWATER 批156g/156j: 规格行状态字两拍交替 (有水位: 数值↔判定词,
+                // 不显示「运行中」拍) —— 判定阈值/逐路条目文案 (静态函数, 不依赖引擎) +
+                // 交替计时器 (存在/5s/Ready 不跑) + RunStateTipText 讲交替与「运行中」兜底。
                 MethodInfo verdictMi = mf.GetType().GetMethod("WaterVerdict",
                     BindingFlags.Static | BindingFlags.NonPublic);
                 MethodInfo valueItemMi = mf.GetType().GetMethod("WaterValueItem",
@@ -4366,7 +4367,9 @@ namespace StereoSplitter
                     && runTip2.Contains("交替") && runTip2.Contains("健康")
                     && runTip2.Contains("互不相连")
                     // 批156h: 5s 一跳 + 判定滞后说明 (低通平滑水位, 非实时)
-                    && runTip2.Contains("5 秒") && runTip2.Contains("滞后");
+                    && runTip2.Contains("5 秒") && runTip2.Contains("滞后")
+                    // 批156j: 有水位不显示「运行中」, 读不到水位才兜底显示
+                    && runTip2.Contains("读不到水位");
                 Console.Out.WriteLine("RUNWATER vHealth=" + vHealth + " vLow=" + vLow
                     + " vStack=" + vStack + " vUnder=" + vUnder + " itemOk=" + itemOk
                     + " timerOk=" + timerOk + " altTipOk=" + altTipOk
