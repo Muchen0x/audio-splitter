@@ -4264,11 +4264,10 @@ namespace StereoSplitter
                 bool bigTitle = title156 != null && Math.Abs(title156.Font.Size - 11.88f) < 0.2f;   // 14.85 × 0.8 (批156e)
                 var nudWater156 = Field(mf, "nudWaterInterval") as Control;
                 string waterTip156 = tip156 != null && nudWater156 != null ? tip156.GetToolTip(nudWater156) : "";
-                bool waterHow = waterTip156.Contains("怎么看") && waterTip156.Contains("上涨")
-                    && waterTip156.Contains("欠载")
-                    // 批156e: 数值表示什么也写进提示框 (调节/瞬时/最低/欠载 字段解释)
-                    && waterTip156.Contains("调节") && waterTip156.Contains("瞬时")
-                    && waterTip156.Contains("最低");
+                bool waterHow = waterTip156.Contains("低通") && waterTip156.Contains("30%")
+                    && waterTip156.Contains("200%") && waterTip156.Contains("1.3")
+                    && waterTip156.Contains("欠载") && waterTip156.Contains("档位");
+                    // 批156f: 判据标尺简写 (低通口径 / 30% / 200% / 1.3 倍 / 欠载 / 档位)
                 var flwSpec156 = Field(mf, "flwSpecChannels") as Control;
                 string specTip156 = tip156 != null && flwSpec156 != null ? tip156.GetToolTip(flwSpec156) : "";
                 bool specOk = specTip156.Contains("数字") && specTip156.Contains("灰色")
@@ -4332,6 +4331,34 @@ namespace StereoSplitter
                 Console.Out.WriteLine("LOG-FILTER styleOk=" + (frameNeutral && vectorIcons)
                     + " frameNeutral=" + frameNeutral + " vectorIcons=" + vectorIcons
                     + " verdict=" + ((frameNeutral && vectorIcons) ? "OK" : "FAIL<<<"));
+
+                // (b3) RUNWATER 批156f: 规格行状态字三拍交替 —— 判定阈值/数值文案 (静态函数,
+                // 不依赖引擎) + 交替计时器 (存在/3s/Ready 不跑) + RunStateTipText 讲交替。
+                MethodInfo verdictMi = mf.GetType().GetMethod("WaterVerdict",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                MethodInfo valueCapMi = mf.GetType().GetMethod("WaterValueCaption",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                Func<object[], string> Verdict = a => verdictMi != null ? (string)verdictMi.Invoke(null, a) : null;
+                Func<object[], string> ValueCap = a => valueCapMi != null ? (string)valueCapMi.Invoke(null, a) : null;
+                bool vHealth = Verdict(new object[] { 95, 100, 0L }) == "健康"
+                    && Verdict(new object[] { 30, 100, 0L }) == "健康"    // 边界: 30% 不算偏低
+                    && Verdict(new object[] { 200, 100, 0L }) == "健康"   // 边界: 200% 不算堆积
+                    && Verdict(new object[] { 140, 100, 0L }) == "健康";
+                bool vLow = Verdict(new object[] { 29, 100, 0L }) == "偏低";
+                bool vStack = Verdict(new object[] { 201, 100, 0L }) == "堆积";
+                bool vUnder = Verdict(new object[] { 95, 100, 1L }) == "欠载";
+                bool capOk = ValueCap(new object[] { 95, 100 }) == "调节 95ms / 目标 100ms（95%）";
+                var waterTimer156 = Field(mf, "runWaterTimer") as System.Windows.Forms.Timer;
+                bool timerOk = waterTimer156 != null && waterTimer156.Interval == 3000 && !waterTimer156.Enabled;
+                string runTip2 = tip156 != null && Field(mf, "lblRunState") as Control != null
+                    ? tip156.GetToolTip((Control)Field(mf, "lblRunState")) : "";
+                bool altTipOk = runTip2.Contains("运行状态字") && runTip2.Contains("插播")
+                    && runTip2.Contains("交替") && runTip2.Contains("健康");
+                Console.Out.WriteLine("RUNWATER vHealth=" + vHealth + " vLow=" + vLow
+                    + " vStack=" + vStack + " vUnder=" + vUnder + " capOk=" + capOk
+                    + " timerOk=" + timerOk + " altTipOk=" + altTipOk
+                    + " verdict=" + ((vHealth && vLow && vStack && vUnder && capOk && timerOk && altTipOk)
+                        ? "OK" : "FAIL<<<"));
 
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
                 var clearBtn2 = Field(mf, "btnClearLog") as Control;

@@ -61,6 +61,8 @@ namespace StereoSplitter
         System.Windows.Forms.Timer powerTimer;   // 唤醒后延迟重建 (端点恢复要几百毫秒)
         System.Windows.Forms.Timer refreshKickTimer;   // 刷新: 等图标转完一圈再开始同步枚举
         System.Windows.Forms.Timer runNoteTimer;       // 运行期事件插播状态字的保留时长 (到点回"运行中")
+        System.Windows.Forms.Timer runWaterTimer;      // 批156f: 运行中状态字三拍交替 (运行中/水位数值/判定词)
+        int waterShowPhase;                            // 三拍相位: 0=运行中 1=数值 2=判定词
         /// <summary>
         /// 点击「刷新」到真正开始枚举的间隔 (ms) = 转一圈 + 40ms。
         /// <para><b>必须等一整圈转完</b>: 枚举实测要 0.5~1s 且是同步的, 期间消息泵停摆 ——
@@ -140,14 +142,13 @@ namespace StereoSplitter
             "分流运行中这一行会被运行状态字暂时替换，停止后原样回来。";
 
         /// <summary>
-        /// 运行状态字的提示文案 (批154/156d)。只讲这一行实际显示的东西 —— 状态词与事件
-        /// 插播; 水位只指路 (数值与好坏判断在「水位 N 秒」的提示框里讲, 用户要求"水位要
-        /// 说明怎么看")。
+        /// 运行状态字的提示文案 (批154/156f)。讲三拍交替 (运行中 → 水位数值 → 判定词) 与
+        /// 事件插播; 判定词的判据指路到「水位 N 秒」的提示框, 这里不重复。
         /// </summary>
         internal const string RunStateTipText =
-            "运行状态字：显示当前状态（启动中… / 运行中 / 正在停止… / 启动失败（见日志））。\n" +
-            "运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到「运行中」。\n" +
-            "缓冲水位由日志标题行的「水位 N 秒」定时写入日志，水位怎么看见那个框的提示框。";
+            "运行状态字：运行中每 3 秒三拍交替 —— 「运行中」→ 水位数值（调节 / 目标 / 占比）→ 判定词（健康 / 偏低 / 堆积 / 欠载）。\n" +
+            "判定词的判据见「水位 N 秒」的提示框（调节 ÷ 目标 对照标尺）。\n" +
+            "运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -766,17 +767,22 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnMuteMaster, "点击静音 / 取消静音（总静音，作用在采样层，不写设备端点）。\n音量拖到 0 会自动静音，拖回去自动恢复。\n运行中可调。");
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
-            // 批156d: 水位提示框讲"怎么看" (用户要求) —— 数值含义 + 好坏判断, 与日志里
-            // BufferStatus 的字段 (调节/瞬时/最低/欠载) 对得上。批156e: 用户要求把"数值
-            // 表示什么"也写进来 —— 逐个解释日志水位行里的数值字段。
+            // 批156f: 水位提示框整体替换为「好坏判据标尺」简写 (用户提供, 判据与代码阈值
+            // 逐一核对无误: 低通 2.1s / 偏低 30% 进 60% 恢复 / 堆积 2.0 倍压回 1.3 倍 /
+            // 档位目标 100/80/65/60/60, 见 AudioEngine.DriftTargetMs 与
+            // DriftCorrectingProvider 的 GateEnter/WarnLow/TrimOverfill)。
             tipTop.SetToolTip(nudWaterInterval,
                 "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n" +
-                "水位数值 = 输出端缓冲里还没播完的音频时长（毫秒），运行中每隔 N 秒写一条进日志。\n" +
-                "日志里各数值的含义：调节 = 平滑后的目标水位（时钟校正用）；瞬时 = 缓冲当前实际存量；" +
-                "最低 = 这段时间内瞬时的最低点；欠载 = 缓冲断粮的累计次数。\n" +
-                "怎么看：调节/瞬时走平或小幅波动 = 正常；持续上涨 = 消费跟不上（延迟越积越多）；" +
-                "最低跌到 0 / 欠载 > 0 = 缓冲断粮（会卡顿、爆音）。\n" +
-                "刚启动先涨到目标水位再走平是正常的；目标水位由「更多」里的缓冲档位决定。");
+                "水位看日志里的「调节 L/R」：2.1 秒低通后的平滑水位，告警和校正环盯的都是它；\n" +
+                "「瞬时」按音频块粒度锯齿跳动（健康时 22–36ms），不拿来判好坏。\n" +
+                "目标 Nms 由「延迟」档位决定（标准 100 / 低延迟 80 / 极低 65 / 超低·极限 60ms），\n" +
+                "用「调节 ÷ 目标」对照标尺：\n" +
+                "· 健康：60%–140% 目标，且欠载 = 0 → 无告警，不用管\n" +
+                "· 偏低：< 30% 目标 → [警告] 缓冲水位偏低…可能出现欠载断音；回到 60% 以上会打" +
+                "[状态] 缓冲水位已恢复 → 调高「延迟」档位\n" +
+                "· 堆积：> 200% 目标 → [提示] 缓冲堆积到 Nms，丢最旧一截压回 1.3 倍；偶发是自愈，" +
+                "频繁出现查蓝牙/USB 链路\n" +
+                "· 欠载：欠载 L/R > 0 → 样本被静音顶替，听感「咔」→ 最硬的坏信号，优先处理");
             // 批156c: 三枚筛选徽章各挂各的提示框 (用户要求), 讲清数字含义 + 点击行为。
             tipTop.SetToolTip(btnFilterError, "错误日志条数。点击只显示错误行（红色），再点已选中恢复全部；与另两枚互斥。");
             tipTop.SetToolTip(btnFilterWarning, "警告日志条数。点击只显示警告行，再点已选中恢复全部；与另两枚互斥。");
@@ -914,6 +920,11 @@ namespace StereoSplitter
                 // 只有仍然运行中才回"运行中": 期间状态若已迁移 (停止/失败), UpdateRunStateLabel 自己会摆
                 if (state == AppState.Running) UpdateRunStateLabel(AppState.Running);
             };
+
+            // 批156f: 运行中状态字三拍交替 (用户要求"水位数值显示改为数值和状态交替显示",
+            // 位置=规格行状态字; 判定词只写判定词)。Running 时由 UpdateRunStateLabel 启停。
+            runWaterTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            runWaterTimer.Tick += (s, e) => AdvanceWaterCaption();
 
             // ini 写盘 debounce (SaveSettings 同步字典后排队, 300ms 无新变更才落盘)
             saveDebounce = new System.Windows.Forms.Timer { Interval = 300 };
@@ -1913,7 +1924,14 @@ namespace StereoSplitter
                     lblRunState.Visible = false;
                     if (flwSpecChannels != null) flwSpecChannels.Visible = true;   // 标注原样回来 (内容一直都在, 只是藏了)
                 }
+                if (runWaterTimer != null) runWaterTimer.Stop();   // 非运行态, 三拍交替退场
                 return;
+            }
+            // 批156f: 三拍交替只在 Running 跑; 从别的状态/插播回收回到权威文案时相位归零
+            if (runWaterTimer != null)
+            {
+                runWaterTimer.Stop();
+                if (s == AppState.Running) { waterShowPhase = 0; runWaterTimer.Start(); }
             }
             lblRunState.Text = txt;
             lblRunState.ForeColor = c;
@@ -1947,6 +1965,7 @@ namespace StereoSplitter
         void ShowRunStateNote(string txt, Color c)
         {
             if (lblRunState == null || !running || lblRunState.IsDisposed) return;
+            if (runWaterTimer != null) runWaterTimer.Stop();   // 批156f: 插播在场, 三拍交替让位 (回收后 UpdateRunStateLabel 重启)
             lblRunState.Text = txt;
             lblRunState.ForeColor = c;
             if (flwSpecChannels != null && flwSpecChannels.Visible) flwSpecChannels.Visible = false;
@@ -1954,6 +1973,69 @@ namespace StereoSplitter
             PlaceRunStateLabel();
             runNoteTimer.Stop();
             runNoteTimer.Start();
+        }
+
+        // ---- 批156f: 状态字三拍交替的判定与文案 (静态: 判据与日志告警同源, 探针可直接反射断言) ----
+
+        /// <summary>
+        /// 水位判定词 —— 判据来自代码里的实际阈值 (DriftCorrectingProvider): 欠载 &gt; 0 → 欠载;
+        /// 调节 &lt; 30% 目标 → 偏低; 调节 &gt; 200% 目标 → 堆积; 其余 (含 60%–140% 健康带) → 健康。
+        /// 只写判定词 (用户要求), 数值在上一拍已经给过。
+        /// </summary>
+        internal static string WaterVerdict(int regMs, int targetMs, long underrun)
+        {
+            if (targetMs <= 0) return "健康";
+            if (underrun > 0) return "欠载";
+            if ((long)regMs * 10 < (long)targetMs * 3) return "偏低";    // < 30%
+            if ((long)regMs * 10 > (long)targetMs * 20) return "堆积";   // > 200%
+            return "健康";
+        }
+
+        /// <summary>水位数值拍文案 (用户给的格式): 调节 95ms / 目标 100ms（95%）。</summary>
+        internal static string WaterValueCaption(int regMs, int targetMs)
+        {
+            if (targetMs <= 0) return "水位 --";
+            int pct = (int)Math.Round(regMs * 100.0 / targetMs);
+            return "调节 " + regMs + "ms / 目标 " + targetMs + "ms（" + pct + "%）";
+        }
+
+        /// <summary>
+        /// 三拍交替推进 (runWaterTimer.Tick, 3s 一拍): 「运行中」(红, 与按钮 ■ 呼应) →
+        /// 水位数值 (蓝灰) → 判定词 (随判定变色: 欠载红 / 偏低·堆积琥珀 / 健康蓝灰) → 循环。
+        /// 引擎读不到读数 (无设备/链路拆除) 就停在「运行中」; 插播在场时让位 (计时器已被停)。
+        /// </summary>
+        void AdvanceWaterCaption()
+        {
+            if (lblRunState == null || lblRunState.IsDisposed) return;
+            if (state != AppState.Running || engine == null) return;         // 计时器应已停, 双保险
+            if (runNoteTimer != null && runNoteTimer.Enabled) return;        // 插播在场, 让位
+            waterShowPhase = (waterShowPhase + 1) % 3;
+            string txt; Color c;
+            int regMs, targetMs; long underrun;
+            if (!engine.TryWaterReadings(out regMs, out targetMs, out underrun))
+            {
+                waterShowPhase = 0;
+                txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
+            }
+            else if (waterShowPhase == 1)
+            {
+                txt = WaterValueCaption(regMs, targetMs);
+                c = RunNoteInfo;
+            }
+            else if (waterShowPhase == 2)
+            {
+                txt = WaterVerdict(regMs, targetMs, underrun);
+                c = txt == "欠载" ? Color.FromArgb(0xC4, 0x2B, 0x1C)
+                  : txt == "偏低" || txt == "堆积" ? RunNoteWarn
+                  : RunNoteInfo;
+            }
+            else
+            {
+                txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
+            }
+            lblRunState.Text = txt;
+            lblRunState.ForeColor = c;
+            PlaceRunStateLabel();
         }
 
         /// <summary>

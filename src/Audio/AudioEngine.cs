@@ -707,6 +707,36 @@ namespace StereoSplitter
             catch (Exception ex) { Swallow.Note("BufferStatus 组装", ex); return "-"; }
         }
 
+        /// <summary>
+        /// 批156f: 规格行状态字交替用的水位读数。reg/target 取**离健康带最远**的一路
+        /// (低于 30% 挑最低的, 高于 200% 挑最高的, 都在带内挑最低的) —— 与
+        /// DriftCorrectingProvider 的逐路告警同一口径; underrun 为各路合计。
+        /// 没有任何可用 sink 返回 false。
+        /// </summary>
+        public bool TryWaterReadings(out int regMs, out int targetMs, out long underrun)
+        {
+            regMs = 0; targetMs = 0; underrun = 0;
+            try
+            {
+                bool any = false;
+                double worst = -1;   // 违离量: 带内 0, 低于 30% 差多少, 高于 200% 超多少
+                for (int i = 0; i < sinks.Count; i++)
+                {
+                    var p = sinks[i].Provider;
+                    if (p == null) continue;
+                    any = true;
+                    underrun += p.UnderrunSamples;
+                    int t = p.TargetMs;
+                    if (t <= 0) continue;
+                    double r = (double)p.RegulatedMs / t;
+                    double v = r < 0.3 ? 0.3 - r : r > 2.0 ? r - 2.0 : 0;
+                    if (v > worst) { worst = v; regMs = p.RegulatedMs; targetMs = t; }
+                }
+                return any && targetMs > 0;
+            }
+            catch (Exception ex) { Swallow.Note("TryWaterReadings 聚合", ex); return false; }
+        }
+
         static string Ppm(double v)
         {
             return v.ToString("+0;-0;0") + "ppm";
