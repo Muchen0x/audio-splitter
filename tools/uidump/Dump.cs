@@ -1710,7 +1710,7 @@ namespace StereoSplitter
                     bool modeUiOk = modeCombo != null && applyBtn != null
                         && modeCombo.Items.Count == 2
                         && Equals(modeCombo.Items[0], "直连设备")
-                        && Equals(modeCombo.Items[1], "经分流测量")
+                        && Equals(modeCombo.Items[1], "分流延迟测量")
                         && modeCombo.SelectedIndex == 0
                         && modeCombo.Left >= applyBtn.Right
                         && Math.Abs(modeCombo.Top - applyBtn.Top) <= 2
@@ -1724,7 +1724,7 @@ namespace StereoSplitter
 
                     bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
                         || System.IO.File.ReadAllText(cardsSrcPath).Contains("captureId, ReadLaneMuted, SetLaneMuted)");
-                    // 批161: 经分流测量拿回环源必须用可靠的 runCaptureId, 不能用 engine.CaptureId
+                    // 批161: 分流延迟测量拿回环源必须用可靠的 runCaptureId, 不能用 engine.CaptureId
                     // (getter 跨线程/COM 失效时返回 null → 分流在跑却误判"拿不到回环源")。
                     string cardsText = System.IO.File.Exists(cardsSrcPath)
                         ? System.IO.File.ReadAllText(cardsSrcPath) : "";
@@ -1732,10 +1732,19 @@ namespace StereoSplitter
                         || (cardsText.Contains("string captureId = hostRunning ? runCaptureId : null;")
                             && !cardsText.Contains("hostRunning && engine != null ? engine.CaptureId : null"));
                     Console.Out.WriteLine("CALIB-CAPID src=" + capIdSrc + " verdict=" + (capIdSrc ? "OK" : "FAIL<<<"));
-                    int sgDirect = LatencyCalibrationForm.SuggestedDelay(false, 0, 100, 150);
-                    int sgThrough = LatencyCalibrationForm.SuggestedDelay(true, 100, 180, 120);
-                    Console.Out.WriteLine("CALIB-MODE-FORMULA direct=" + sgDirect + " through=" + sgThrough
-                        + " verdict=" + (sgDirect == 50 && sgThrough == 140 ? "OK" : "FAIL<<<"));
+                    int sgDirect = LatencyCalibrationForm.SuggestedDelay(100, 150);
+                    Console.Out.WriteLine("CALIB-MODE-FORMULA direct=" + sgDirect
+                        + " verdict=" + (sgDirect == 50 ? "OK" : "FAIL<<<"));
+                    // 批162: 分流延迟测量是纯测量 —— 源码不得再有经分流的建议值公式,
+                    // 且测完不得调 ComputeSuggestions/ReportSuggestions。
+                    string calibModeText = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs")) : "";
+                    bool pureSrc = calibModeText.Length == 0
+                        || (calibModeText.Contains("if (!measuredThroughSplitter) ComputeSuggestions();")
+                            && calibModeText.Contains("if (measuredThroughSplitter) ReportThroughMeasurement();")
+                            && !calibModeText.Contains("bool through"));
+                    Console.Out.WriteLine("CALIB-MODE-PURE src=" + pureSrc + " verdict=" + (pureSrc ? "OK" : "FAIL<<<"));
                     using (var cfM = new LatencyCalibrationForm(lanes, 5, delegate { }, true, Rectangle.Empty,
                         "fake-capture", id => false, (id, mute) => true))
                     {
@@ -1744,7 +1753,7 @@ namespace StereoSplitter
                             && (bool)Property(cfM, "ThroughModeAvailable");
                         modeM.SelectedIndex = 1;
                         modeEnabledOk = modeEnabledOk && modeM.SelectedIndex == 1
-                            && Equals(modeM.Items[1], "经分流测量");
+                            && Equals(modeM.Items[1], "分流延迟测量");
                         cfM.Show();
                         cfM.ClientSize = new Size(Dpi.S(580), cfM.ClientSize.Height);
                         cfM.Size = new Size(cfM.Size.Width + 1, cfM.Size.Height);
@@ -1759,7 +1768,7 @@ namespace StereoSplitter
                         {
                             using (var g = Graphics.FromImage(shot))
                                 g.CopyFromScreen(shotRect.Location, Point.Empty, shotRect.Size);
-                            shot.Save("calib-measure-mode-b160.png", System.Drawing.Imaging.ImageFormat.Png);
+                            shot.Save("calib-measure-mode-b162.png", System.Drawing.Imaging.ImageFormat.Png);
                         }
                     }
 
@@ -2341,6 +2350,40 @@ namespace StereoSplitter
                     setM.Invoke(cf, new object[] { false });
                     Application.DoEvents();
                     dumpStart("CALIB-BACK ");
+                }
+
+                // 批162: 纯测量模式实测证伪 (独立窗体, 放在所有鼠标拖拽之后, 避免干扰它们)。
+                // 注入假麦克风 + 已测读数后调 RefreshState: 切到「分流延迟测量」时
+                // 「应用建议值」必须置灰; 切回直连才可启用。用独立 lanes 列表不污染 cf。
+                {
+                    var pureLanes = new System.Collections.Generic.List<CalibLane>
+                    {
+                        new CalibLane { DeviceId = "p1", Display = "P1", CurrentDelayMs = 20 },
+                        new CalibLane { DeviceId = "p2", Display = "P2", CurrentDelayMs = 0 }
+                    };
+                    using (var cfPure = new LatencyCalibrationForm(pureLanes, 5, delegate { }))
+                    {
+                        RoundedCombo pureCombo = Field(cfPure, "cmbMeasureMode") as RoundedCombo;
+                        Control pureApply = Field(cfPure, "btnApply") as Control;
+                        var pureMics = Field(cfPure, "mics") as System.Collections.IList;
+                        if (pureMics != null) pureMics.Add(new MicDeviceInfo { Id = "fake-mic", Name = "假麦克风" });
+                        for (int pi = 0; pi < pureLanes.Count; pi++)
+                        {
+                            pureLanes[pi].MeasuredMs = 100 + pi * 10;
+                            pureLanes[pi].HasSuggestion = true;
+                            pureLanes[pi].SuggestedMs = pureLanes[pi].CurrentDelayMs + 5;
+                        }
+                        MethodInfo refreshM = typeof(LatencyCalibrationForm).GetMethod("RefreshState",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        pureCombo.SelectedIndex = 1;
+                        if (refreshM != null) refreshM.Invoke(cfPure, null);
+                        bool pureGray = pureApply != null && !pureApply.Enabled;
+                        pureCombo.SelectedIndex = 0;
+                        if (refreshM != null) refreshM.Invoke(cfPure, null);
+                        bool directOk = pureApply != null && pureApply.Enabled;
+                        Console.Out.WriteLine("CALIB-MODE-PUREBTN pureGray=" + pureGray + " directOk=" + directOk
+                            + " verdict=" + (pureGray && directOk ? "OK" : "FAIL<<<"));
+                    }
                 }
                 return;
             }

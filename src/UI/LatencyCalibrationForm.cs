@@ -72,7 +72,7 @@ namespace StereoSplitter
         /// </summary>
         readonly Rectangle parentBounds;
         /// <summary>
-        /// 批159: 分流正在捕获的回环源设备 ID。「经分流测量」把扫频送回这个设备, 由分流链路
+        /// 批159: 分流正在捕获的回环源设备 ID。「分流延迟测量」把扫频送回这个设备, 由分流链路
         /// 自己送到各路; 空 = 分流没跑/拿不到源设备, 该模式不可用。
         /// </summary>
         readonly string captureDeviceId;
@@ -92,7 +92,7 @@ namespace StereoSplitter
         readonly Label lblState = new Label();
         readonly RoundButton btnStart = new RoundButton { Text = "开始校准" };
         readonly RoundButton btnApply = new RoundButton { Text = "应用建议值" };
-        /// <summary>批159: 「直连设备」/「经分流测量」, 摆在应用建议值右边。</summary>
+        /// <summary>批159: 「直连设备」/「分流延迟测量」, 摆在应用建议值右边。批162: 后者纯测量。</summary>
         readonly RoundedCombo cmbMeasureMode = new RoundedCombo
         {
             Height = 28, ItemHeight = 28, MaxDropDownItems = 2, FocusCueEnabled = false
@@ -298,13 +298,21 @@ namespace StereoSplitter
             btnApply.Click += (s, e) => ApplySuggestions();
 
             // 批159: 测量模式下拉紧挨「应用建议值」右侧。默认直连 —— 与历史行为一致。
-            // 批160: 两个选项始终可选 (此前分流未跑时置灰, 用户点不动); 经分流模式不满足条件时
+            // 批160: 两个选项始终可选 (此前分流未跑时置灰, 用户点不动); 分流延迟模式不满足条件时
             // 在点「开始校准」处明确提示, 而不是不让选。
             cmbMeasureMode.Location = new Point(252, 216 + top);
             cmbMeasureMode.Size = new Size(136, 28);
             cmbMeasureMode.Items.Add("直连设备");
-            cmbMeasureMode.Items.Add("经分流测量");
+            cmbMeasureMode.Items.Add("分流延迟测量");
             cmbMeasureMode.SelectedIndex = 0;
+            // 批162: 切到「分流延迟测量」(纯测量) 时立刻把「应用建议值」置灰 —— 该模式不产建议值。
+            // 只置灰按钮, 不调 RefreshState(): 后者会改按钮/布局状态, 在探针的真实鼠标拖拽
+            // 序列里反复触发就把滚动条状态打乱 (b162 实测 HDRAG/VDRAG 全 FAIL)。
+            // 切回直连后的重新启用由测量结束时的 RefreshState 统一处理。
+            cmbMeasureMode.SelectedIndexChanged += (s, e) =>
+            {
+                if (cmbMeasureMode.SelectedIndex == 1) btnApply.Enabled = false;
+            };
             cmbMeasureMode.Enabled = true;   // 批160: 始终可选; 不满足条件在 StartMeasure 提示
 
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
@@ -779,10 +787,10 @@ namespace StereoSplitter
                 "（每路预热 2 秒后测 3 次），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。");
-            Append("测量模式（应用建议值右边）：「直连设备」逐路直接向目标设备放测试音；" +
-                "「经分流测量」把测试音送回环源、走真实分流链路逐路测完（每测一路临时静音其它路）。" +
-                "选「经分流测量」需分流正在运行，否则点开始时会提示；" +
-                "后者算建议值时会先扣掉各路当前已设的延迟，避免重复补偿。");
+            Append("测量模式（应用建议值右边）：「直连设备」逐路直接向目标设备放测试音，测完给出建议值；" +
+                "「分流延迟测量」把测试音送回环源、走真实分流链路逐路测完（每测一路临时静音其它路），" +
+                "只报告各路经分流的到达延迟，是纯测量、不生成建议值也不改任何设置。" +
+                "选「分流延迟测量」需分流正在运行，否则点开始时会提示。");
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -872,20 +880,26 @@ namespace StereoSplitter
             if (mics.Count == 0) return;
             int valid = 0;
             for (int i = 0; i < lanes.Count; i++) if (!double.IsNaN(lanes[i].MeasuredMs)) valid++;
+            // 批162: 分流延迟测量是纯测量模式 —— 只报各路实测总延迟, 不算建议值、也不让应用。
+            // 用当前下拉选项判断 (而非 measuredThroughSplitter): 用户一开始就切到该模式时,
+            // 即便还没测, 「应用建议值」也必须立刻置灰。
+            bool pureMeasure = cmbMeasureMode.SelectedIndex == 1;
             if (valid == lanes.Count && lanes.Count > 0)
             {
                 int changes = 0;
                 for (int i = 0; i < lanes.Count; i++)
                     if (lanes[i].HasSuggestion && lanes[i].SuggestedMs != lanes[i].CurrentDelayMs) changes++;
-                lblState.Text = applied
-                    ? (hostRunning
-                        ? "已写入卡片，新的延迟已生效（分流无需重启）。"
-                        : "已写入卡片。点右上角 × 关闭后即可开始分流。")
-                    : (changes == 0 ? "各路的到达时间已经一致，无需改动。" :
-                       (hostRunning
-                        ? "已算出建议值，点「应用建议值」写入卡片（分流运行中，立即生效）。"
-                        : "已算出建议值，点「应用建议值」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。"));
-                btnApply.Enabled = !applied && changes > 0;
+                lblState.Text = pureMeasure
+                    ? "测量完成。本模式只测各路经分流的到达延迟，不生成建议值；读数见上表「实测」列。"
+                    : (applied
+                        ? (hostRunning
+                            ? "已写入卡片，新的延迟已生效（分流无需重启）。"
+                            : "已写入卡片。点右上角 × 关闭后即可开始分流。")
+                        : (changes == 0 ? "各路的到达时间已经一致，无需改动。" :
+                           (hostRunning
+                            ? "已算出建议值，点「应用建议值」写入卡片（分流运行中，立即生效）。"
+                            : "已算出建议值，点「应用建议值」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。")));
+                btnApply.Enabled = !pureMeasure && !applied && changes > 0;
             }
             else
             {
@@ -964,21 +978,21 @@ namespace StereoSplitter
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
 
             // 只在本轮开始时读一次 UI: 测量中下拉锁住, 线程里绝不碰控件。
-            // 批160: 模式下拉始终可选, 条件校验挪到这里 —— 选了经分流但不具备条件时明确提示。
-            // 不能静默退回直连: 用户以为测的是经分流, 建议值却按直连公式算, 那是错的。
+            // 批160: 模式下拉始终可选, 条件校验挪到这里 —— 选了分流延迟但不具备条件时明确提示。
+            // 不能静默退回直连: 用户以为测的是分流链路, 得到的却是直连读数, 那是错的。
             bool wantThrough = cmbMeasureMode.SelectedIndex == 1;
             if (wantThrough && !ThroughModeAvailable)
             {
                 Append(hostRunning
-                    ? "[跳过] 经分流测量暂不可用: 拿不到回环源设备或无法逐路静音。" +
+                    ? "[跳过] 分流延迟测量暂不可用: 拿不到回环源设备或无法逐路静音。" +
                       "请停止分流后重开校准窗, 或切回「直连设备」。"
-                    : "[跳过] 经分流测量需要分流正在运行。请先启动分流再开校准窗, 或切回「直连设备」。");
+                    : "[跳过] 分流延迟测量需要分流正在运行。请先启动分流再开校准窗, 或切回「直连设备」。");
                 return;
             }
             measuredThroughSplitter = wantThrough;
             if (measuredThroughSplitter && lanes.Count < 2)
             {
-                Append("[跳过] 经分流测量需要至少两路输出。");
+                Append("[跳过] 分流延迟测量需要至少两路输出。");
                 return;
             }
 
@@ -1029,7 +1043,7 @@ namespace StereoSplitter
                         "ms, 可测上限 " + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms；" +
                         "测试音叠在正在播放的音乐上。");
                     Append(measuredThroughSplitter
-                        ? "模式: 经分流测量 —— 扫频送回环源, 每测一路会临时静音其它路, 测完立即恢复。"
+                        ? "模式: 分流延迟测量（纯测量，不生成建议值）—— 扫频送回环源, 每测一路会临时静音其它路, 测完立即恢复。"
                         : "模式: 直连设备 —— 扫频逐路直接送到目标输出设备。");
                 });
                 if (cancel) return;
@@ -1068,7 +1082,7 @@ namespace StereoSplitter
                         int row = i;
                         Post(delegate
                         {
-                            lblState.Text = "经分流测量中… " + lane.Display + " (其它路已临时静音)";
+                            lblState.Text = "分流延迟测量中… " + lane.Display + " (其它路已临时静音)";
                             if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
                         });
 
@@ -1131,12 +1145,14 @@ namespace StereoSplitter
                     }
                 }
 
-                ComputeSuggestions();
+                // 批162: 分流延迟测量 = 纯测量 —— 只报各路到达延迟, 不算建议值、不写任何设置。
+                if (!measuredThroughSplitter) ComputeSuggestions();
 
                 Post(delegate
                 {
                     for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
-                    ReportSuggestions();
+                    if (measuredThroughSplitter) ReportThroughMeasurement();
+                    else ReportSuggestions();
                     RefreshState();
                 });
             }
@@ -1146,7 +1162,7 @@ namespace StereoSplitter
                 string msg = ex == null ? "(未知错误)" : ex.Message;
                 // 分流在跑时最常见的失败原因: 该系统的驱动不允许同一端点被两个共享流同时打开
                 string hint = measuredThroughSplitter
-                    ? " — 经分流测量要求分流持续运行、回环源设备不变；可切回「直连设备」重试"
+                    ? " — 分流延迟测量要求分流持续运行、回环源设备不变；可切回「直连设备」重试"
                     : (hostRunning
                         ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
                         : "");
@@ -1199,17 +1215,15 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 单路建议值。直连模式: reference = 各路实测最大值, 建议 = 最大值 − 本路实测
-        /// (最慢路归零, 总延迟下限)。经分流模式: 实测里已含本路 DelayLine 当前垫的补偿,
-        /// 先还原 effective = 实测 − 当前, reference = 各路 effective 最大值,
-        /// 建议 = 当前 + (最大 effective − 本路 effective) —— 即"在当前值上补齐差值",
-        /// 之前手动调多的路会建议调回来。
+        /// 单路建议值 (直连模式): reference = 各路实测最大值, 建议 = 最大值 − 本路实测
+        /// (最慢路归零, 总延迟下限)。
+        /// <para>批162: 「分流延迟测量」是纯测量模式, 不再有经分流的建议值公式 ——
+        /// 那个公式曾把实测里已含的 DelayLine 补偿扣掉再算, 现在该模式只报实测、不写设置。</para>
         /// </summary>
-        internal static int SuggestedDelay(bool through, int current, double measured, double reference)
+        internal static int SuggestedDelay(double measured, double reference)
         {
             const int MaxDelay = 2000;   // 与卡片延迟框的上限一致
-            double delta = through ? (reference - (measured - current)) : (reference - measured);
-            int ms = (int)Math.Round(through ? current + delta : delta);
+            int ms = (int)Math.Round(reference - measured);
             if (ms < 0) ms = 0;          // 浮点抖动 (基准路自己)
             if (ms > MaxDelay) ms = MaxDelay;
             return ms;
@@ -1222,7 +1236,7 @@ namespace StereoSplitter
         /// 把基准抬起来等于给所有路白白叠加一层的等待时间; 让最慢的那一路保持 0,
         /// 总延迟就是"最慢那台的延迟", 这是这套方案能达到的下限。</para>
         /// <para>基准由**实测**决定, 与卡片上原有的手动值无关 —— 原有延迟会被覆盖 (日志里会写明)。
-        /// 批159: 经分流模式例外 —— 实测含当前补偿, 必须先扣掉再算基准, 否则会越校越歪。</para>
+        /// 只对直连模式调用; 「分流延迟测量」是纯测量, 不产建议值。</para>
         /// </summary>
         void ComputeSuggestions()
         {
@@ -1233,9 +1247,7 @@ namespace StereoSplitter
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
                 valid++;
-                // 经分流: 先把各路当前已补偿量从实测里剥掉, 再取最慢路为基准。
-                double refValue = measuredThroughSplitter ? l.MeasuredMs - l.CurrentDelayMs : l.MeasuredMs;
-                if (refValue > maxRef) maxRef = refValue;
+                if (l.MeasuredMs > maxRef) maxRef = l.MeasuredMs;
             }
             if (valid < 2) return;
 
@@ -1243,16 +1255,28 @@ namespace StereoSplitter
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
-                l.SuggestedMs = SuggestedDelay(measuredThroughSplitter, l.CurrentDelayMs, l.MeasuredMs, maxRef);
+                l.SuggestedMs = SuggestedDelay(l.MeasuredMs, maxRef);
                 l.HasSuggestion = true;
             }
         }
 
+        /// <summary>批162: 「分流延迟测量」纯测量报告 —— 只列各路经分流的到达延迟, 不产生建议值。</summary>
+        void ReportThroughMeasurement()
+        {
+            Append("分流延迟测量完成：以下为各路经真实分流链路的到达延迟（含设备端到端，未做任何补偿）。");
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                if (double.IsNaN(l.MeasuredMs)) continue;
+                Append(string.Format("{0}: {1:0.0} ms  (极差 {2:0.0}ms, {3})",
+                    l.Display, l.MeasuredMs, l.SpreadMs, JoinMs(l.Samples)));
+            }
+            Append("本模式为纯测量，不生成建议值、不改动任何卡片设置。若要据此调整延迟，请切回「直连设备」测量并应用建议值。");
+        }
+
         void ReportSuggestions()
         {
-            Append(measuredThroughSplitter
-                ? "建议值按「经分流测量」计算：实测里已含当前补偿，先扣除再取基准。"
-                : "建议值按「直连设备」计算：以实测最慢的一路为基准。");
+            Append("建议值按「直连设备」计算：以实测最慢的一路为基准。");
             int changes = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
@@ -1265,8 +1289,8 @@ namespace StereoSplitter
                     diff >= 0 ? "+" : "", diff));
             }
             if (changes == 0) Append("各路到达时间本来就一致，不需要补延迟。");
-            else Append("提示: 直连模式以最慢路为 0ms 基准; 经分流模式在当前值上补齐差值 (可能调小调多的路)。" +
-                "数字来自实测, 建议应用后再试听; 若仍有声像偏移, 可在卡片上微调。");
+            else Append("提示: 直连模式以最慢路为 0ms 基准, 数字来自实测, 建议应用后再试听; " +
+                "若仍有声像偏移, 可在卡片上微调。");
             Append("注意: 本次测量时音乐可能在响, 扫频是叠在音乐上的。若应用后声像仍有偏移, " +
                 "把音乐音量调小后重测一次做对照 —— 差异明显就说明这一次被音乐干扰了。");
         }
