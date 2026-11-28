@@ -4177,15 +4177,15 @@ namespace StereoSplitter
             DrawSpeaker(g, Width / 2f, Height / 2f, s, ink, back, look, volumeValue);
         }
 
-        /// <summary>三道声波的中径 (设计px, 内→外)。外弧直径 13.8 &lt; 喇叭高度 20。</summary>
-        internal static readonly float[] WaveRadii = { 2.4f, 4.7f, 6.9f };
+        /// <summary>三道声波的中径 (设计px, 内→外)。外弧直径 14.4 &lt; 喇叭高度 20。</summary>
+        internal static readonly float[] WaveRadii = { 1.9f, 4.3f, 7.2f };
         /// <summary>三道声波的笔宽 (设计px, 内→外渐细)。外弧 2.2 与喇叭/圆环同粗。</summary>
         internal static readonly float[] WavePens = { 1.2f, 1.6f, 2.2f };
         /// <summary>
-        /// 声波圆心相对控件中心的右移量 (设计px)。喇叭竖边在 0, 描边右缘 1.1;
-        /// 内弧左缘 3.0-0.6=2.4 —— 两者之间留 1.3px 空隙, 不再贴住。
+        /// 声波圆心相对控件中心的右移量 (设计px)。喇叭竖边描边右缘 1.1, 内弧端点
+        /// 左缘 2.7-0.6=2.1 —— 喇叭→内弧、内→中、中→外三处净空同为 1.0px。
         /// </summary>
-        internal const float WaveCenterX = 3.0f;
+        internal const float WaveCenterX = 2.7f;
         /// <summary>音量 → 声波道数: 0 无声, 1~33 一道, 34~66 两道, 67~100 三道。</summary>
         internal static int WaveCountForVolume(int v)
         {
@@ -4202,12 +4202,12 @@ namespace StereoSplitter
         /// 对准控件中心 —— 喇叭占左半边, 声波/×占右半边。</para>
         /// <para>喇叭轮廓: (512,102.4)→(224.768,269.312)→(102.4,269.312)→(102.4,754.688)
         /// →(224.768,754.688)→(512,921.6) 闭合; 折算后 409.6→10.0、287.232→7.01、242.688→5.93。</para>
-        /// <para>声波 (批158b): 最多三道同心右半圆弧 (±90°), 圆心在控件中心右 3.0 —— 比
-        /// 最初批158 的 2.2 更靠右, 让最内弧与喇叭竖边之间明确留空 (1.3 设计px)。三道中径
-        /// 2.4/4.7/6.9, 笔宽 1.2/1.6/2.2 由内向外渐细; 外弧 2.2 与喇叭/×/增益圆环同粗,
-        /// 直径 13.8 &lt; 喇叭高度 20 (用户要求不超过喇叭), 右缘 3.0+6.9+1.1=11.0 恰好
-        /// 收在 22px 控件内。音量决定画几道: 1~33 一道、34~66 两道、67~100 三道, 音量 0
-        /// 裸喇叭。</para>
+        /// <para>声波 (批158c): 最多三道同心右半圆弧 (±90°), 圆心在控件中心右 2.7。三道中径
+        /// 1.9/4.3/7.2, 笔宽 1.2/1.6/2.2 由内向外渐细。三处间隙一致 (用户批158c 要求):
+        /// 喇叭右缘 1.1 → 内弧端点 2.1 = 1.0; 内→中 (4.3-1.9) - (0.6+0.8) = 1.0;
+        /// 中→外 (7.2-4.3) - (0.8+1.1) = 1.0。外弧 2.2 与喇叭/×/增益圆环同粗, 直径
+        /// 14.4 &lt; 喇叭高度 20, 右缘 2.7+7.2+1.1=11.0 恰好收在 22px 控件内。音量决定
+        /// 画几道: 1~33 一道、34~66 两道、67~100 三道, 音量 0 裸喇叭。</para>
         /// </summary>
         static void DrawSpeaker(Graphics g, float cx, float cy, float s, Color ink, Color back,
             SpeakerLook look, int volume)
@@ -4233,8 +4233,8 @@ namespace StereoSplitter
             if (look == SpeakerLook.Waves)
             {
                 // 三道同心右半圆弧, 由内向外画。道数随音量增减 (0 道时 look 已是 Bare)。
-                // 圆心右移 3.0: 喇叭竖边描边右缘 1.1, 内弧左缘 3.0-0.6=2.4, 净空 1.3px;
-                // 外弧右缘 3.0+6.9+1.1=11.0 仍收在 22px 控件内 (cx=11), 不会被裁。
+                // 间隙一致: 喇叭→内弧 = 2.7-0.6-1.1, 内→中 = 2.4-1.4, 中→外 = 2.9-1.9,
+                // 三处都是 1.0px; 外弧右缘 2.7+7.2+1.1=11.0 收在 22px 控件内 (cx=11)。
                 float acx = cx + WaveCenterX * s;
                 int n = WaveCountForVolume(volume);
                 for (int i = 0; i < n && i < WaveRadii.Length; i++)

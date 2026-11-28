@@ -2320,13 +2320,20 @@ namespace StereoSplitter
                 {
                     float[] radii = SpeakerButton.WaveRadii, pens = SpeakerButton.WavePens;
                     float acx = SpeakerButton.WaveCenterX;
-                    // 喇叭竖边在 0, 描边右缘 1.1; 内弧左缘 acx-0.6 —— 间距须明显 (>1.2)。
-                    float gap = acx - pens[0] / 2f - 1.1f;
+                    // 三处净空: 喇叭右缘→内弧端点 / 内弧→中弧 / 中弧→外弧, 都按笔宽半宽收边。
+                    float[] gaps =
+                    {
+                        acx - pens[0] / 2f - 1.1f,                                  // 喇叭→内弧
+                        radii[1] - radii[0] - (pens[0] + pens[1]) / 2f,             // 内→中
+                        radii[2] - radii[1] - (pens[1] + pens[2]) / 2f              // 中→外
+                    };
                     float right = acx + radii[2] + pens[2] / 2f;
+                    bool gapsEqual = Math.Abs(gaps[0] - gaps[1]) < 0.01f
+                        && Math.Abs(gaps[1] - gaps[2]) < 0.01f;
                     bool geoOk = radii.Length == 3 && pens.Length == 3
                         && pens[0] < pens[1] && pens[1] < pens[2]      // 由内向外渐细
                         && 2f * radii[2] < 20f                          // 外弧直径 < 喇叭高度 20
-                        && gap >= 1.2f                                  // 声波与喇叭之间留空隙
+                        && gapsEqual && gaps[0] >= 0.8f                 // 三处间隙一致且有空隙
                         && right <= 11.001f                             // 外弧不超出 22px 控件
                         && SpeakerButton.WaveCountForVolume(0) == 0
                         && SpeakerButton.WaveCountForVolume(20) == 1
@@ -2335,7 +2342,7 @@ namespace StereoSplitter
                     Console.Out.WriteLine("ICON-WAVE geo=" + string.Join("/", radii)
                         + " pens=" + string.Join("/", pens)
                         + " cx=" + acx.ToString("F1")
-                        + " gap=" + gap.ToString("F1")
+                        + " gaps=" + string.Join("/", Array.ConvertAll(gaps, v => v.ToString("F1")))
                         + " right=" + right.ToString("F1")
                         + " verdict=" + (geoOk ? "OK" : "FAIL<<<"));
 
@@ -2359,17 +2366,17 @@ namespace StereoSplitter
                     Console.Out.WriteLine("ICON-WAVE-PIX ink20=" + i20 + " ink50=" + i50
                         + " ink100=" + i100 + " verdict=" + (pixOk ? "OK" : "FAIL<<<"));
 
-                    // 批158b: 喇叭右缘 x=126, 内弧上端点 (y=91) 左缘 x=145 —— 中间
-                    // x=127..138 必须连续是底色, 证明声波没有贴到喇叭。
+                    // 批158c: 喇叭右缘 x=126, 内弧上端点 (y=96) 左缘 x=136 —— 中间
+                    // x=127..135 必须连续是底色, 净空 10px = 1.0 设计px, 与弧间一致。
                     int clear = 0;
                     using (var waveBtn = new SpeakerButton { Size = new Size(230, 230), VolumeValue = 100 })
                     using (var bmp = new Bitmap(230, 230))
                     {
                         waveBtn.DrawToBitmap(bmp, new Rectangle(0, 0, 230, 230));
-                        for (int x = 127; x <= 138; x++)
-                            if (bmp.GetPixel(x, 91).R >= 200) clear++;
+                        for (int x = 127; x <= 135; x++)
+                            if (bmp.GetPixel(x, 96).R >= 200) clear++;
                     }
-                    bool gapPixOk = clear >= 9;
+                    bool gapPixOk = clear == 9;
                     Console.Out.WriteLine("ICON-WAVE-GAPPIX clear=" + clear
                         + " verdict=" + (gapPixOk ? "OK" : "FAIL<<<"));
 
@@ -2394,7 +2401,7 @@ namespace StereoSplitter
                         }
                         string stripPath = System.IO.Path.Combine(
                             System.IO.Directory.Exists(path) ? path : System.IO.Path.GetDirectoryName(path),
-                            "icons-wave-gap-b158.png");
+                            "icons-wave-equal-gap-b158c.png");
                         strip.Save(stripPath, System.Drawing.Imaging.ImageFormat.Png);
                         Console.Out.WriteLine("ICON-WAVE-STRIP -> " + stripPath);
                     }
