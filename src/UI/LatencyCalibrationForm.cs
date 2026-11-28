@@ -71,6 +71,17 @@ namespace StereoSplitter
         /// 空 = 调用方没给 (探针直接 new 的场景), 退回主屏居中。
         /// </summary>
         readonly Rectangle parentBounds;
+        /// <summary>
+        /// 批159: 分流正在捕获的回环源设备 ID。「经分流测量」把扫频送回这个设备, 由分流链路
+        /// 自己送到各路; 空 = 分流没跑/拿不到源设备, 该模式不可用。
+        /// </summary>
+        readonly string captureDeviceId;
+        /// <summary>
+        /// 批159: 经分流时扫频会被送到**所有**路, 麦克风分不出是哪只音箱在响。
+        /// 所以每测一路前要临时静音其它路, 测完恢复原状态。回调由主窗口按设备端点实现。
+        /// </summary>
+        readonly Func<string, bool> laneIsMuted;
+        readonly Func<string, bool, bool> setLaneMuted;
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
@@ -81,6 +92,11 @@ namespace StereoSplitter
         readonly Label lblState = new Label();
         readonly RoundButton btnStart = new RoundButton { Text = "开始校准" };
         readonly RoundButton btnApply = new RoundButton { Text = "应用建议值" };
+        /// <summary>批159: 「直连设备」/「经分流测量」, 摆在应用建议值右边。</summary>
+        readonly RoundedCombo cmbMeasureMode = new RoundedCombo
+        {
+            Height = 28, ItemHeight = 28, MaxDropDownItems = 2, FocusCueEnabled = false
+        };
         // 批129: 底部「关闭」按钮去掉 —— 标题栏 × 是唯一关闭入口 (Alt+F4 亦可用)。
         readonly LogTextBox txtLog = new LogTextBox();
         /// <summary>批119: 日志圆角壳 (与主窗口同一套): 圆角浅灰框 + 左右对称内衬 + 自绘细滚动条。
@@ -92,11 +108,26 @@ namespace StereoSplitter
         volatile bool cancel;
         bool measuring;
         bool applied;
+        /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 中途改下拉不影响已测数据。</summary>
+        bool measuredThroughSplitter;
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
         bool closeAfterStop;
 
+        /// <summary>分流在跑、有回环源设备、且能逐路静音时,「经分流测量」才可用。</summary>
+        internal bool ThroughModeAvailable
+        {
+            get
+            {
+                return hostRunning && !string.IsNullOrEmpty(captureDeviceId)
+                    && laneIsMuted != null && setLaneMuted != null;
+            }
+        }
+        /// <summary>本轮测量是否走了分流链路 (探针读)。</summary>
+        internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
+
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
-            bool hostRunning = false, Rectangle parentBounds = default(Rectangle))
+            bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
+            Func<string, bool> laneIsMuted = null, Func<string, bool, bool> setLaneMuted = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
@@ -104,6 +135,9 @@ namespace StereoSplitter
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
             this.hostRunning = hostRunning;
             this.parentBounds = parentBounds;
+            this.captureDeviceId = captureDeviceId;
+            this.laneIsMuted = laneIsMuted;
+            this.setLaneMuted = setLaneMuted;
 
             Text = "延迟校准";
             // 批128: 窗口不再挂在 MainForm 之下 —— 主窗口获得焦点时可以盖住校准窗,
@@ -259,6 +293,15 @@ namespace StereoSplitter
             btnApply.Size = new Size(112, 28);
             btnApply.Click += (s, e) => ApplySuggestions();
 
+            // 批159: 测量模式下拉紧挨「应用建议值」右侧。默认直连 —— 与历史行为一致;
+            // 经分流模式只有分流正在跑且拿得到回环源设备时才可选 (分流没跑时两条路径等价)。
+            cmbMeasureMode.Location = new Point(252, 216 + top);
+            cmbMeasureMode.Size = new Size(136, 28);
+            cmbMeasureMode.Items.Add("直连设备");
+            cmbMeasureMode.Items.Add("经分流测量");
+            cmbMeasureMode.SelectedIndex = 0;
+            cmbMeasureMode.Enabled = ThroughModeAvailable;
+
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
 
             // 批119: 日志显示对齐主窗口风格 —— 同一款 LogTextBox + RoundLogShell 圆角壳
@@ -289,7 +332,7 @@ namespace StereoSplitter
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, listShell, lblState,
-                btnStart, btnApply, logShell, titleClose
+                btnStart, btnApply, cmbMeasureMode, logShell, titleClose
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
@@ -354,6 +397,7 @@ namespace StereoSplitter
             int btnY = lblState.Bottom + Dpi.S(4);
             btnStart.SetBounds(m, btnY, Dpi.S(112), Dpi.S(28));
             btnApply.SetBounds(btnStart.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
+            cmbMeasureMode.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(136), Dpi.S(28));
             int logY = btnY + Dpi.S(28) + Dpi.S(10);
             logShell.SetBounds(m, logY, Math.Max(0, w - 2 * m), Math.Max(Dpi.S(24), h - logY - m));
 
@@ -730,6 +774,9 @@ namespace StereoSplitter
                 "（每路预热 2 秒后测 3 次），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。");
+            Append("测量模式（应用建议值右边）：「直连设备」逐路直接向目标设备放测试音；" +
+                "「经分流测量」把测试音送回环源、走真实分流链路一次测完所有路（需分流正在运行）。" +
+                "后者算建议值时会先扣掉各路当前已设的延迟，避免重复补偿。");
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -814,6 +861,7 @@ namespace StereoSplitter
 
         void RefreshState()
         {
+            UpdateMeasureModeEnabled();
             if (measuring) return;
             if (mics.Count == 0) return;
             int valid = 0;
@@ -886,6 +934,12 @@ namespace StereoSplitter
             lblState.Text = "正在停止…（当前这段放完就停）";
         }
 
+        /// <summary>模式下拉只有分流在跑且拿到回环源设备时可选; 测量中一律锁住。</summary>
+        void UpdateMeasureModeEnabled()
+        {
+            cmbMeasureMode.Enabled = !measuring && ThroughModeAvailable;
+        }
+
         /// <summary>测量期间锁住输入: 换麦克风/刷新/应用都会和采集线程打架。</summary>
         void SetMeasuringUi(bool on)
         {
@@ -893,6 +947,7 @@ namespace StereoSplitter
             btnStart.Enabled = on || mics.Count > 0;
             cmbMic.Enabled = !on;
             btnRescan.Enabled = !on;
+            UpdateMeasureModeEnabled();
             if (on) btnApply.Enabled = false;
         }
 
@@ -901,6 +956,14 @@ namespace StereoSplitter
             if (measuring) return;
             int idx = cmbMic.SelectedIndex;
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
+
+            // 只在本轮开始时读一次 UI: 测量中下拉锁住, 线程里绝不碰控件。
+            measuredThroughSplitter = ThroughModeAvailable && cmbMeasureMode.SelectedIndex == 1;
+            if (measuredThroughSplitter && lanes.Count < 2)
+            {
+                Append("[跳过] 经分流测量需要至少两路输出。");
+                return;
+            }
 
             for (int i = 0; i < lanes.Count; i++)
             {
@@ -948,45 +1011,106 @@ namespace StereoSplitter
                     Append("扫频 " + (MicLatencyProbe.ChirpSeconds * 1000).ToString("0") +
                         "ms, 可测上限 " + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms；" +
                         "测试音叠在正在播放的音乐上。");
+                    Append(measuredThroughSplitter
+                        ? "模式: 经分流测量 —— 扫频送回环源, 每测一路会临时静音其它路, 测完立即恢复。"
+                        : "模式: 直连设备 —— 扫频逐路直接送到目标输出设备。");
                 });
                 if (cancel) return;
 
-                for (int i = 0; i < lanes.Count; i++)
+                // 一份读数落到行上: 停止可能恰好落在测量返回之后, 那一整轮都丢弃 ——
+                // 半路的数据会被算进建议值, 补出来的延迟是歪的。
+                Action<int, LaneMeasurement> consume = delegate (int i, LaneMeasurement m)
                 {
                     if (cancel) return;
                     CalibLane lane = lanes[i];
                     int row = i;
+                    lane.MeasuredMs = m.LatencyMs;
+                    lane.Confidence = m.Confidence;
+                    lane.SpreadMs = m.SpreadMs;
+                    lane.Samples.Clear();
+                    lane.Samples.AddRange(m.Samples);
+                    measured++;
                     Post(delegate
                     {
-                        lblState.Text = "测量中… " + lane.Display + " (预热 2s + 测 " + Takes + " 次)";
-                        if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
+                        UpdateRow(row);
+                        Append(string.Format("{0}: {1:0.0} ms  (r={2:0.00}, PSR {3:0.0}, 极差 {4:0.0}ms, {5} 段)",
+                            lane.Display, m.LatencyMs, m.Confidence,
+                            m.Psr, m.SpreadMs, m.Takes));
+                        Append("各段: " + JoinMs(m.Samples));
                     });
+                };
 
-                    try
+                if (measuredThroughSplitter)
+                {
+                    // 扫频送进回环源后, 分流会把同一段送到所有路 —— 麦克风分不出是哪只音箱在响。
+                    // 每测一路前静音其它路, 测完恢复, 保证相关峰只来自当前这一路。
+                    for (int i = 0; i < lanes.Count; i++)
                     {
-                        LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes);
-                        // 停止可能恰好落在测量返回之后: 这一路的结果已经不可信 (分段可能没测全),
-                        // 丢弃比留下更安全 —— 半路的数据会被算进建议值, 补出来的延迟是歪的。
                         if (cancel) return;
-                        lane.MeasuredMs = m.LatencyMs;
-                        lane.Confidence = m.Confidence;
-                        lane.SpreadMs = m.SpreadMs;
-                        lane.Samples.Clear();
-                        lane.Samples.AddRange(m.Samples);
-                        measured++;
+                        CalibLane lane = lanes[i];
+                        int row = i;
                         Post(delegate
                         {
-                            UpdateRow(row);
-                            Append(string.Format("{0}: {1:0.0} ms  (r={2:0.00}, PSR {3:0.0}, 极差 {4:0.0}ms, {5} 段)",
-                                lane.Display, m.LatencyMs, m.Confidence,
-                                m.Psr, m.SpreadMs, m.Takes));
-                            Append("各段: " + JoinMs(m.Samples));
+                            lblState.Text = "经分流测量中… " + lane.Display + " (其它路已临时静音)";
+                            if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
                         });
+
+                        var saved = new List<KeyValuePair<string, bool>>();
+                        try
+                        {
+                            bool gateOk = true;
+                            for (int j = 0; j < lanes.Count; j++)
+                            {
+                                if (j == i || string.IsNullOrEmpty(lanes[j].DeviceId)) continue;
+                                string id = lanes[j].DeviceId;
+                                bool wasMuted = false;
+                                try { wasMuted = laneIsMuted(id); } catch { }
+                                saved.Add(new KeyValuePair<string, bool>(id, wasMuted));
+                                if (!setLaneMuted(id, true)) { gateOk = false; break; }
+                            }
+                            if (!gateOk)
+                                throw new InvalidOperationException("无法静音其它输出路，测不出是哪一路的声音。");
+                            LaneMeasurement m = probe.MeasureLane(captureDeviceId, Takes);
+                            consume(i, m);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (cancel) return;
+                            Post(delegate { Append(lane.Display + ": 未取到 — " + ex.Message); });
+                        }
+                        finally
+                        {
+                            for (int k = 0; k < saved.Count; k++)
+                            {
+                                try { if (!saved[k].Value) setLaneMuted(saved[k].Key, false); }
+                                catch { }
+                            }
+                        }
                     }
-                    catch (Exception ex)
+                }
+                else
+                {
+                    for (int i = 0; i < lanes.Count; i++)
                     {
                         if (cancel) return;
-                        Post(delegate { Append(lane.Display + ": 未取到 — " + ex.Message); });
+                        CalibLane lane = lanes[i];
+                        int row = i;
+                        Post(delegate
+                        {
+                            lblState.Text = "测量中… " + lane.Display + " (预热 2s + 测 " + Takes + " 次)";
+                            if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
+                        });
+
+                        try
+                        {
+                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes);
+                            consume(i, m);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (cancel) return;
+                            Post(delegate { Append(lane.Display + ": 未取到 — " + ex.Message); });
+                        }
                     }
                 }
 
@@ -1004,9 +1128,11 @@ namespace StereoSplitter
                 if (cancel) return;      // 停止引起的异常不进"失败"分支, 由 finally 统一收尾
                 string msg = ex == null ? "(未知错误)" : ex.Message;
                 // 分流在跑时最常见的失败原因: 该系统的驱动不允许同一端点被两个共享流同时打开
-                string hint = hostRunning
-                    ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
-                    : "";
+                string hint = measuredThroughSplitter
+                    ? " — 经分流测量要求分流持续运行、回环源设备不变；可切回「直连设备」重试"
+                    : (hostRunning
+                        ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
+                        : "");
                 Post(delegate { Append("[失败] " + msg + hint); lblState.Text = "校准失败: " + msg; });
             }
             finally
@@ -1056,41 +1182,60 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 单路建议值。直连模式: reference = 各路实测最大值, 建议 = 最大值 − 本路实测
+        /// (最慢路归零, 总延迟下限)。经分流模式: 实测里已含本路 DelayLine 当前垫的补偿,
+        /// 先还原 effective = 实测 − 当前, reference = 各路 effective 最大值,
+        /// 建议 = 当前 + (最大 effective − 本路 effective) —— 即"在当前值上补齐差值",
+        /// 之前手动调多的路会建议调回来。
+        /// </summary>
+        internal static int SuggestedDelay(bool through, int current, double measured, double reference)
+        {
+            const int MaxDelay = 2000;   // 与卡片延迟框的上限一致
+            double delta = through ? (reference - (measured - current)) : (reference - measured);
+            int ms = (int)Math.Round(through ? current + delta : delta);
+            if (ms < 0) ms = 0;          // 浮点抖动 (基准路自己)
+            if (ms > MaxDelay) ms = MaxDelay;
+            return ms;
+        }
+
+        /// <summary>
         /// 算出建议延迟: **以实测延迟最大的那一路为基准, 它的延迟设 0**, 其余各路补到与它对齐
         /// (建议值 = 最大值 − 本路实测)。
         /// <para>为什么基准归零而不是"统一抬到某个总量": 补延迟只会增加延迟, 不会减少。
         /// 把基准抬起来等于给所有路白白叠加一层的等待时间; 让最慢的那一路保持 0,
         /// 总延迟就是"最慢那台的延迟", 这是这套方案能达到的下限。</para>
-        /// <para>基准由**实测**决定, 与卡片上原有的手动值无关 —— 原有延迟会被覆盖 (日志里会写明)。</para>
+        /// <para>基准由**实测**决定, 与卡片上原有的手动值无关 —— 原有延迟会被覆盖 (日志里会写明)。
+        /// 批159: 经分流模式例外 —— 实测含当前补偿, 必须先扣掉再算基准, 否则会越校越歪。</para>
         /// </summary>
         void ComputeSuggestions()
         {
-            double maxMeasured = double.MinValue;
+            double maxRef = double.MinValue;
             int valid = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
                 valid++;
-                if (l.MeasuredMs > maxMeasured) maxMeasured = l.MeasuredMs;
+                // 经分流: 先把各路当前已补偿量从实测里剥掉, 再取最慢路为基准。
+                double refValue = measuredThroughSplitter ? l.MeasuredMs - l.CurrentDelayMs : l.MeasuredMs;
+                if (refValue > maxRef) maxRef = refValue;
             }
             if (valid < 2) return;
 
-            const int MaxDelay = 2000;   // 与卡片延迟框的上限一致
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
-                int ms = (int)Math.Round(maxMeasured - l.MeasuredMs);
-                if (ms < 0) ms = 0;      // 浮点抖动 (基准路自己)
-                if (ms > MaxDelay) ms = MaxDelay;
-                l.SuggestedMs = ms;
+                l.SuggestedMs = SuggestedDelay(measuredThroughSplitter, l.CurrentDelayMs, l.MeasuredMs, maxRef);
                 l.HasSuggestion = true;
             }
         }
 
         void ReportSuggestions()
         {
+            Append(measuredThroughSplitter
+                ? "建议值按「经分流测量」计算：实测里已含当前补偿，先扣除再取基准。"
+                : "建议值按「直连设备」计算：以实测最慢的一路为基准。");
             int changes = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
@@ -1103,7 +1248,8 @@ namespace StereoSplitter
                     diff >= 0 ? "+" : "", diff));
             }
             if (changes == 0) Append("各路到达时间本来就一致，不需要补延迟。");
-            else Append("提示: 最慢的一路保持在 0ms (基准), 其余按实测差值补齐; 数字来自实测, 建议应用后再试听; 若仍有声像偏移, 可在卡片上微调。");
+            else Append("提示: 直连模式以最慢路为 0ms 基准; 经分流模式在当前值上补齐差值 (可能调小调多的路)。" +
+                "数字来自实测, 建议应用后再试听; 若仍有声像偏移, 可在卡片上微调。");
             Append("注意: 本次测量时音乐可能在响, 扫频是叠在音乐上的。若应用后声像仍有偏移, " +
                 "把音乐音量调小后重测一次做对照 —— 差异明显就说明这一次被音乐干扰了。");
         }

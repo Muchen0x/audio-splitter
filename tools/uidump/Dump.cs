@@ -1686,7 +1686,7 @@ namespace StereoSplitter
                         Math.Min(700, Screen.PrimaryScreen.WorkingArea.Width - 80),
                         Math.Min(500, Screen.PrimaryScreen.WorkingArea.Height - 80));
                     bool centerSrc = !System.IO.File.Exists(cardsSrcPath)
-                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds)");
+                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("captureId, ReadLaneMuted, SetLaneMuted)");
                     using (var cfC = new LatencyCalibrationForm(lanes, 5, delegate { }, false, hostRect))
                     {
                         cfC.Show();
@@ -1702,6 +1702,57 @@ namespace StereoSplitter
                             + " want=" + new Point(ex, ey) + " src=" + centerSrc + " start=" + cfC.StartPosition
                             + " verdict=" + (centerOk && centerSrc ? "OK" : "FAIL<<<"));
                     }
+                    // 批159: 测量模式下拉摆在「应用建议值」右边, 默认直连; 分流没跑时置灰。
+                    RoundedCombo modeCombo = Field(cf, "cmbMeasureMode") as RoundedCombo;
+                    Control applyBtn = Field(cf, "btnApply") as Control;
+                    bool modeUiOk = modeCombo != null && applyBtn != null
+                        && modeCombo.Items.Count == 2
+                        && Equals(modeCombo.Items[0], "直连设备")
+                        && Equals(modeCombo.Items[1], "经分流测量")
+                        && modeCombo.SelectedIndex == 0
+                        && modeCombo.Left >= applyBtn.Right
+                        && Math.Abs(modeCombo.Top - applyBtn.Top) <= 2
+                        && !modeCombo.Enabled;   // cf 构造时 hostRunning=false 且无 captureId
+                    Console.Out.WriteLine("CALIB-MODE ui=" + (modeCombo != null ? modeCombo.Bounds.ToString() : "null")
+                        + " apply=" + (applyBtn != null ? applyBtn.Bounds.ToString() : "null")
+                        + " items=" + (modeCombo != null ? modeCombo.Items.Count.ToString() : "null")
+                        + " sel=" + (modeCombo != null ? modeCombo.SelectedIndex.ToString() : "null")
+                        + " enabled=" + (modeCombo != null && modeCombo.Enabled)
+                        + " verdict=" + (modeUiOk ? "OK" : "FAIL<<<"));
+
+                    bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
+                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("captureId, ReadLaneMuted, SetLaneMuted)");
+                    int sgDirect = LatencyCalibrationForm.SuggestedDelay(false, 0, 100, 150);
+                    int sgThrough = LatencyCalibrationForm.SuggestedDelay(true, 100, 180, 120);
+                    Console.Out.WriteLine("CALIB-MODE-FORMULA direct=" + sgDirect + " through=" + sgThrough
+                        + " verdict=" + (sgDirect == 50 && sgThrough == 140 ? "OK" : "FAIL<<<"));
+                    using (var cfM = new LatencyCalibrationForm(lanes, 5, delegate { }, true, Rectangle.Empty,
+                        "fake-capture", id => false, (id, mute) => true))
+                    {
+                        RoundedCombo modeM = Field(cfM, "cmbMeasureMode") as RoundedCombo;
+                        bool modeEnabledOk = modeM != null && modeM.Enabled
+                            && (bool)Property(cfM, "ThroughModeAvailable");
+                        modeM.SelectedIndex = 1;
+                        modeEnabledOk = modeEnabledOk && modeM.SelectedIndex == 1
+                            && Equals(modeM.Items[1], "经分流测量");
+                        cfM.Show();
+                        cfM.ClientSize = new Size(Dpi.S(580), cfM.ClientSize.Height);
+                        cfM.Size = new Size(cfM.Size.Width + 1, cfM.Size.Height);
+                        cfM.Size = new Size(cfM.Size.Width - 1, cfM.Size.Height);
+                        cfM.TopMost = true;
+                        cfM.BringToFront();
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        Console.Out.WriteLine("CALIB-MODE-ENABLED enabled=" + (modeM != null && modeM.Enabled)
+                            + " src=" + modeSrc + " verdict=" + (modeEnabledOk && modeSrc ? "OK" : "FAIL<<<"));
+                        Rectangle shotRect = cfM.RectangleToScreen(cfM.ClientRectangle);
+                        using (var shot = new Bitmap(shotRect.Width, shotRect.Height))
+                        {
+                            using (var g = Graphics.FromImage(shot))
+                                g.CopyFromScreen(shotRect.Location, Point.Empty, shotRect.Size);
+                            shot.Save("calib-measure-mode-b159.png", System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                    }
+
                     cf.Activate();
                     cf.BringToFront();
                     // 批135: StartPosition=CenterScreen 的老行为会把窗体放到**光标所在显示器** —— 上一轮

@@ -1142,10 +1142,53 @@ namespace StereoSplitter
 
         // ==================== 延迟校准 (麦克风互相关) ====================
 
+        /// <summary>读某输出设备端点的静音状态 (经分流校准隔离各路用)。</summary>
+        bool ReadLaneMuted(string deviceId)
+        {
+            if (catalog == null || string.IsNullOrEmpty(deviceId)) return false;
+            MMDevice d = null;
+            EndpointVolumeBinding b = null;
+            try
+            {
+                d = catalog.Open(deviceId);
+                if (d == null) return false;
+                b = new EndpointVolumeBinding(d, "校准读静音", Log);
+                return b.IsValid && b.ReadMuted();
+            }
+            catch { return false; }
+            finally
+            {
+                if (b != null) { try { b.Dispose(); } catch { } }
+                else if (d != null) { try { d.Dispose(); } catch { } }
+            }
+        }
+
+        /// <summary>临时静音/恢复某输出设备端点。绑定不订阅通知, 改完即释放。</summary>
+        bool SetLaneMuted(string deviceId, bool mute)
+        {
+            if (catalog == null || string.IsNullOrEmpty(deviceId)) return false;
+            MMDevice d = null;
+            EndpointVolumeBinding b = null;
+            try
+            {
+                d = catalog.Open(deviceId);
+                if (d == null) return false;
+                b = new EndpointVolumeBinding(d, "校准隔离", Log);
+                return b.IsValid && b.WriteMute(mute);
+            }
+            catch { return false; }
+            finally
+            {
+                if (b != null) { try { b.Dispose(); } catch { } }
+                else if (d != null) { try { d.Dispose(); } catch { } }
+            }
+        }
+
         /// <summary>
         /// 打开延迟校准窗口。分流在跑或已停止都可以: 扫频直接向每台设备播放, 分流正在放的音乐
         /// 会叠在扫频上 —— 定位算法按"能在音乐里找扫频"设计 (全段匹配滤波 + 峰显著度),
         /// 音乐盖过扫频时会报错而不是给一个错的值。链路保持原样, 不静音、不拆流。
+        /// 批159: 选「经分流测量」时扫频改送回环源, 逐路测之前临时静音其它路。
         /// </summary>
         void OpenLatencyCalibration()
         {
@@ -1194,6 +1237,8 @@ namespace StereoSplitter
             // 校准不需要停音乐、也不需要停分流: 扫频叠在正在播放的音频上, 定位靠全段匹配滤波。
             // 分流在跑时链路保持原样 (端点不动、缓冲不断流), 这里只是多开一个播放流。
             bool hostRunning = (state == AppState.Running) && engine != null;
+            // 批159: 只有分流在跑时才拿得到回环源设备 —— 「经分流测量」靠它把扫频送进链路。
+            string captureId = hostRunning && engine != null ? engine.CaptureId : null;
 
             Log("[校准] 打开延迟校准: " + list.Count + " 路 (麦克风互相关, 输出缓冲 " + outMs + "ms" +
                 (hostRunning ? ", 分流继续播放" : "") + ")");
@@ -1206,7 +1251,8 @@ namespace StereoSplitter
                 return;
             }
             // 批151: 交主窗口外框给校准窗自己算中心 —— 不挂 owner (批128) 也能开在主窗口中间。
-            calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds);
+            calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds,
+                captureId, ReadLaneMuted, SetLaneMuted);
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。

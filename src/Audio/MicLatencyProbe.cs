@@ -298,39 +298,41 @@ namespace StereoSplitter
                 catch (Exception ex) { throw new InvalidOperationException("打不开输出设备: " + ex.Message, ex); }
                 if (dev == null) throw new InvalidOperationException("输出设备已不在 (被拔出或禁用)");
 
-                var result = new LaneMeasurement { Takes = takes, LatencyMs = double.NaN, Confidence = 0 };
-                Exception lastError = null;
-
                 List<double> latencies, confidences, psrs;
                 List<string> errors;
                 PlayRun(dev, takes, out latencies, out confidences, out psrs, out errors);
-
-                for (int i = 0; i < latencies.Count; i++)
-                {
-                    result.Samples.Add(latencies[i]);
-                    if (confidences[i] > result.Confidence) result.Confidence = confidences[i];
-                }
-                // 取最差的一段: 三千里有一段被音乐盖住, 这一路就该被质疑, 不能拿最好的那段交差。
-                result.Psr = double.MaxValue;
-                for (int i = 0; i < psrs.Count; i++) if (psrs[i] < result.Psr) result.Psr = psrs[i];
-                if (result.Psr == double.MaxValue) result.Psr = 0;
-                for (int i = 0; i < errors.Count && lastError == null; i++)
-                    lastError = new InvalidOperationException(errors[i]);
-
-                if (result.Samples.Count == 0)
-                {
-                    if (lastError != null) throw lastError;
-                    throw new InvalidOperationException("测量失败 (未取到有效样本)");
-                }
-                // 中位数: 单段离群 (系统调度、突发噪声) 不应该把结果拖走
-                var sorted = new List<double>(result.Samples);
-                sorted.Sort();
-                result.LatencyMs = sorted[sorted.Count / 2];
-                result.SpreadMs = sorted[sorted.Count - 1] - sorted[0];
-                result.Takes = result.Samples.Count;
-                return result;
+                return FinishMeasurement(latencies, confidences, psrs, errors, takes);
             }
             finally { if (dev != null) { try { dev.Dispose(); } catch { } } }
+        }
+
+        /// <summary>各段读数 → 单路结果: 取最差 PSR、最大相关、中位数延迟与极差。</summary>
+        static LaneMeasurement FinishMeasurement(List<double> latencies, List<double> confidences,
+            List<double> psrs, List<string> errors, int takes)
+        {
+            var result = new LaneMeasurement { Takes = takes, LatencyMs = double.NaN, Confidence = 0 };
+            for (int i = 0; i < latencies.Count; i++)
+            {
+                result.Samples.Add(latencies[i]);
+                if (i < confidences.Count && confidences[i] > result.Confidence)
+                    result.Confidence = confidences[i];
+            }
+            // 取最差的一段: 三千里有一段被音乐盖住, 这一路就该被质疑, 不能拿最好的那段交差。
+            result.Psr = double.MaxValue;
+            for (int i = 0; i < psrs.Count; i++) if (psrs[i] < result.Psr) result.Psr = psrs[i];
+            if (result.Psr == double.MaxValue) result.Psr = 0;
+            if (result.Samples.Count == 0)
+            {
+                if (errors != null && errors.Count > 0) throw new InvalidOperationException(errors[0]);
+                throw new InvalidOperationException("测量失败 (未取到有效样本)");
+            }
+            // 中位数: 单段离群 (系统调度、突发噪声) 不应该把结果拖走
+            var sorted = new List<double>(result.Samples);
+            sorted.Sort();
+            result.LatencyMs = sorted[sorted.Count / 2];
+            result.SpreadMs = sorted[sorted.Count - 1] - sorted[0];
+            result.Takes = result.Samples.Count;
+            return result;
         }
 
         /// <summary>

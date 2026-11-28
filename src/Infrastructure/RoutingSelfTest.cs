@@ -68,6 +68,7 @@ namespace StereoSplitter
                 CaseSessionLogClear,
                 CaseEmbeddedAudioResources,
                 CaseMicChirpMatch,
+                CaseCalibrationSuggestion,
                 CaseAppStateMachine,
                 CaseCardGrid
             };
@@ -1574,6 +1575,27 @@ namespace StereoSplitter
             // —— 8) 量程: 扫频与前导都会吃掉量程, 但必须仍能覆盖蓝牙 (A2DP 常见 150~300ms) ——
             Check("可测延迟量程 ≥ 700ms (" + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms)",
                 MicLatencyProbe.MaxMeasurableMs >= 700);
+        }
+
+        /// <summary>
+        /// 批159: 校准窗「经分流测量」的建议值必须扣掉各路当前已设的延迟。
+        /// 不扣的话每次校准都会把已有补偿再加一遍, 越校越歪。
+        /// </summary>
+        static void CaseCalibrationSuggestion()
+        {
+            Begin("延迟校准建议值 (直连/经分流)");
+
+            Check("直连: 补到最慢路 (100/150 → 50)",
+                LatencyCalibrationForm.SuggestedDelay(false, 0, 100, 150) == 50);
+            Check("直连: 基准路归零",
+                LatencyCalibrationForm.SuggestedDelay(false, 24, 150, 150) == 0);
+
+            // A 当前 100 垫多了, 实测 180 → 有效 80; B 当前 0 实测 120 → 有效 120。
+            // 基准应取 120 (不是 180), A 建议在 100 上只补 40 → 140。
+            int a = LatencyCalibrationForm.SuggestedDelay(true, 100, 180, 120);
+            int b = LatencyCalibrationForm.SuggestedDelay(true, 0, 120, 120);
+            Check("经分流: 已补偿量不重复计入 (A=" + a + ", B=" + b + ")", a == 140 && b == 0);
+
         }
 
         static OutputLane Lane(string key, string dev, int delay, int vol)
