@@ -1724,6 +1724,14 @@ namespace StereoSplitter
 
                     bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
                         || System.IO.File.ReadAllText(cardsSrcPath).Contains("captureId, ReadLaneMuted, SetLaneMuted)");
+                    // 批161: 经分流测量拿回环源必须用可靠的 runCaptureId, 不能用 engine.CaptureId
+                    // (getter 跨线程/COM 失效时返回 null → 分流在跑却误判"拿不到回环源")。
+                    string cardsText = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(cardsSrcPath) : "";
+                    bool capIdSrc = cardsText.Length == 0
+                        || (cardsText.Contains("string captureId = hostRunning ? runCaptureId : null;")
+                            && !cardsText.Contains("hostRunning && engine != null ? engine.CaptureId : null"));
+                    Console.Out.WriteLine("CALIB-CAPID src=" + capIdSrc + " verdict=" + (capIdSrc ? "OK" : "FAIL<<<"));
                     int sgDirect = LatencyCalibrationForm.SuggestedDelay(false, 0, 100, 150);
                     int sgThrough = LatencyCalibrationForm.SuggestedDelay(true, 100, 180, 120);
                     Console.Out.WriteLine("CALIB-MODE-FORMULA direct=" + sgDirect + " through=" + sgThrough

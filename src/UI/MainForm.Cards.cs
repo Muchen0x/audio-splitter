@@ -1238,7 +1238,11 @@ namespace StereoSplitter
             // 分流在跑时链路保持原样 (端点不动、缓冲不断流), 这里只是多开一个播放流。
             bool hostRunning = (state == AppState.Running) && engine != null;
             // 批159: 只有分流在跑时才拿得到回环源设备 —— 「经分流测量」靠它把扫频送进链路。
-            string captureId = hostRunning && engine != null ? engine.CaptureId : null;
+            // 批161: engine.CaptureId 的 getter 在 COM 对象失效/跨线程时会 catch 返回 null,
+            // 导致「经分流测量」被误判为不可用 (明明分流在跑却提示"拿不到回环源")。
+            // 改用 runCaptureId —— 启动时预置、引擎回调里只在拿到非空值时更新、断流重建时保活,
+            // 是本项目认定的运行期可靠捕获设备 ID。
+            string captureId = hostRunning ? runCaptureId : null;
 
             Log("[校准] 打开延迟校准: " + list.Count + " 路 (麦克风互相关, 输出缓冲 " + outMs + "ms" +
                 (hostRunning ? ", 分流继续播放" : "") + ")");
