@@ -3107,7 +3107,9 @@ namespace StereoSplitter
             // 先看用户在不在底部: 正在往上翻历史时不要每次都把他拽回末尾
             // (ScrollToCaret 是整块重排 + 重画, 日志刷得快时也是主要开销之一)
             bool atBottom = LogAtBottom();
-            txtLog.AppendText(ui + "\r\n\r\n");
+            // 批155: 按语义分组整行染色 (错误红/警告橙/提示蓝/状态·恢复绿/其余灰)。
+            // 用行首方括号标签判定, 与文件落盘用的 Classify 分级互不干扰。
+            txtLog.AppendColored(ui + "\r\n\r\n", LogTextBox.ColorFor(msg));
             // 总量上限: 超 30 万字符截到 15 万, 防长时间运行文本无限增长 (文件不截断)
             int total = txtLog.TextLength;
             bool trimmed = false;

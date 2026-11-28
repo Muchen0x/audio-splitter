@@ -1557,7 +1557,7 @@ namespace StereoSplitter
                             for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
                             var lvF = Field(cfF, "lv") as ScrollListView;
                             var lgF = Field(cfF, "logShell") as Control;
-                            var txtF = lgF != null ? Field(lgF, "Inner") as TextBox : null;
+                            var txtF = lgF != null ? Field(lgF, "Inner") as TextBoxBase : null;
                             int lvPaint0 = lvF != null ? RefInt(lvF, "PaintCount") : -1;
                             int logPaint0 = txtF != null ? RefInt(txtF, "PaintCount") : -1;
                             SendMessage(cfF.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // ENTER
@@ -1717,7 +1717,7 @@ namespace StereoSplitter
                     // 字体/底色/右键菜单与主窗口日志同款。
                     Control calibShell = Field(cf, "logShell") as Control;
                     Control calibInner = calibShell != null && calibShell.Controls.Count > 0 ? calibShell.Controls[0] : null;
-                    TextBox logBox = calibInner as TextBox;
+                    TextBoxBase logBox = calibInner as TextBoxBase;
                     ContextMenuStrip cmsLog = logBox != null ? logBox.ContextMenuStrip : null;
                     bool logOk = calibShell is RoundLogShell
                         && logBox != null
@@ -1742,9 +1742,13 @@ namespace StereoSplitter
                         BindingFlags.Instance | BindingFlags.NonPublic);
                     appendM.Invoke(cf, new object[] { "探针段一" });
                     appendM.Invoke(cf, new object[] { "探针段二" });
+                    // 批155: RichTextBox.Text 把 \r\n 规范化成 \n —— 断言按换行归一后比较,
+                    // 兼容旧 TextBox 的 \r\n\r\n 与新 RichTextBox 的 \n\n (分段间距本身没变)。
                     string sep2 = Environment.NewLine + Environment.NewLine;
-                    bool appendOk = logBox != null && logBox.Text.EndsWith(sep2)
-                        && logBox.Text.IndexOf("探针段一" + sep2) >= 0;
+                    string calibText = logBox != null ? logBox.Text.Replace("\r\n", "\n") : "";
+                    string sep2n = "\n\n";
+                    bool appendOk = logBox != null && calibText.EndsWith(sep2n)
+                        && calibText.IndexOf("探针段一" + sep2n) >= 0;
                     Console.Out.WriteLine("CALIB-APPEND text=" + (logBox != null
                             ? logBox.Text.Replace("\r", "\\r").Replace("\n", "\\n") : "null")
                         + " verdict=" + (appendOk ? "OK" : "FAIL<<<"));
@@ -4158,11 +4162,54 @@ namespace StereoSplitter
 
                 // 2) 日志壳结构: Region 非空 (原生滚动条被窗口区域裁掉), 日志框挂在壳里, 边框 None
                 var ls = Field(mf, "logShell") as Control;
-                var lt = Field(mf, "txtLog") as TextBox;
+                var lt = Field(mf, "txtLog") as TextBoxBase;
                 Console.Out.WriteLine("LOGSHELL shell=" + (ls != null)
                     + " region=" + (lt != null && lt.Region != null) + " (期望 True, 裁在文本框上)"
                     + " innerInShell=" + (ls != null && lt != null && lt.Parent == ls) + " (期望 True)"
-                    + " border=" + (lt != null ? lt.BorderStyle.ToString() : "?") + " (期望 None)");
+                    + " border=" + (lt != null ? lt.BorderStyle.ToString() : "?") + " (期望 None)"
+                    + " rich=" + (lt is RichTextBox) + " (批155 期望 True)");
+
+                // 批155: 日志按语义分组整行染色 —— 映射表 + 真实追加后逐段取色。
+                // 静态 ColorFor 判定行首标签 (剥 [左]/[右] 路标记), 与文件分级互不干扰。
+                Color cErr = LogTextBox.ColorFor("[错误] 绑定失败");
+                Color cWarn = LogTextBox.ColorFor("[左] [警告] 缓冲水位偏低");
+                Color cHint = LogTextBox.ColorFor("[提示] 蓝牙端点");
+                Color cState = LogTextBox.ColorFor("[状态] 缓冲水位已恢复");
+                Color cInfo = LogTextBox.ColorFor("[配置] 回环检查通过");
+                bool mapOk = cErr == LogTextBox.ErrorColor && cWarn == LogTextBox.WarningColor
+                    && cHint == LogTextBox.HintColor && cState == LogTextBox.StateColor
+                    && cInfo == LogTextBox.InfoColor;
+                Console.Out.WriteLine("LOG-MAP err=" + cErr.ToArgb() + " warn=" + cWarn.ToArgb()
+                    + " hint=" + cHint.ToArgb() + " state=" + cState.ToArgb()
+                    + " info=" + cInfo.ToArgb() + " verdict=" + (mapOk ? "OK" : "FAIL<<<"));
+
+                // 真实写入: 用 Log() 逐条落, 再逐段读 SelectionColor 验整行同色。
+                var logBox155 = lt as LogTextBox;
+                bool paintOk = false;
+                if (logBox155 != null)
+                {
+                    logBox155.Clear();
+                    MethodInfo logMi = typeof(MainForm).GetMethod("Log",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    string[] samples = { "[错误] E", "[警告] W", "[提示] H", "[状态] S", "[配置] I" };
+                    Color[] wants = { LogTextBox.ErrorColor, LogTextBox.WarningColor,
+                        LogTextBox.HintColor, LogTextBox.StateColor, LogTextBox.InfoColor };
+                    for (int i = 0; i < samples.Length; i++) logMi.Invoke(mf, new object[] { samples[i] });
+                    // 每段 = 时间戳+LEVEL+标签+正文+空行; 取段首文字的颜色 (段内应同色)
+                    paintOk = true;
+                    int pos = 0;
+                    string all = logBox155.Text;
+                    for (int i = 0; i < samples.Length; i++)
+                    {
+                        int idx = all.IndexOf(samples[i], pos, StringComparison.Ordinal);
+                        if (idx < 0) { paintOk = false; break; }
+                        logBox155.SelectionStart = idx + 2;
+                        logBox155.SelectionLength = 1;
+                        if (logBox155.SelectionColor != wants[i]) paintOk = false;
+                        pos = idx + samples[i].Length;
+                    }
+                }
+                Console.Out.WriteLine("LOG-PAINT lines=5 verdict=" + (paintOk ? "OK" : "FAIL<<<"));
 
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
                 var clearBtn2 = Field(mf, "btnClearLog") as Control;

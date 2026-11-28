@@ -831,7 +831,9 @@ namespace StereoSplitter
         {
             if (txtLog.IsDisposed) return;
             // 批129: 每条日志之间空一行 (段间距), 缩小一半的日志框里更易读。
-            txtLog.AppendText(line + Environment.NewLine + Environment.NewLine);
+            // 批155: 与主窗口日志同一套语义配色 (现在基类是 RichTextBox, 支持逐行染色)。
+            txtLog.AppendColored(line + Environment.NewLine + Environment.NewLine,
+                LogTextBox.ColorFor(line));
         }
 
         void Post(Action a)

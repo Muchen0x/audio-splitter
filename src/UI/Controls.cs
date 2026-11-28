@@ -1274,11 +1274,54 @@ namespace StereoSplitter
     /// <summary>
     /// 日志文本框: 把会改变滚动位置的原生输入转成事件, 供圆角壳 (<see cref="RoundLogShell"/>)
     /// 重绘自绘滚动条 —— 原生 TextBox 不提供任何滚动通知。
+    /// <para>批155: 基类 TextBox → RichTextBox, 用 SelectionColor 给整行染色 (不同日志类型
+    /// 不同颜色)。滚动机制 (GetScrollInfo/WM_VSCROLL/EM_SCROLLCARET) 与 Region 裁剪都照旧,
+    /// RichTextBox 仍是原生控件, 外壳那套完全复用。</para>
     /// </summary>
-    class LogTextBox : TextBox
+    class LogTextBox : RichTextBox
     {
         public event EventHandler ScrollChanged;
         internal int PaintCount;    // 批133 诊断 (探针读): 快速缩放期间 WM_PAINT 次数
+
+        /// <summary>批155: 语义分组配色。错误/警告/提示/状态·恢复/其余(灰) —— 探针可读。</summary>
+        internal static readonly Color ErrorColor = Color.FromArgb(196, 43, 28);    // #C42B1C
+        internal static readonly Color WarningColor = Color.FromArgb(178, 100, 18); // 琥珀
+        internal static readonly Color HintColor = Color.FromArgb(0, 120, 215);    // #0078D7
+        internal static readonly Color StateColor = Color.FromArgb(56, 110, 65);   // 绿
+        internal static readonly Color InfoColor = Color.FromArgb(68, 68, 66);     // 深灰
+
+        /// <summary>
+        /// 批155: 按行首方括号标签判定语义分组。与 SessionLog.Classify 同一套剥前缀逻辑
+        /// (多路 provider 的行是 "[左] [警告] …", 要先剥到真正的类型标签)。
+        /// </summary>
+        internal static Color ColorFor(string msg)
+        {
+            if (msg == null) return InfoColor;
+            string s = msg;
+            for (int guard = 0; guard < 4; guard++)
+            {
+                if (s.Length < 3 || s[0] != '[') break;
+                int close = s.IndexOf(']');
+                if (close <= 1 || close > 24) break;
+                string tag = s.Substring(1, close - 1).Trim();
+                if (tag == "错误" || tag == "ERROR" || tag == "ERR") return ErrorColor;
+                if (tag == "警告" || tag == "WARN" || tag == "WARNING") return WarningColor;
+                if (tag == "提示" || tag == "HINT") return HintColor;
+                if (tag == "状态" || tag == "恢复" || tag == "STATE") return StateColor;
+                s = s.Substring(close + 1).TrimStart();
+            }
+            return InfoColor;
+        }
+
+        /// <summary>批155: 整行染色追加。先定颜色再 AppendText —— RichTextBox 用当前 SelectionColor 落色。</summary>
+        internal void AppendColored(string text, Color color)
+        {
+            SelectionStart = TextLength;
+            SelectionLength = 0;
+            SelectionColor = color;
+            AppendText(text);
+            // 下一行若被系统默认色覆写, 交回调用方再设 —— 每次追加都显式设色, 不依赖残留
+        }
 
         void Raise()
         {
@@ -1358,7 +1401,7 @@ namespace StereoSplitter
             // 滚动机制保留原生的 (滚轮/键盘/GetScrollInfo 都依赖它), 只把外观藏掉:
             // 3D 边框不要 (圆角描边由外壳画), 原生滚动条靠窗口区域裁剪 (见 Recalc)。
             log.BorderStyle = BorderStyle.None;
-            log.ScrollBars = ScrollBars.Vertical;
+            log.ScrollBars = RichTextBoxScrollBars.Vertical;   // 批155: RichTextBox 用专属枚举
             log.ScrollChanged += (s, e) => RefreshBar();
             log.TextChanged += (s, e) => RefreshBar();
             log.HandleCreated += OnInnerHandleCreated;   // 句柄重建时 Region 会丢, 兜底重裁
