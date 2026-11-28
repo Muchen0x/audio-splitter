@@ -4332,14 +4332,17 @@ namespace StereoSplitter
                     + " frameNeutral=" + frameNeutral + " vectorIcons=" + vectorIcons
                     + " verdict=" + ((frameNeutral && vectorIcons) ? "OK" : "FAIL<<<"));
 
-                // (b3) RUNWATER 批156f: 规格行状态字三拍交替 —— 判定阈值/数值文案 (静态函数,
-                // 不依赖引擎) + 交替计时器 (存在/3s/Ready 不跑) + RunStateTipText 讲交替。
+                // (b3) RUNWATER 批156g: 规格行状态字三拍交替 —— 判定阈值/逐路条目文案 (静态
+                // 函数, 不依赖引擎) + 交替计时器 (存在/3s/Ready 不跑) + RunStateTipText 讲交替。
                 MethodInfo verdictMi = mf.GetType().GetMethod("WaterVerdict",
                     BindingFlags.Static | BindingFlags.NonPublic);
-                MethodInfo valueCapMi = mf.GetType().GetMethod("WaterValueCaption",
+                MethodInfo valueItemMi = mf.GetType().GetMethod("WaterValueItem",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                MethodInfo verdictItemMi = mf.GetType().GetMethod("WaterVerdictItem",
                     BindingFlags.Static | BindingFlags.NonPublic);
                 Func<object[], string> Verdict = a => verdictMi != null ? (string)verdictMi.Invoke(null, a) : null;
-                Func<object[], string> ValueCap = a => valueCapMi != null ? (string)valueCapMi.Invoke(null, a) : null;
+                Func<object[], string> ValueItem = a => valueItemMi != null ? (string)valueItemMi.Invoke(null, a) : null;
+                Func<object[], string> VerdictItem = a => verdictItemMi != null ? (string)verdictItemMi.Invoke(null, a) : null;
                 bool vHealth = Verdict(new object[] { 95, 100, 0L }) == "健康"
                     && Verdict(new object[] { 30, 100, 0L }) == "健康"    // 边界: 30% 不算偏低
                     && Verdict(new object[] { 200, 100, 0L }) == "健康"   // 边界: 200% 不算堆积
@@ -4347,17 +4350,22 @@ namespace StereoSplitter
                 bool vLow = Verdict(new object[] { 29, 100, 0L }) == "偏低";
                 bool vStack = Verdict(new object[] { 201, 100, 0L }) == "堆积";
                 bool vUnder = Verdict(new object[] { 95, 100, 1L }) == "欠载";
-                bool capOk = ValueCap(new object[] { 95, 100 }) == "调节 95ms / 目标 100ms（95%）";
+                // 批156g: 逐路条目格式 (用户给的: [1] 60/100ms (60%) / [1] 健康(60%))
+                bool itemOk = ValueItem(new object[] { 60, 100 }) == "60/100ms (60%)"
+                    && VerdictItem(new object[] { 60, 100, 0L }) == "健康(60%)"
+                    && VerdictItem(new object[] { 60, 100, 1L }) == "欠载(60%)"
+                    && VerdictItem(new object[] { 29, 100, 0L }) == "偏低(29%)";
                 var waterTimer156 = Field(mf, "runWaterTimer") as System.Windows.Forms.Timer;
                 bool timerOk = waterTimer156 != null && waterTimer156.Interval == 3000 && !waterTimer156.Enabled;
                 string runTip2 = tip156 != null && Field(mf, "lblRunState") as Control != null
                     ? tip156.GetToolTip((Control)Field(mf, "lblRunState")) : "";
                 bool altTipOk = runTip2.Contains("运行状态字") && runTip2.Contains("插播")
-                    && runTip2.Contains("交替") && runTip2.Contains("健康");
+                    && runTip2.Contains("交替") && runTip2.Contains("健康")
+                    && runTip2.Contains("互不相连");
                 Console.Out.WriteLine("RUNWATER vHealth=" + vHealth + " vLow=" + vLow
-                    + " vStack=" + vStack + " vUnder=" + vUnder + " capOk=" + capOk
+                    + " vStack=" + vStack + " vUnder=" + vUnder + " itemOk=" + itemOk
                     + " timerOk=" + timerOk + " altTipOk=" + altTipOk
-                    + " verdict=" + ((vHealth && vLow && vStack && vUnder && capOk && timerOk && altTipOk)
+                    + " verdict=" + ((vHealth && vLow && vStack && vUnder && itemOk && timerOk && altTipOk)
                         ? "OK" : "FAIL<<<"));
 
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
