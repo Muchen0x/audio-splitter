@@ -4344,24 +4344,28 @@ namespace StereoSplitter
                 Func<object[], string> ValueItem = a => valueItemMi != null ? (string)valueItemMi.Invoke(null, a) : null;
                 Func<object[], string> VerdictItem = a => verdictItemMi != null ? (string)verdictItemMi.Invoke(null, a) : null;
                 bool vHealth = Verdict(new object[] { 95, 100, 0L }) == "健康"
-                    && Verdict(new object[] { 30, 100, 0L }) == "健康"    // 边界: 30% 不算偏低
-                    && Verdict(new object[] { 200, 100, 0L }) == "健康"   // 边界: 200% 不算堆积
-                    && Verdict(new object[] { 140, 100, 0L }) == "健康";
-                bool vLow = Verdict(new object[] { 29, 100, 0L }) == "偏低";
-                bool vStack = Verdict(new object[] { 201, 100, 0L }) == "堆积";
+                    && Verdict(new object[] { 60, 100, 0L }) == "健康"    // 边界: 60% 起算健康
+                    && Verdict(new object[] { 140, 100, 0L }) == "健康";  // 边界: 140% 仍健康
+                bool vLow = Verdict(new object[] { 29, 100, 0L }) == "偏低"
+                    && Verdict(new object[] { 59, 100, 0L }) == "偏低";   // 批156h: <60% 都算偏低 (词与 % 对齐)
+                bool vStack = Verdict(new object[] { 141, 100, 0L }) == "堆积"
+                    && Verdict(new object[] { 201, 100, 0L }) == "堆积";  // 批156h: >140% 就算堆积 (不再留 140–200 空白带)
                 bool vUnder = Verdict(new object[] { 95, 100, 1L }) == "欠载";
                 // 批156g: 逐路条目格式 (用户给的: [1] 60/100ms (60%) / [1] 健康(60%))
                 bool itemOk = ValueItem(new object[] { 60, 100 }) == "60/100ms (60%)"
                     && VerdictItem(new object[] { 60, 100, 0L }) == "健康(60%)"
                     && VerdictItem(new object[] { 60, 100, 1L }) == "欠载(60%)"
-                    && VerdictItem(new object[] { 29, 100, 0L }) == "偏低(29%)";
+                    && VerdictItem(new object[] { 50, 100, 0L }) == "偏低(50%)"   // 用户指出的错带样本: 50% 不得再判健康
+                    && VerdictItem(new object[] { 150, 100, 0L }) == "堆积(150%)";
                 var waterTimer156 = Field(mf, "runWaterTimer") as System.Windows.Forms.Timer;
-                bool timerOk = waterTimer156 != null && waterTimer156.Interval == 3000 && !waterTimer156.Enabled;
+                bool timerOk = waterTimer156 != null && waterTimer156.Interval == 5000 && !waterTimer156.Enabled;
                 string runTip2 = tip156 != null && Field(mf, "lblRunState") as Control != null
                     ? tip156.GetToolTip((Control)Field(mf, "lblRunState")) : "";
                 bool altTipOk = runTip2.Contains("运行状态字") && runTip2.Contains("插播")
                     && runTip2.Contains("交替") && runTip2.Contains("健康")
-                    && runTip2.Contains("互不相连");
+                    && runTip2.Contains("互不相连")
+                    // 批156h: 5s 一跳 + 判定滞后说明 (低通平滑水位, 非实时)
+                    && runTip2.Contains("5 秒") && runTip2.Contains("滞后");
                 Console.Out.WriteLine("RUNWATER vHealth=" + vHealth + " vLow=" + vLow
                     + " vStack=" + vStack + " vUnder=" + vUnder + " itemOk=" + itemOk
                     + " timerOk=" + timerOk + " altTipOk=" + altTipOk

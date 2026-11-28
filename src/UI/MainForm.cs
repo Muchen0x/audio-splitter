@@ -147,9 +147,10 @@ namespace StereoSplitter
         /// 日志里的水位行与此互不相连。
         /// </summary>
         internal const string RunStateTipText =
-            "运行状态字：运行中每 3 秒三拍交替 —— 「运行中」→ 逐设备水位数值（如 水位 [1] 60/100ms (60%)）→ 逐设备判定词（如 [1] 健康(60%)）。\n" +
-            "判定词的判据见「水位 N 秒」的提示框（调节 ÷ 目标 对照标尺）；日志里的水位行与此互不相连。\n" +
-            "运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
+            "运行状态字：运行中每 5 秒三拍交替 —— 「运行中」→ 逐设备水位数值（如 水位 [1] 60/100ms (60%)）→ 逐设备判定词（如 [1] 健康(60%)）。\n" +
+            "判定基于 2.1 秒低通后的平滑水位，不是实时值（滞后约 2 秒）；判定词档口与 % 对齐：" +
+            "< 60% 偏低 / 60%–140% 健康 / > 140% 堆积（日志告警线 30% / 削峰线 200% 见「水位 N 秒」提示框）。\n" +
+            "日志里的水位行与此互不相连。运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -923,8 +924,10 @@ namespace StereoSplitter
             };
 
             // 批156f: 运行中状态字三拍交替 (用户要求"水位数值显示改为数值和状态交替显示",
-            // 位置=规格行状态字; 判定词只写判定词)。Running 时由 UpdateRunStateLabel 启停。
-            runWaterTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            // 位置=规格行状态字; 判定词只写判定词)。批156g: 改每 5 秒一跳 (用户要求) ——
+            // 判定基于 2.1s 低通平滑水位, 本身就不是实时的, 3s 一拍太赶。Running 时由
+            // UpdateRunStateLabel 启停。
+            runWaterTimer = new System.Windows.Forms.Timer { Interval = 5000 };
             runWaterTimer.Tick += (s, e) => AdvanceWaterCaption();
 
             // ini 写盘 debounce (SaveSettings 同步字典后排队, 300ms 无新变更才落盘)
@@ -1979,17 +1982,19 @@ namespace StereoSplitter
         // ---- 批156f: 状态字三拍交替的判定与文案 (静态: 判据与日志告警同源, 探针可直接反射断言) ----
 
         /// <summary>
-        /// 水位判定词 (单路) —— 判据来自代码里的实际阈值 (DriftCorrectingProvider):
-        /// 欠载 &gt; 0 → 欠载; 调节 &lt; 30% 目标 → 偏低; 调节 &gt; 200% 目标 → 堆积;
-        /// 其余 (含 60%–140% 健康带) → 健康。静态: 探针可直接反射断言阈值。
+        /// 水位判定词 (单路) —— 判据来自代码里的实际阈值 (DriftCorrectingProvider),
+        /// 但**边界对齐到显示标尺的档口** (用户指出"判定和%对不上"): 词与 % 必须自洽 ——
+        /// &lt; 60% 偏低 (30% 是日志告警线, 60% 是恢复线, 显示上 <60% 都算偏低);
+        /// 60%–140% 健康; &gt; 140% 堆积 (200% 是削峰线, 141% 起就算在堆了);
+        /// 欠载 &gt; 0 → 欠载。静态: 探针可直接反射断言阈值。
         /// </summary>
         internal static string WaterVerdict(int regMs, int targetMs, long underrun)
         {
             if (targetMs <= 0) return "健康";
             if (underrun > 0) return "欠载";
-            if ((long)regMs * 10 < (long)targetMs * 3) return "偏低";    // < 30%
-            if ((long)regMs * 10 > (long)targetMs * 20) return "堆积";   // > 200%
-            return "健康";
+            if ((long)regMs * 10 < (long)targetMs * 6) return "偏低";     // < 60%
+            if ((long)regMs * 10 > (long)targetMs * 14) return "堆积";    // > 140%
+            return "健康";                                                // 60%–140%
         }
 
         static string WaterPct(int regMs, int targetMs)
@@ -2010,7 +2015,7 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 三拍交替推进 (runWaterTimer.Tick, 3s 一拍): 「运行中」(红, 与按钮 ■ 呼应) →
+        /// 三拍交替推进 (runWaterTimer.Tick, 5s 一拍, 批156g): 「运行中」(红, 与按钮 ■ 呼应) →
         /// 水位数值 (蓝灰, 逐设备: 水位 [1] 60/100ms (60%) [2] 70/100ms (70%)) →
         /// 判定词 (逐设备: [1] 健康(60%); 颜色按最差一路: 欠载红 / 偏低·堆积琥珀 /
         /// 健康蓝灰) → 循环。引擎读不到读数 (无设备/链路拆除) 就停在「运行中」;
