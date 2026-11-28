@@ -1589,12 +1589,14 @@ namespace StereoSplitter
         bool barHot;                 // 鼠标悬停在滚动条带上
         bool dragThumb;              // 正在拖拽滑块
         int dragGrabY;               // 按下点相对滑块顶边的偏移 (拖拽中保持不跳)
+        int dragPaintY = -1;         // 批156k: 拖拽中滑块绘制位置 (鼠标直接驱动, 不等 nPos 落定)
+        int lastDragPos = -1;        // 批156k: 最后一次拖拽位置 (松手发 SB_THUMBPOSITION 落定用)
         int textEnd;                 // 正文右缘 (壳坐标, 不含): 右侧留白带从此到边框, 滑条在其中居中
         /// <summary>诊断: 按下滑块成功的次数 / 拖拽中实际发送滚动消息的次数 (探针读)。</summary>
         internal int DragStarts, DragMoves;
 
         const int SB_VERT = 1;
-        const int SB_PAGEUP = 2, SB_PAGEDOWN = 3, SB_THUMBTRACK = 5;
+        const int SB_PAGEUP = 2, SB_PAGEDOWN = 3, SB_THUMBPOSITION = 4, SB_THUMBTRACK = 5;
         const int WM_VSCROLL = 0x115, WM_MOUSEWHEEL = 0x20A;
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
@@ -1705,6 +1707,10 @@ namespace StereoSplitter
             SCROLLINFO si;
             bool got = GetVert(out si);
             int key = got ? (si.nPos * 65536 + si.nPage + si.nMax) : -1;
+            // 批156k: 拖拽中滑块由鼠标直接驱动 —— RichEdit 收 SB_THUMBTRACK 不回写 nPos
+            // (要等 SB_THUMBPOSITION 落定), nPos 不变 → key 不变 → 守卫挡住重画, 滑块拖不动;
+            // 把 dragPaintY 计入 key, 鼠标每动一格滑块就重画一格。
+            if (dragThumb) key = key * 100003 + dragPaintY;
             bool hotNow = barHot || dragThumb;
             if (key == lastBarKey && from == lastBarFrom && hotNow == lastBarHot) return;
             lastBarKey = key; lastBarFrom = from; lastBarHot = hotNow;
@@ -1750,6 +1756,9 @@ namespace StereoSplitter
             if (!GetVert(out si)) return;
             int trackTop, trackLen, ty, th;
             if (!ThumbGeometry(si, out trackTop, out trackLen, out ty, out th)) return;
+            // 批156k: 拖拽中滑块按鼠标实际位置画 —— nPos 在 SB_THUMBTRACK 期间不更新,
+            // 照 nPos 画滑块就不跟手 (拖了没反应, 松手才跳到位)。
+            if (dragThumb && dragPaintY >= 0) ty = dragPaintY;
             // 滑条在右侧留白带 (textEnd .. 边框) 内水平居中 —— 不贴正文也不贴边框
             int zoneL = textEnd > 0 ? textEnd : Width - 1 - StripW;
             int zoneW = (Width - 2) - zoneL + 1;
@@ -1807,8 +1816,11 @@ namespace StereoSplitter
             {
                 dragThumb = true;
                 dragGrabY = e.Y - ty;
+                dragPaintY = ty;         // 批156k: 首帧即按当前位置画, 避免按下瞬间闪回
+                lastDragPos = -1;
                 DragStarts++;
                 Capture = true;
+                RefreshBar();
             }
             else SendScroll(e.Y < ty ? SB_PAGEUP : SB_PAGEDOWN, 0);
         }
@@ -1827,14 +1839,29 @@ namespace StereoSplitter
             if (maxTop <= 0) return;
             int pos = (int)Math.Round((e.Y - trackTop - dragGrabY) * (double)maxTop / Math.Max(1, trackLen - th));
             pos = Math.Max(0, Math.Min(maxTop, pos));
+            // 批156k: 滑块绘制位置由鼠标直接驱动 (nPos 在 track 期间不回写), clamp 进轨道;
+            // 鼠标每动一格就重画一格 —— 这才是"跟手"。
+            dragPaintY = Math.Max(trackTop, Math.Min(trackTop + trackLen - th, e.Y - dragGrabY));
+            lastDragPos = pos;
             DragMoves++;
             SendScroll(SB_THUMBTRACK, pos);
+            RefreshBar();
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (dragThumb) { dragThumb = false; Capture = false; RefreshBar(); }
+            if (dragThumb)
+            {
+                dragThumb = false;
+                Capture = false;
+                // 批156k: RichEdit 要收到 SB_THUMBPOSITION 才把 nPos 落定到最终位置
+                // (SB_THUMBTRACK 期间 nPos 一直停在旧值), 不发的话松手后滑块会弹回。
+                if (lastDragPos >= 0) SendScroll(SB_THUMBPOSITION, lastDragPos);
+                lastDragPos = -1;
+                dragPaintY = -1;
+                RefreshBar();
+            }
         }
 
         /// <summary>滚轮落在条带上时转发给日志框 (正文区滚轮由文本框原生处理, 不经过这里)。</summary>

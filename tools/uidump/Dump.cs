@@ -4485,6 +4485,12 @@ namespace StereoSplitter
                         System.Threading.Thread.Sleep(30);
                         Application.DoEvents();
                     }
+                    // 批156k: 松手**前**滑块就必须跟手 —— dragPaintY 由鼠标直接驱动,
+                    // 向下拖了 60px 后必须已显著离开 ty0 (旧实现等 nPos 落定才动, 拖拽中不动)。
+                    int paintY = RefInt(ls, "dragPaintY");
+                    bool liveOk = paintY >= ty0 + Dpi.S(30);
+                    Console.Out.WriteLine("DRAG-LIVE paintY=" + paintY + " ty0=" + ty0
+                        + " (期望 paintY >= ty0+30) verdict=" + (liveOk ? "OK" : "FAIL<<<"));
                     mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);                   // LEFTUP
                     for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                     var si1 = VertScrollInfo(lt);
