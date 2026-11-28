@@ -682,10 +682,10 @@ namespace StereoSplitter
             // 「清除日志」按钮由 AlignLogHeaderRow() 跟着壳高走, 三者自然等高。
             nudWaterShell.FixedHeight = OutputCardControl.RowControlHeight;
 
-            // 「日志」标题加大一号 (用户要求); 批156c 放大 1.5 倍 (11F→16.5F), 批156d:
-            // 用户要求再缩到原来的 0.9 → 14.85F。位置由 AlignLogHeaderRow() 摆 (左缘与
-            // 内容框对齐, 在标题行内垂直居中), 这里的 Location 只是初始占位。
-            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 14.85F) };
+            // 「日志」标题加大一号 (用户要求); 批156c 放大 1.5 倍 (11F→16.5F), 批156d 缩到
+            // 0.9 → 14.85F, 批156e 用户要求再缩到 0.8 → 11.88F。位置由 AlignLogHeaderRow()
+            // 摆 (左缘与内容框对齐, 在标题行内垂直居中), 这里的 Location 只是初始占位。
+            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 11.88F) };
             // 「清除日志」: 原先用系统 Button (系统灰边 + 系统圆角), 与旁边的下拉/添加设备
             // 并排时框色明显不是一套; 换成自绘描边按钮, 同一套浅灰框 (与输出卡片一致)。
             btnClearLog = new RoundButton
@@ -767,12 +767,15 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
             // 批156d: 水位提示框讲"怎么看" (用户要求) —— 数值含义 + 好坏判断, 与日志里
-            // BufferStatus 的字段 (调节/瞬时/欠载/校正) 对得上。
+            // BufferStatus 的字段 (调节/瞬时/最低/欠载) 对得上。批156e: 用户要求把"数值
+            // 表示什么"也写进来 —— 逐个解释日志水位行里的数值字段。
             tipTop.SetToolTip(nudWaterInterval,
                 "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n" +
-                "水位 = 输出端缓冲里还没播完的音频时长，运行中每隔 N 秒写一条进日志。\n" +
-                "怎么看：平稳或小幅波动 = 正常；持续上涨 = 消费跟不上（延迟越积越多）；" +
-                "跌到 0 / 日志出现「欠载」= 缓冲断粮（会卡顿、爆音）。\n" +
+                "水位数值 = 输出端缓冲里还没播完的音频时长（毫秒），运行中每隔 N 秒写一条进日志。\n" +
+                "日志里各数值的含义：调节 = 平滑后的目标水位（时钟校正用）；瞬时 = 缓冲当前实际存量；" +
+                "最低 = 这段时间内瞬时的最低点；欠载 = 缓冲断粮的累计次数。\n" +
+                "怎么看：调节/瞬时走平或小幅波动 = 正常；持续上涨 = 消费跟不上（延迟越积越多）；" +
+                "最低跌到 0 / 欠载 > 0 = 缓冲断粮（会卡顿、爆音）。\n" +
                 "刚启动先涨到目标水位再走平是正常的；目标水位由「更多」里的缓冲档位决定。");
             // 批156c: 三枚筛选徽章各挂各的提示框 (用户要求), 讲清数字含义 + 点击行为。
             tipTop.SetToolTip(btnFilterError, "错误日志条数。点击只显示错误行（红色），再点已选中恢复全部；与另两枚互斥。");

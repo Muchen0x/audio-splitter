@@ -4261,11 +4261,14 @@ namespace StereoSplitter
                 bool tipErr = tip156 != null && bErr != null && tip156.GetToolTip(bErr).Length > 0;
                 bool tipWarn = tip156 != null && bWarn != null && tip156.GetToolTip(bWarn).Length > 0;
                 bool tipHint = tip156 != null && bHint != null && tip156.GetToolTip(bHint).Length > 0;
-                bool bigTitle = title156 != null && Math.Abs(title156.Font.Size - 14.85f) < 0.2f;
+                bool bigTitle = title156 != null && Math.Abs(title156.Font.Size - 11.88f) < 0.2f;   // 14.85 × 0.8 (批156e)
                 var nudWater156 = Field(mf, "nudWaterInterval") as Control;
                 string waterTip156 = tip156 != null && nudWater156 != null ? tip156.GetToolTip(nudWater156) : "";
                 bool waterHow = waterTip156.Contains("怎么看") && waterTip156.Contains("上涨")
-                    && waterTip156.Contains("欠载");   // 水位怎么看好/坏 (用户要求)
+                    && waterTip156.Contains("欠载")
+                    // 批156e: 数值表示什么也写进提示框 (调节/瞬时/最低/欠载 字段解释)
+                    && waterTip156.Contains("调节") && waterTip156.Contains("瞬时")
+                    && waterTip156.Contains("最低");
                 var flwSpec156 = Field(mf, "flwSpecChannels") as Control;
                 string specTip156 = tip156 != null && flwSpec156 != null ? tip156.GetToolTip(flwSpec156) : "";
                 bool specOk = specTip156.Contains("数字") && specTip156.Contains("灰色")
