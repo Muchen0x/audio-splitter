@@ -678,9 +678,10 @@ namespace StereoSplitter
             // 「清除日志」按钮由 AlignLogHeaderRow() 跟着壳高走, 三者自然等高。
             nudWaterShell.FixedHeight = OutputCardControl.RowControlHeight;
 
-            // 「日志」标题加大一号 (用户要求); 位置由 AlignLogHeaderRow() 摆 (左缘与内容框
-            // 对齐, 在标题行内垂直居中), 这里的 Location 只是初始占位。
-            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 11F) };
+            // 「日志」标题加大一号 (用户要求); 批156c: 再放大 1.5 倍 (11F → 16.5F, 用户要求
+            // 「日志字样放大1.5倍」)。位置由 AlignLogHeaderRow() 摆 (左缘与内容框对齐,
+            // 在标题行内垂直居中), 这里的 Location 只是初始占位。
+            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 16.5F) };
             // 「清除日志」: 原先用系统 Button (系统灰边 + 系统圆角), 与旁边的下拉/添加设备
             // 并排时框色明显不是一套; 换成自绘描边按钮, 同一套浅灰框 (与输出卡片一致)。
             btnClearLog = new RoundButton
@@ -696,8 +697,8 @@ namespace StereoSplitter
                 // 右缘由 LayoutLogHeader() 按面板实际宽度摆放, 高度/垂直位置由 AlignLogHeaderRow() 对齐
             };
             // 批156: 「日志」右侧三枚筛选徽章 (用户给的样式: ⊗ 0 / ⚠ 0): 显示错误/警告/提示
-            // 行数, 点击筛选对应类型 (互斥), 再点已选中的恢复全部。未选中=白底描边灰字,
-            // 选中=实底语义色+白字 (选中效果)。图标字体用 Segoe UI Symbol (YaHei UI 缺 ⊗/ⓘ 字形)。
+            // 行数, 点击筛选对应类型 (互斥), 再点已选中的恢复全部。图标为自绘矢量 (批156b,
+            // 统一线宽), 选中 = 段内图标/数字翻语义色; 提示框见下面 tipTop 三行 (批156c)。
             btnFilterError = MakeLogBadge("⊗", LogTextBox.ErrorColor);
             btnFilterWarning = MakeLogBadge("⚠", LogTextBox.WarningColor);
             btnFilterHint = MakeLogBadge("ⓘ", LogTextBox.HintColor);
@@ -762,6 +763,10 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
             tipTop.SetToolTip(nudWaterInterval, "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n随时可改，回车提交。");
+            // 批156c: 三枚筛选徽章各挂各的提示框 (用户要求), 讲清数字含义 + 点击行为。
+            tipTop.SetToolTip(btnFilterError, "错误日志条数。点击只显示错误行（红色），再点已选中恢复全部；与另两枚互斥。");
+            tipTop.SetToolTip(btnFilterWarning, "警告日志条数。点击只显示警告行，再点已选中恢复全部；与另两枚互斥。");
+            tipTop.SetToolTip(btnFilterHint, "提示日志条数。点击只显示提示行，再点已选中恢复全部；与另两枚互斥。");
             // 批154: 规格行标注与运行状态字各挂各的提示 —— 标注只讲角标 (未分流时在场,
             // 没有水位可讲), 状态字只讲水位监控 (分流后替换标注)。批153 两者共用一份文案
             // 导致标注描述掺了水位、水位描述掺了标注, 已拆开。

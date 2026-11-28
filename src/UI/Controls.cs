@@ -1038,10 +1038,17 @@ namespace StereoSplitter
                 Controls.Add(unit);
             }
             Size = new Size(150, Inner.Height + 2);
-            // 鼠标几乎全落在 Inner 上 (外壳只剩箭头区和内衬), 边框悬停跟踪得挂在它身上;
-            // 移进数字框时外壳收不到 MouseMove, 顺手把箭头的悬停态清掉
-            inner.MouseEnter += (s, e) => { hot = true; Invalidate(); };
-            inner.MouseLeave += (s, e) => { hot = false; Invalidate(); };
+            // 批156c: 悬停描边稳定跟踪 (用户报告水位壳/延迟壳"鼠标悬浮焦点框不稳定")。
+            // 两个根因: ① 原来 hot 只挂 Inner 的 Enter/Leave, 光标划过 caption/单位/
+            // 箭头区就灭; ② NumericUpDown 内部还有一个**原生 TextBox 子窗口**, 光标直接
+            // 落在数字上时 Enter 只发给它, Inner 和壳都收不到 —— 连旧挂钩都一直没亮过。
+            // 所以递归把壳下所有后代 (含内嵌 TextBox/隐藏的原生按钮) 都挂上 Enter;
+            // Leave 一律延一拍用光标屏幕坐标复查 (复查排在下一个 Enter 之后, 不闪)。
+            TrackAll(inner);
+            if (caption != null) TrackHot(caption);
+            if (unit != null) TrackHot(unit);
+            // 鼠标几乎全落在 Inner 上 (外壳只剩箭头区和内衬), 箭头的悬停态清理仍挂它:
+            // 移进数字框时把箭头的悬停态清掉
             inner.MouseMove += (s, e) => { if (hoverDir != 0) { hoverDir = 0; RefreshArrow(); } };
             inner.EnabledChanged += (s, e) =>
             {
@@ -1053,6 +1060,29 @@ namespace StereoSplitter
             // 字体是环境继承的: 挂进父级后才定, caption 宽度跟着变, 定了之后要重排。
             // 数字区按最大值固定宽度 (用户指定), 不随当前值伸缩, 所以值变化不用重排
             FontChanged += (s, e) => { if (IsHandleCreated) BeginInvoke((Action)Recalc); };
+        }
+
+        /// <summary>批156c: 悬停描边跟踪 —— Enter 立即置亮; Leave 延一拍复查 (见 ctor 注释)。</summary>
+        void TrackHot(Control c)
+        {
+            c.MouseEnter += (s, e) => SetHot(true);
+            c.MouseLeave += (s, e) => BeginInvoke((Action)(() => SetHot(
+                new Rectangle(PointToScreen(Point.Empty), Size).Contains(Cursor.Position))));
+        }
+
+        /// <summary>批156c: 递归挂后代 —— NumericUpDown 内嵌的原生 TextBox 子窗口必须
+        /// 单独挂, 光标直接落在数字上时 Enter 只发给它 (见 ctor 注释)。</summary>
+        void TrackAll(Control root)
+        {
+            TrackHot(root);
+            foreach (Control c in root.Controls) TrackAll(c);
+        }
+
+        void SetHot(bool on)
+        {
+            if (hot == on) return;
+            hot = on;
+            Invalidate();
         }
 
         /// <summary>单位后缀的常态色 (与 OutputCard 行标签同色, 禁用时换灰)。</summary>
@@ -1226,16 +1256,19 @@ namespace StereoSplitter
         protected override void OnMouseEnter(EventArgs e)
         {
             base.OnMouseEnter(e);
-            hot = true;
-            Invalidate();
+            SetHot(true);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            hot = false;
             if (hoverDir != 0) hoverDir = 0;
-            Invalidate();          // 边框退热 + 箭头退色, 一次整框重绘足够 (离开是低频事件)
+            RefreshArrow();        // 箭头退色立即 (低频事件, 整框重绘足够)
+            // 批156c: 边框退热延一拍复查 —— 进入子控件 (数字框/文字/单位) 也会触发壳的
+            // Leave, 立即灭灯就是"悬浮焦点框不稳定"的根因; 复查时若光标其实还在壳内
+            // (只是挪到了子控件上) 边框保持加亮, 真正离开才灭。见 ctor 注释。
+            BeginInvoke((Action)(() => SetHot(
+                new Rectangle(PointToScreen(Point.Empty), Size).Contains(Cursor.Position))));
         }
 
         protected override void OnMouseMove(MouseEventArgs e)

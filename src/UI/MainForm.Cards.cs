@@ -701,7 +701,9 @@ namespace StereoSplitter
             if (lblLogTitle != null)
             {
                 if (lblLogTitle.Left != Dpi.S(8)) lblLogTitle.Left = Dpi.S(8);
-                int ty = (Dpi.S(30) - lblLogTitle.Height) / 2;
+                // 批156c: 标题字号 16.5F (1.5 倍) 后比壳还高, 直接在整条 33 设计px 标题行内
+                // 居中 (原来在 30 基准行里居中, 大字会贴顶)。
+                int ty = (Dpi.S(33) - lblLogTitle.Height) / 2;
                 if (lblLogTitle.Top != ty) lblLogTitle.Top = ty;
                 // 批156: 单枚圆角壳 (badgeShell) 装三枚徽章段, 跟在标题右边, 与水位壳/
                 // 清除日志等高垂直居中。段宽按各自内容 (PreferredWidth) 贴紧排布 ——

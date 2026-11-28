@@ -4254,6 +4254,16 @@ namespace StereoSplitter
                     + "' hint='ⓘ" + (bHint != null ? bHint.Count.ToString() : "?")
                     + "' posOk=" + badgePos + " verdict=" + ((badgeOk && badgePos) ? "OK" : "FAIL<<<"));
 
+                // (b2) LOG-TIP 批156c: 三枚徽章各挂提示框 + 「日志」标题放大 1.5 倍 (16.5F)
+                var tip156 = Field(mf, "tipTop") as ToolTip;
+                bool tipErr = tip156 != null && bErr != null && tip156.GetToolTip(bErr).Length > 0;
+                bool tipWarn = tip156 != null && bWarn != null && tip156.GetToolTip(bWarn).Length > 0;
+                bool tipHint = tip156 != null && bHint != null && tip156.GetToolTip(bHint).Length > 0;
+                bool bigTitle = title156 != null && title156.Font.Size >= 16.4f;   // 11F × 1.5 = 16.5F
+                Console.Out.WriteLine("LOG-TIP err/warn/hint=" + tipErr + "/" + tipWarn + "/" + tipHint
+                    + " titleFont=" + (title156 != null ? title156.Font.Size.ToString("0.#") : "?") + "F"
+                    + " verdict=" + ((tipErr && tipWarn && tipHint && bigTitle) ? "OK" : "FAIL<<<"));
+
                 // (c) LOG-FILTER: 互斥筛选 + 再点已选中恢复全部 + 选中态 (Selected 属性 + 语义色浅衬)
                 MethodInfo onClickMi = typeof(Control).GetMethod("OnClick",
                     BindingFlags.Instance | BindingFlags.NonPublic);   // LogBadgeButton 非 Button, 反射触发 Click
@@ -4453,6 +4463,66 @@ namespace StereoSplitter
                 mf.Close();
                 for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                 Console.Out.WriteLine("LOGSHELL-DONE");
+                return;
+            }
+
+            // 批156c: 水位壳/延迟壳 (RoundNumericShell) 悬停描边稳定 —— 真实鼠标依次移入
+            // 数字框 / 「水位」文字 / 单位 / 箭头区, hot 必须全程保持 (批156c 前 hot 只挂
+            // 数字框, 划过文字/单位/箭头就灭, 用户报告"悬浮焦点框不稳定"); 移出壳外才灭。
+            if (args.Length >= 1 && args[0] == "nudhot")
+            {
+                var mf = new MainForm();
+                mf.StartPosition = FormStartPosition.Manual;
+                mf.Location = new Point(120, 120);
+                mf.Size = new Size(760, 640);
+                mf.TopMost = true;
+                mf.Show();
+                mf.Activate();
+                for (int i = 0; i < 16; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                var shellH = Field(mf, "nudWaterShell") as Control;
+                bool okNum = false, okCap = false, okUnit = false, okArrow = false, okOut = false;
+                if (shellH != null)
+                {
+                    var innerH2 = Field(shellH, "Inner") as Control;
+                    var capH = Field(shellH, "caption") as Control;
+                    var unitH = Field(shellH, "unit") as Control;
+                    System.Func<Control, Point> mid = c => c == null
+                        ? Point.Empty : c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
+                    int arrowXH = 0;
+                    try { arrowXH = (int)Field(shellH, "arrowX"); } catch { }
+                    Point arrowPt = shellH.PointToScreen(new Point(arrowXH + Dpi.S(10), shellH.Height / 2));
+                    Point outPt = mf.PointToScreen(new Point(30, 6));   // 标题栏, 在壳外
+                    bool ReadHot() { return Field(shellH, "hot") is bool && (bool)Field(shellH, "hot"); }
+                    System.Action<Point, int> park = (pt, ms) =>
+                    {
+                        Cursor.Position = pt;
+                        for (int i = 0; i < ms / 40; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    };
+                    // 真实鼠标探针偶发整轮收不到事件 (窗口未前置/被其他浮层盖住, 批135 同款
+                    // 环境坑) —— 失败时重新前置再整轮重试, 最多 3 轮。
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        if (attempt > 0)
+                        {
+                            Console.Out.WriteLine("NUDHOT-RETRY attempt=" + attempt);
+                            mf.TopMost = true;
+                            mf.Activate();
+                            for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                        }
+                        park(mid(innerH2), 240); okNum = ReadHot();
+                        park(mid(capH), 240); okCap = ReadHot();     // 划过「水位」文字不得灭
+                        park(mid(unitH), 240); okUnit = ReadHot();   // 划过「秒」单位不得灭
+                        park(arrowPt, 240); okArrow = ReadHot();     // 箭头区不得灭
+                        park(outPt, 300); okOut = !ReadHot();        // 移出壳外才灭
+                        if (okNum && okCap && okUnit && okArrow && okOut) break;
+                    }
+                    shellH.Invalidate();
+                }
+                Console.Out.WriteLine("NUDHOT num=" + okNum + " caption=" + okCap + " unit=" + okUnit
+                    + " arrow=" + okArrow + " out-off=" + okOut
+                    + " verdict=" + ((okNum && okCap && okUnit && okArrow && okOut) ? "OK" : "FAIL<<<"));
+                mf.Close();
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
                 return;
             }
 
