@@ -63,6 +63,7 @@ namespace StereoSplitter
         System.Windows.Forms.Timer runNoteTimer;       // 运行期事件插播状态字的保留时长 (到点回"运行中")
         System.Windows.Forms.Timer runWaterTimer;      // 批156f: 运行中状态字三拍交替 (运行中/水位数值/判定词)
         int waterShowPhase;                            // 三拍相位: 0=运行中 1=数值 2=判定词
+        List<long> lastWaterUnder;                     // 批156i: 上一拍各路欠载累计计数 (判定用增量)
         /// <summary>
         /// 点击「刷新」到真正开始枚举的间隔 (ms) = 转一圈 + 40ms。
         /// <para><b>必须等一整圈转完</b>: 枚举实测要 0.5~1s 且是同步的, 期间消息泵停摆 ——
@@ -147,9 +148,9 @@ namespace StereoSplitter
         /// 日志里的水位行与此互不相连。
         /// </summary>
         internal const string RunStateTipText =
-            "运行状态字：运行中每 5 秒三拍交替 —— 「运行中」→ 逐设备水位数值（如 水位 [1] 60/100ms (60%)）→ 逐设备判定词（如 [1] 健康(60%)）。\n" +
+            "运行状态字：运行中每 5 秒三拍交替 —— 「运行中」→ 逐设备水位数值（如 水位 [1] 79/80ms [0] 80/80ms）→ 逐设备判定词（如 [1] 健康(99%)）。\n" +
             "判定基于 2.1 秒低通后的平滑水位，不是实时值（滞后约 2 秒）；判定词档口与 % 对齐：" +
-            "< 60% 偏低 / 60%–140% 健康 / > 140% 堆积（日志告警线 30% / 削峰线 200% 见「水位 N 秒」提示框）。\n" +
+            "< 60% 偏低 / 60%–140% 健康 / > 140% 堆积；欠载 = 距上次读数有新增欠载（欠载计数是累计值，只看增量）。\n" +
             "日志里的水位行与此互不相连。运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
@@ -1982,11 +1983,10 @@ namespace StereoSplitter
         // ---- 批156f: 状态字三拍交替的判定与文案 (静态: 判据与日志告警同源, 探针可直接反射断言) ----
 
         /// <summary>
-        /// 水位判定词 (单路) —— 判据来自代码里的实际阈值 (DriftCorrectingProvider),
-        /// 但**边界对齐到显示标尺的档口** (用户指出"判定和%对不上"): 词与 % 必须自洽 ——
-        /// &lt; 60% 偏低 (30% 是日志告警线, 60% 是恢复线, 显示上 <60% 都算偏低);
-        /// 60%–140% 健康; &gt; 140% 堆积 (200% 是削峰线, 141% 起就算在堆了);
-        /// 欠载 &gt; 0 → 欠载。静态: 探针可直接反射断言阈值。
+        /// 水位判定词 (单路) —— % 档口来自显示标尺 (批156h, 词与 % 必须自洽):
+        /// &lt; 60% 偏低 / 60%–140% 健康 / &gt; 140% 堆积; underrun 参数传**距上一拍的
+        /// 新增欠载** (批156i: 累计计数只增不减, 直接判会让「欠载(100%)」永久挂着),
+        /// 新增 &gt; 0 → 欠载。静态: 探针可直接反射断言阈值。
         /// </summary>
         internal static string WaterVerdict(int regMs, int targetMs, long underrun)
         {
@@ -2002,10 +2002,10 @@ namespace StereoSplitter
             return targetMs <= 0 ? "--" : ((int)Math.Round(regMs * 100.0 / targetMs)).ToString();
         }
 
-        /// <summary>批156g: 水位数值拍**单路**条目 (用户给的格式): 60/100ms (60%)。</summary>
+        /// <summary>批156g→i: 水位数值拍**单路**条目 (用户要求去掉占比): 79/80ms。</summary>
         internal static string WaterValueItem(int regMs, int targetMs)
         {
-            return targetMs <= 0 ? "--" : regMs + "/" + targetMs + "ms (" + WaterPct(regMs, targetMs) + "%)";
+            return targetMs <= 0 ? "--" : regMs + "/" + targetMs + "ms";
         }
 
         /// <summary>批156g: 水位判定词拍**单路**条目: 健康(60%) —— 判定词 + 占比。</summary>
@@ -2016,10 +2016,11 @@ namespace StereoSplitter
 
         /// <summary>
         /// 三拍交替推进 (runWaterTimer.Tick, 5s 一拍, 批156g): 「运行中」(红, 与按钮 ■ 呼应) →
-        /// 水位数值 (蓝灰, 逐设备: 水位 [1] 60/100ms (60%) [2] 70/100ms (70%)) →
-        /// 判定词 (逐设备: [1] 健康(60%); 颜色按最差一路: 欠载红 / 偏低·堆积琥珀 /
-        /// 健康蓝灰) → 循环。引擎读不到读数 (无设备/链路拆除) 就停在「运行中」;
-        /// 插播在场时让位 (计时器已被停)。日志里的水位行与此互不相连。
+        /// 水位数值 (蓝灰, 逐设备: 水位 [1] 79/80ms [0] 80/80ms) → 判定词 (逐设备:
+        /// [1] 健康(99%); 颜色按最差一路: 欠载红 / 偏低·堆积琥珀 / 健康蓝灰) → 循环。
+        /// 欠载按**增量**判 (批156i, 用户指出累计计数让「欠载(100%)」永久挂着跟 % 对不上):
+        /// 距上一拍有新增欠载才算欠载一拍, 否则按 % 档口判。引擎读不到读数就停在
+        /// 「运行中」; 插播在场时让位。日志里的水位行与此互不相连。
         /// </summary>
         void AdvanceWaterCaption()
         {
@@ -2034,35 +2035,52 @@ namespace StereoSplitter
                 waterShowPhase = 0;
                 txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
             }
-            else if (waterShowPhase == 1)
-            {
-                var parts = new System.Text.StringBuilder("水位");
-                for (int i = 0; i < readings.Count; i++)
-                    parts.Append(' ').Append(readings[i].Label).Append(' ')
-                         .Append(WaterValueItem(readings[i].RegMs, readings[i].TargetMs));
-                txt = parts.ToString();
-                c = RunNoteInfo;
-            }
-            else if (waterShowPhase == 2)
-            {
-                var parts = new System.Text.StringBuilder("水位");
-                int worst = 0;   // 0=健康 1=偏低/堆积 2=欠载 —— 颜色按最差一路
-                for (int i = 0; i < readings.Count; i++)
-                {
-                    string v = WaterVerdict(readings[i].RegMs, readings[i].TargetMs, readings[i].Underrun);
-                    parts.Append(' ').Append(readings[i].Label).Append(' ')
-                         .Append(WaterVerdictItem(readings[i].RegMs, readings[i].TargetMs, readings[i].Underrun));
-                    if (v == "欠载") worst = Math.Max(worst, 2);
-                    else if (v == "偏低" || v == "堆积") worst = Math.Max(worst, 1);
-                }
-                txt = parts.ToString();
-                c = worst == 2 ? Color.FromArgb(0xC4, 0x2B, 0x1C)
-                  : worst == 1 ? RunNoteWarn
-                  : RunNoteInfo;
-            }
             else
             {
-                txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
+                // 每路欠载增量: provider 的 UnderrunSamples 是累计值 (只增不减), 直接拿它
+                // 判会让一次历史毛刺永久显示「欠载」。首拍只挂账不判; 链路重建计数清零时归零重挂。
+                if (lastWaterUnder == null || lastWaterUnder.Count != readings.Count)
+                {
+                    lastWaterUnder = new List<long>(readings.Count);
+                    for (int i = 0; i < readings.Count; i++) lastWaterUnder.Add(readings[i].Underrun);
+                }
+                long[] underDelta = new long[readings.Count];
+                for (int i = 0; i < readings.Count; i++)
+                {
+                    long cur = readings[i].Underrun;
+                    underDelta[i] = cur >= lastWaterUnder[i] ? cur - lastWaterUnder[i] : 0;
+                    lastWaterUnder[i] = cur;
+                }
+                if (waterShowPhase == 1)
+                {
+                    var parts = new System.Text.StringBuilder("水位");
+                    for (int i = 0; i < readings.Count; i++)
+                        parts.Append(' ').Append(readings[i].Label).Append(' ')
+                             .Append(WaterValueItem(readings[i].RegMs, readings[i].TargetMs));
+                    txt = parts.ToString();
+                    c = RunNoteInfo;
+                }
+                else if (waterShowPhase == 2)
+                {
+                    var parts = new System.Text.StringBuilder("水位");
+                    int worst = 0;   // 0=健康 1=偏低/堆积 2=欠载 —— 颜色按最差一路
+                    for (int i = 0; i < readings.Count; i++)
+                    {
+                        string v = WaterVerdict(readings[i].RegMs, readings[i].TargetMs, underDelta[i]);
+                        parts.Append(' ').Append(readings[i].Label).Append(' ')
+                             .Append(WaterVerdictItem(readings[i].RegMs, readings[i].TargetMs, underDelta[i]));
+                        if (v == "欠载") worst = Math.Max(worst, 2);
+                        else if (v == "偏低" || v == "堆积") worst = Math.Max(worst, 1);
+                    }
+                    txt = parts.ToString();
+                    c = worst == 2 ? Color.FromArgb(0xC4, 0x2B, 0x1C)
+                      : worst == 1 ? RunNoteWarn
+                      : RunNoteInfo;
+                }
+                else
+                {
+                    txt = "运行中"; c = Color.FromArgb(0xC4, 0x2B, 0x1C);
+                }
             }
             lblRunState.Text = txt;
             lblRunState.ForeColor = c;

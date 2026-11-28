@@ -4351,10 +4351,11 @@ namespace StereoSplitter
                 bool vStack = Verdict(new object[] { 141, 100, 0L }) == "堆积"
                     && Verdict(new object[] { 201, 100, 0L }) == "堆积";  // 批156h: >140% 就算堆积 (不再留 140–200 空白带)
                 bool vUnder = Verdict(new object[] { 95, 100, 1L }) == "欠载";
-                // 批156g: 逐路条目格式 (用户给的: [1] 60/100ms (60%) / [1] 健康(60%))
-                bool itemOk = ValueItem(new object[] { 60, 100 }) == "60/100ms (60%)"
+                // 批156i: 数值拍无占比 (用户要求去掉 xx%); 判定词拍保留 (判定词+占比)
+                bool itemOk = ValueItem(new object[] { 79, 80 }) == "79/80ms"
                     && VerdictItem(new object[] { 60, 100, 0L }) == "健康(60%)"
-                    && VerdictItem(new object[] { 60, 100, 1L }) == "欠载(60%)"
+                    && VerdictItem(new object[] { 99, 100, 1L }) == "欠载(99%)"   // underrun 参数 = 新增欠载 (增量)
+                    && VerdictItem(new object[] { 99, 100, 0L }) == "健康(99%)"   // 无新增欠载时 99% 按档口判, 不再永久欠载
                     && VerdictItem(new object[] { 50, 100, 0L }) == "偏低(50%)"   // 用户指出的错带样本: 50% 不得再判健康
                     && VerdictItem(new object[] { 150, 100, 0L }) == "堆积(150%)";
                 var waterTimer156 = Field(mf, "runWaterTimer") as System.Windows.Forms.Timer;
