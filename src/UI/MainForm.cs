@@ -77,6 +77,19 @@ namespace StereoSplitter
         RoundButton btnAddOutput;    // 「添加设备」文字按钮; 运行中置灰: 加卡片 = 加设备/改声道形状, 链路级
         Button btnClearLog;
 
+        // ---- 批156: 「日志」右侧筛选徽章 + 行缓存 ----
+        // 缓存是筛选与计数的数据源: RichTextBox 无法按类型删行, 筛选 = 清空重填。
+        // 三枚徽章装进同一个圆角壳 (用户要求「用一个框」), 段本身不画框。
+        LogBadgeShell badgeShell;
+        LogBadgeButton btnFilterError, btnFilterWarning, btnFilterHint;
+        LogTextBox.LogKind? activeFilter;   // null = 不筛选 (显示全部)
+        int cntError, cntWarning, cntHint;  // 与缓存内容同步 (缓存丢最旧行时同步减)
+        const int LogCacheMax = 2000;       // 行缓存上限: 重填有界, 也防缓存本身无限涨
+        readonly System.Collections.Generic.List<LogCacheEntry> logLines =
+            new System.Collections.Generic.List<LogCacheEntry>();
+
+        class LogCacheEntry { public string Text; public LogTextBox.LogKind Kind; }
+
         // ---- 设置页的入口与选项 ----
         // 这几个控件由主界面创建 (事件绑定 / ApplyUiLock / LoadSettings 读写全在这里), 但**不放进
         // 主面板**, 而是打开"更多"弹层时交给 SettingsFlyout 摆进去、关闭时搬回来 (见 SettingsFlyout)。
@@ -682,6 +695,17 @@ namespace StereoSplitter
                 TextColor = Color.FromArgb(64, 64, 64)
                 // 右缘由 LayoutLogHeader() 按面板实际宽度摆放, 高度/垂直位置由 AlignLogHeaderRow() 对齐
             };
+            // 批156: 「日志」右侧三枚筛选徽章 (用户给的样式: ⊗ 0 / ⚠ 0): 显示错误/警告/提示
+            // 行数, 点击筛选对应类型 (互斥), 再点已选中的恢复全部。未选中=白底描边灰字,
+            // 选中=实底语义色+白字 (选中效果)。图标字体用 Segoe UI Symbol (YaHei UI 缺 ⊗/ⓘ 字形)。
+            btnFilterError = MakeLogBadge("⊗", LogTextBox.ErrorColor);
+            btnFilterWarning = MakeLogBadge("⚠", LogTextBox.WarningColor);
+            btnFilterHint = MakeLogBadge("ⓘ", LogTextBox.HintColor);
+            badgeShell = new LogBadgeShell { Location = new Point(200, 4) };
+            badgeShell.Controls.AddRange(new Control[] { btnFilterError, btnFilterWarning, btnFilterHint });
+            btnFilterError.Click += (s, e) => ToggleLogFilter(LogTextBox.LogKind.Error);
+            btnFilterWarning.Click += (s, e) => ToggleLogFilter(LogTextBox.LogKind.Warning);
+            btnFilterHint.Click += (s, e) => ToggleLogFilter(LogTextBox.LogKind.Hint);
             // 水位壳重排 (字体定型/句柄创建后的 Recalc) 会改变壳高 → 标题行重新对齐
             // (用户要求水位壳与清除日志按钮视觉等高, 标题字号加大后也要保持垂直居中)。
             nudWaterShell.SizeChanged += (s, e) => AlignLogHeaderRow();
@@ -710,7 +734,7 @@ namespace StereoSplitter
             // 主面板只放高频控件; 缓冲档位 / 时钟校正 / 捕获消音 / 关闭行为 / 延迟校准
             // 都在"更多"弹层里 (控件由本类持有, 由 SettingsFlyout 搬入搬出)。
             splitContainer.Panel1.Controls.AddRange(new Control[] { cmbDefault, btnRefresh, btnMuteMaster, volMaster, lblVolMaster, icoGain, volGain, lblVolGain, btnStart, cmbSpec, lblRunState, flwSpecChannels, btnAddOutput, cardShell });
-            splitContainer.Panel2.Controls.AddRange(new Control[] { lblLogTitle, nudWaterShell, btnClearLog, logShell });
+            splitContainer.Panel2.Controls.AddRange(new Control[] { lblLogTitle, badgeShell, nudWaterShell, btnClearLog, logShell });
             // 面板自身重绘双缓冲 (DoubleBuffered 是 protected, 反射开): 实时拖动 (批77) 时
             // 面板每步变高, 不缓冲的话"擦背景(浅) → 子控件重绘"交错出闪帧 (批78 用户报告)。
             // 容器自身已在其 ctor 里开双缓冲; 原生 TextBox 只能靠拖动期间的 WS_EX_COMPOSITED 覆盖。
@@ -758,6 +782,12 @@ namespace StereoSplitter
             btnClearLog.Click += (s, e) =>
             {
                 txtLog.Clear();
+                // 批156: 行缓存/计数/筛选态一并复位 —— 徽章归零, 恢复显示全部 (清空后即全部)
+                logLines.Clear();
+                cntError = cntWarning = cntHint = 0;
+                UpdateLogBadges();
+                activeFilter = null;
+                UpdateLogFilterBadges();
                 if (sessionLog != null) sessionLog.Clear();
             };
             chkMinimizeToTray.CheckedChanged += (s, e) => { SaveSettings(); RefreshSettingsTip(); };
@@ -3095,39 +3125,47 @@ namespace StereoSplitter
             if (running && msg.StartsWith("[状态] ", StringComparison.Ordinal))
                 MirrorRunStateEvent(msg.Substring(5).TrimEnd());
 
-            // 格式: HH:mm:ss.fff [LEVEL] [阶段] 内容 (毫秒便于排查启动时序)
+            // 格式: HH:mm:ss [LEVEL] [阶段] 内容 (批156: 界面到秒; 文件日志保留毫秒排查时序)
             Infrastructure.LogLevel level = Infrastructure.SessionLog.Classify(msg);
-            // 单次取时: UI 与文件同源, 否则同一行两处时间戳会差几毫秒, 排查时序时容易误判
-            string stamp = DateTime.Now.ToString("HH:mm:ss.fff");
+            // UI 与文件各取各的时间戳: 界面到秒 (用户要求清爽), 文件保留毫秒便于排查时序
+            string stamp = DateTime.Now.ToString("HH:mm:ss");
+            string fileStamp = DateTime.Now.ToString("HH:mm:ss.fff");
             string line = stamp + " [" + Infrastructure.SessionLog.Tag(level) + "] " + msg;
 
             // UI: 单条 8192 截断 + 条目间空行 + 自动滚底
             string ui = line;
             if (ui.Length > 8192) ui = ui.Substring(0, 8192) + "\n...(日志过长已截断)";
-            // 先看用户在不在底部: 正在往上翻历史时不要每次都把他拽回末尾
-            // (ScrollToCaret 是整块重排 + 重画, 日志刷得快时也是主要开销之一)
-            bool atBottom = LogAtBottom();
-            // 批155: 按语义分组整行染色 (错误红/警告橙/提示蓝/状态·恢复绿/其余灰)。
-            // 用行首方括号标签判定, 与文件落盘用的 Classify 分级互不干扰。
-            txtLog.AppendColored(ui + "\r\n\r\n", LogTextBox.ColorFor(msg));
-            // 总量上限: 超 30 万字符截到 15 万, 防长时间运行文本无限增长 (文件不截断)
-            int total = txtLog.TextLength;
-            bool trimmed = false;
-            if (total > 300000)
+            // 批156: 行缓存入列 + 徽章计数 (缓存存截断后的 ui 文本, 与界面显示一致)。
+            // 筛选态下类型不匹配的行不追加到界面 —— 缓存照记, 解除/切换筛选时重填回来。
+            LogTextBox.LogKind kind = LogTextBox.KindFor(msg);
+            AddLogCache(ui, kind);
+            if (activeFilter == null || activeFilter == kind)
             {
-                // 直接删除头部超量字符, 避免 txtLog.Text 整串复制+Substring 的两次大分配
-                txtLog.Select(0, total - 150000);
-                txtLog.SelectedText = "";
-                trimmed = true;
-            }
-            if (atBottom || trimmed)
-            {
-                txtLog.SelectionStart = txtLog.TextLength;
-                txtLog.ScrollToCaret();
+                // 先看用户在不在底部: 正在往上翻历史时不要每次都把他拽回末尾
+                // (ScrollToCaret 是整块重排 + 重画, 日志刷得快时也是主要开销之一)
+                bool atBottom = LogAtBottom();
+                // 批155: 按语义分组整行染色 (错误红/警告橙/提示蓝/状态·恢复绿/其余灰)。
+                // 用行首方括号标签判定, 与文件落盘用的 Classify 分级互不干扰。
+                txtLog.AppendColored(ui + "\r\n\r\n", LogTextBox.ColorOf(kind));
+                // 总量上限: 超 30 万字符截到 15 万, 防长时间运行文本无限增长 (文件不截断)
+                int total = txtLog.TextLength;
+                bool trimmed = false;
+                if (total > 300000)
+                {
+                    // 直接删除头部超量字符, 避免 txtLog.Text 整串复制+Substring 的两次大分配
+                    txtLog.Select(0, total - 150000);
+                    txtLog.SelectedText = "";
+                    trimmed = true;
+                }
+                if (atBottom || trimmed)
+                {
+                    txtLog.SelectionStart = txtLog.TextLength;
+                    txtLog.ScrollToCaret();
+                }
             }
 
-            // 文件持久化 (写原文, 不截断)
-            if (sessionLog != null) sessionLog.Write(stamp, level, msg);
+            // 文件持久化 (写原文, 不截断; 批156: 文件时间戳保留毫秒)
+            if (sessionLog != null) sessionLog.Write(fileStamp, level, msg);
         }
     }
 }

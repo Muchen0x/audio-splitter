@@ -1283,6 +1283,9 @@ namespace StereoSplitter
         public event EventHandler ScrollChanged;
         internal int PaintCount;    // 批133 诊断 (探针读): 快速缩放期间 WM_PAINT 次数
 
+        /// <summary>批156: 日志语义分类 —— 染色/徽章计数/筛选三处共用同一判定。</summary>
+        internal enum LogKind { Error, Warning, Hint, State, Other }
+
         /// <summary>批155: 语义分组配色。错误/警告/提示/状态·恢复/其余(灰) —— 探针可读。</summary>
         internal static readonly Color ErrorColor = Color.FromArgb(196, 43, 28);    // #C42B1C
         internal static readonly Color WarningColor = Color.FromArgb(178, 100, 18); // 琥珀
@@ -1294,9 +1297,9 @@ namespace StereoSplitter
         /// 批155: 按行首方括号标签判定语义分组。与 SessionLog.Classify 同一套剥前缀逻辑
         /// (多路 provider 的行是 "[左] [警告] …", 要先剥到真正的类型标签)。
         /// </summary>
-        internal static Color ColorFor(string msg)
+        internal static LogKind KindFor(string msg)
         {
-            if (msg == null) return InfoColor;
+            if (msg == null) return LogKind.Other;
             string s = msg;
             for (int guard = 0; guard < 4; guard++)
             {
@@ -1304,13 +1307,32 @@ namespace StereoSplitter
                 int close = s.IndexOf(']');
                 if (close <= 1 || close > 24) break;
                 string tag = s.Substring(1, close - 1).Trim();
-                if (tag == "错误" || tag == "ERROR" || tag == "ERR") return ErrorColor;
-                if (tag == "警告" || tag == "WARN" || tag == "WARNING") return WarningColor;
-                if (tag == "提示" || tag == "HINT") return HintColor;
-                if (tag == "状态" || tag == "恢复" || tag == "STATE") return StateColor;
+                if (tag == "错误" || tag == "ERROR" || tag == "ERR") return LogKind.Error;
+                if (tag == "警告" || tag == "WARN" || tag == "WARNING") return LogKind.Warning;
+                if (tag == "提示" || tag == "HINT") return LogKind.Hint;
+                if (tag == "状态" || tag == "恢复" || tag == "STATE") return LogKind.State;
                 s = s.Substring(close + 1).TrimStart();
             }
-            return InfoColor;
+            return LogKind.Other;
+        }
+
+        /// <summary>批156: 语义分组的颜色映射 —— 染色/徽章选中态高亮共用。</summary>
+        internal static Color ColorOf(LogKind k)
+        {
+            switch (k)
+            {
+                case LogKind.Error: return ErrorColor;
+                case LogKind.Warning: return WarningColor;
+                case LogKind.Hint: return HintColor;
+                case LogKind.State: return StateColor;
+                default: return InfoColor;
+            }
+        }
+
+        /// <summary>批156: 语义色改由 KindFor + ColorOf 驱动, 染色与徽章计数/筛选共用同一判定。</summary>
+        internal static Color ColorFor(string msg)
+        {
+            return ColorOf(KindFor(msg));
         }
 
         /// <summary>批155: 整行染色追加。先定颜色再 AppendText —— RichTextBox 用当前 SelectionColor 落色。</summary>
@@ -1346,6 +1368,131 @@ namespace StereoSplitter
         {
             base.OnTextChanged(e);
             Raise();   // AppendText/Clear 后位置都可能变; ScrollToCaret 那条消息随后再触发一次, 幂等
+        }
+    }
+
+    /// <summary>
+    /// 批156: 日志筛选徽章段 —— 放进 <see cref="LogBadgeShell"/> 的单框三段之一 (用户要求
+    /// 「用一个框」: 一枚圆角壳包住三枚徽章, 段本身不再画框)。图标按**真实墨迹**包围盒
+    /// (GraphicsPath bounds, 不含字形留白) 等比缩进固定正方形盒子并居中 —— 三个字形
+    /// 视觉等大; 数字 11F 与图标相配。选中 = 图标/数字翻语义色; 悬停 = 极浅圆角衬。
+    /// </summary>
+    class LogBadgeButton : Control
+    {
+        static readonly Font IconFont = new Font("Segoe UI Symbol", 24F);          // 放大源字号, 绘制时缩进盒子
+        static readonly Font NumFont = new Font("Microsoft YaHei UI", 11F);        // 与图标相配 (同「日志」标题字号)
+        string glyph = "⊗";
+        int count;
+        bool selected, hot;
+        Color selColor = Color.FromArgb(196, 43, 28);
+
+        public LogBadgeButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+        }
+
+        internal string GlyphIcon { get { return glyph; } set { if (glyph != value) { glyph = value; Invalidate(); } } }
+        internal int Count { get { return count; } set { if (count != value) { count = value; Invalidate(); } } }
+        internal bool Selected { get { return selected; } set { if (selected != value) { selected = value; Invalidate(); } } }
+        internal Color SelColor { get { return selColor; } set { if (selColor != value) { selColor = value; Invalidate(); } } }
+
+        protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+
+        /// <summary>
+        /// 内容排版参数 (图标盒宽/间隙/计数字宽/内容总宽), OnPaint 与 PreferredWidth 共用 ——
+        /// 两处必须同源, 否则段宽与绘制居中会错位。
+        /// </summary>
+        void LayoutContent(Graphics g, out float box, out float gap, out SizeF nsz, out float contentW)
+        {
+            box = Dpi.S(17);
+            gap = Dpi.S(2);
+            nsz = g.MeasureString(count.ToString(), NumFont);
+            contentW = box + gap + nsz.Width;
+        }
+
+        /// <summary>
+        /// 批156: 段首选宽 = 内容宽 + 两侧余量 (用户要求「三段距离在不出现显示异常的
+        /// 情况下缩到最小」) —— 壳内三段按各自 PreferredWidth 贴紧排布, 不再固定等宽 56px;
+        /// 余量只保 DrawString 居中矩形 (数字矩形比实测宽 4px) 不出段、悬停衬底不裁字。
+        /// </summary>
+        internal int PreferredWidth(Graphics g)
+        {
+            LayoutContent(g, out float _, out float _, out SizeF _, out float contentW);
+            return (int)Math.Ceiling(contentW) + Dpi.S(8);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            Color iconCol = selected ? selColor : (hot ? Color.FromArgb(60, 60, 58) : Color.FromArgb(96, 96, 94));
+            Color numCol = iconCol;
+            if (hot)
+                using (var path = UiDraw.RoundRect(new RectangleF(1, 1, Width - 2, Height - 2),
+                    NoFocusSplitContainer.WindowRadiusPx))
+                    using (var b = new SolidBrush(Color.FromArgb(14, 0, 0, 0))) g.FillPath(b, path);
+            // 图标: 按**真实墨迹**包围盒 (GraphicsPath bounds, 不含字形留白) 等比缩进固定
+            // 正方形盒子并居中 —— MeasureString 带留白, ⊗/ⓘ 圈形留白多、⚠ 几乎满框,
+            // 用墨迹包围盒三个图标才真正视觉等大 (用户要求)。
+            LayoutContent(g, out float box, out float gap, out SizeF nsz, out float contentW);
+            var sfC = new System.Drawing.StringFormat
+            {
+                Alignment = System.Drawing.StringAlignment.Center,
+                LineAlignment = System.Drawing.StringAlignment.Center
+            };
+            using (var gp = new System.Drawing.Drawing2D.GraphicsPath())
+            {
+                float emSize = IconFont.Size * g.DpiY / 72f;   // AddString 的 em 尺寸按世界单位
+                gp.AddString(glyph, IconFont.FontFamily, (int)IconFont.Style, emSize,
+                    new PointF(0, 0), sfC);
+                RectangleF ink = gp.GetBounds();
+                float inkMax = Math.Max(ink.Width, ink.Height);
+                float scale = box / Math.Max(1f, inkMax);
+                g.TranslateTransform((Width - contentW) / 2f + box / 2f, Height / 2f);
+                g.ScaleTransform(scale, scale);
+                g.TranslateTransform(-(ink.X + ink.Width / 2f), -(ink.Y + ink.Height / 2f));
+                using (var b = new SolidBrush(iconCol)) g.FillPath(b, gp);
+                g.ResetTransform();
+            }
+            using (var b = new SolidBrush(numCol))
+                g.DrawString(count.ToString(), NumFont, b,
+                    new RectangleF((Width - contentW) / 2f + box + gap, 0, nsz.Width + Dpi.S(4), Height), sfC);
+        }
+    }
+
+    /// <summary>
+    /// 批156: 三枚筛选徽章共用的圆角壳 (用户要求「用一个框」) —— 与窗口/按钮同一弧度、
+    /// 与下拉/延迟壳同一套浅灰描边; 有徽章被选中时描边翻成该段的语义色 (选中效果的一部分)。
+    /// </summary>
+    class LogBadgeShell : Panel
+    {
+        Color frameCol = OutputCardControl.BorderColor;
+        internal Color FrameColor { get { return frameCol; } set { if (frameCol != value) { frameCol = value; Invalidate(); } } }
+
+        public LogBadgeShell()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            using (var path = UiDraw.RoundRect(new RectangleF(0, 0, Width - 1, Height - 1),
+                NoFocusSplitContainer.WindowRadiusPx))
+            {
+                using (var b = new SolidBrush(Color.White)) g.FillPath(b, path);
+                using (var p = new Pen(frameCol)) g.DrawPath(p, path);
+            }
+            base.OnPaint(e);   // 子段 (三枚 LogBadgeButton) 照常绘制
         }
     }
 

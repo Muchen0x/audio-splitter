@@ -4211,6 +4211,89 @@ namespace StereoSplitter
                 }
                 Console.Out.WriteLine("LOG-PAINT lines=5 verdict=" + (paintOk ? "OK" : "FAIL<<<"));
 
+                // —— 批156: 时间戳到秒 + 筛选徽章 ——
+                // (a) LOG-STAMP: UI 行时间戳 HH:mm:ss (无毫秒)。文件日志仍保留毫秒, 这里只看界面。
+                bool stampOk = false;
+                {
+                    string[] lns = logBox155.Text.Split('\n');
+                    foreach (string l in lns)
+                        if (l.Contains("[配置] I"))
+                        {
+                            stampOk = System.Text.RegularExpressions.Regex.IsMatch(l, @"^\d{2}:\d{2}:\d{2} ");
+                            break;
+                        }
+                }
+                Console.Out.WriteLine("LOG-STAMP secondsOnly=" + stampOk + " verdict=" + (stampOk ? "OK" : "FAIL<<<"));
+
+                // (b) LOG-BADGE: 清空复位后写入 错误×2/警告×1/提示×1/状态×1, 徽章计数与位置正确
+                MethodInfo logMi156 = typeof(MainForm).GetMethod("Log", BindingFlags.Instance | BindingFlags.NonPublic);
+                var clearBtn156 = Field(mf, "btnClearLog") as Button;
+                clearBtn156.PerformClick();   // 复位缓存/计数/筛选态, 后面的计数才有确定基准
+                logMi156.Invoke(mf, new object[] { "[错误] E1" });
+                logMi156.Invoke(mf, new object[] { "[错误] E2" });
+                logMi156.Invoke(mf, new object[] { "[左] [警告] W" });
+                logMi156.Invoke(mf, new object[] { "[提示] H" });
+                logMi156.Invoke(mf, new object[] { "[状态] S" });
+                var bErr = Field(mf, "btnFilterError") as LogBadgeButton;
+                var bWarn = Field(mf, "btnFilterWarning") as LogBadgeButton;
+                var bHint = Field(mf, "btnFilterHint") as LogBadgeButton;
+                var title156 = Field(mf, "lblLogTitle") as Control;
+                var shell156 = Field(mf, "badgeShell") as Control;
+                bool badgeOk = bErr != null && bWarn != null && bHint != null
+                    && bErr.GlyphIcon == "⊗" && bErr.Count == 2
+                    && bWarn.GlyphIcon == "⚠" && bWarn.Count == 1
+                    && bHint.GlyphIcon == "ⓘ" && bHint.Count == 1;
+                // 单壳 (用户要求「用一个框」): 三段都装在 badgeShell 里, 壳跟在标题右侧、等高
+                bool badgePos = shell156 != null && title156 != null && shell156.Left > title156.Right
+                    && bErr != null && bErr.Parent == shell156
+                    && bWarn != null && bWarn.Parent == shell156 && bWarn.Left > bErr.Left
+                    && bHint != null && bHint.Parent == shell156 && bHint.Left > bWarn.Left
+                    && waterShell != null && shell156.Height == waterShell.Height;
+                Console.Out.WriteLine("LOG-BADGE err='⊗" + (bErr != null ? bErr.Count.ToString() : "?")
+                    + "' warn='⚠" + (bWarn != null ? bWarn.Count.ToString() : "?")
+                    + "' hint='ⓘ" + (bHint != null ? bHint.Count.ToString() : "?")
+                    + "' posOk=" + badgePos + " verdict=" + ((badgeOk && badgePos) ? "OK" : "FAIL<<<"));
+
+                // (c) LOG-FILTER: 互斥筛选 + 再点已选中恢复全部 + 选中态 (Selected 属性 + 语义色浅衬)
+                MethodInfo onClickMi = typeof(Control).GetMethod("OnClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);   // LogBadgeButton 非 Button, 反射触发 Click
+                onClickMi.Invoke(bErr, new object[] { EventArgs.Empty });
+                object filt156 = Field(mf, "activeFilter");
+                string txtF156 = logBox155.Text;
+                bool filtered = filt156 != null && filt156.Equals(LogTextBox.LogKind.Error)
+                    && txtF156.Contains("[错误] E1") && txtF156.Contains("[错误] E2")
+                    && !txtF156.Contains("[警告] W") && !txtF156.Contains("[提示] H")
+                    && !txtF156.Contains("[状态] S");
+                int eIdx156 = txtF156.IndexOf("[错误] E2", StringComparison.Ordinal);
+                bool colKept = eIdx156 >= 0;
+                if (colKept)
+                {
+                    logBox155.SelectionStart = eIdx156 + 2;
+                    logBox155.SelectionLength = 1;
+                    colKept = logBox155.SelectionColor == LogTextBox.ErrorColor;
+                }
+                Console.Out.WriteLine("LOG-FILTER errOnly=" + filtered + " colKept=" + colKept
+                    + " verdict=" + ((filtered && colKept) ? "OK" : "FAIL<<<"));
+                shotL("badge-sel");   // 批156: 选中态目检 (错误徽章实底红 + 只剩错误行)
+
+                // 互斥: 点警告 → 错误徽章弹起 (Selected 回 False), 内容切到警告行
+                onClickMi.Invoke(bWarn, new object[] { EventArgs.Empty });
+                bool errUnsel = Property(bErr, "Selected") == false;
+                bool warnSel = Property(bWarn, "Selected") == true;
+                string txtW156 = logBox155.Text;
+                bool mutex = Field(mf, "activeFilter") != null
+                    && txtW156.Contains("[警告] W") && !txtW156.Contains("[错误] E1")
+                    && errUnsel && warnSel;
+                Console.Out.WriteLine("LOG-FILTER mutex=" + mutex + " verdict=" + (mutex ? "OK" : "FAIL<<<"));
+
+                // 再点已选中的警告徽章 → 取消筛选, 恢复显示全部 5 行
+                onClickMi.Invoke(bWarn, new object[] { EventArgs.Empty });
+                string txtAll156 = logBox155.Text;
+                bool restored = Field(mf, "activeFilter") == null
+                    && txtAll156.Contains("[错误] E1") && txtAll156.Contains("[警告] W")
+                    && txtAll156.Contains("[提示] H") && txtAll156.Contains("[状态] S");
+                Console.Out.WriteLine("LOG-FILTER toggleOff=" + restored + " verdict=" + (restored ? "OK" : "FAIL<<<"));
+
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
                 var clearBtn2 = Field(mf, "btnClearLog") as Control;
                 var title2 = Field(mf, "lblLogTitle") as Label;

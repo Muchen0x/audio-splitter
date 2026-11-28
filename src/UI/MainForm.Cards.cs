@@ -571,6 +571,99 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批156: 造一枚筛选徽章 (⊗/⚠/ⓘ + 计数)。无边框自绘小按钮 (用户要求):
+        /// 未选中灰字透明底, 选中语义色着字 + 浅衬底 (见 <see cref="LogBadgeButton"/>)。
+        /// 位置 (跟在「日志」标题右边) 与等高垂直居中由 AlignLogHeaderRow() 摆。
+        /// </summary>
+        LogBadgeButton MakeLogBadge(string icon, Color selColor)
+        {
+            return new LogBadgeButton
+            {
+                GlyphIcon = icon,
+                SelColor = selColor,
+                Width = Dpi.S(56)
+                // 位置由 AlignLogHeaderRow() 在壳内横排; 壳 (badgeShell) 负责圆角描边
+            };
+        }
+
+        /// <summary>批156: 缓存入列 + 计数 + 超限丢最旧 (计数同步减) + 刷新徽章文案。</summary>
+        void AddLogCache(string ui, LogTextBox.LogKind kind)
+        {
+            logLines.Add(new LogCacheEntry { Text = ui, Kind = kind });
+            switch (kind)
+            {
+                case LogTextBox.LogKind.Error: cntError++; break;
+                case LogTextBox.LogKind.Warning: cntWarning++; break;
+                case LogTextBox.LogKind.Hint: cntHint++; break;
+            }
+            if (logLines.Count > LogCacheMax)
+            {
+                LogCacheEntry old = logLines[0];
+                logLines.RemoveAt(0);
+                switch (old.Kind)
+                {
+                    case LogTextBox.LogKind.Error: if (cntError > 0) cntError--; break;
+                    case LogTextBox.LogKind.Warning: if (cntWarning > 0) cntWarning--; break;
+                    case LogTextBox.LogKind.Hint: if (cntHint > 0) cntHint--; break;
+                }
+            }
+            UpdateLogBadges();
+        }
+
+        /// <summary>批156: 三枚徽章的计数 (图标两倍大字号 + 计数小字号, 见 LogBadgeButton)。
+        /// 计数位数变化会改变段宽 → 布局校正跟一步 (AlignLogHeaderRow 内部有变化才动的守卫)。</summary>
+        void UpdateLogBadges()
+        {
+            if (btnFilterError != null) btnFilterError.Count = cntError;
+            if (btnFilterWarning != null) btnFilterWarning.Count = cntWarning;
+            if (btnFilterHint != null) btnFilterHint.Count = cntHint;
+            AlignLogHeaderRow();
+        }
+
+        /// <summary>
+        /// 批156: 点击徽章切换筛选。再点已选中的 → 取消筛选恢复正常显示全部;
+        /// 点另一枚 → 互斥切换。内容一律按缓存重填 (RichTextBox 无法按类型删行)。
+        /// </summary>
+        void ToggleLogFilter(LogTextBox.LogKind kind)
+        {
+            activeFilter = activeFilter == kind ? (LogTextBox.LogKind?)null : kind;
+            UpdateLogFilterBadges();
+            RebuildLogView();
+        }
+
+        /// <summary>批156: 徽章选中效果 —— 选中段的图标/数字翻语义色; 壳描边同步翻语义色,
+        /// 无筛选时回到统一浅灰 (用户要求「用一个框」后的选中效果)。</summary>
+        void UpdateLogFilterBadges()
+        {
+            SetBadgeSelected(btnFilterError, LogTextBox.LogKind.Error);
+            SetBadgeSelected(btnFilterWarning, LogTextBox.LogKind.Warning);
+            SetBadgeSelected(btnFilterHint, LogTextBox.LogKind.Hint);
+            if (badgeShell != null)
+                badgeShell.FrameColor = activeFilter == null
+                    ? OutputCardControl.BorderColor
+                    : LogTextBox.ColorOf(activeFilter.Value);
+        }
+
+        void SetBadgeSelected(LogBadgeButton b, LogTextBox.LogKind kind)
+        {
+            if (b == null) return;
+            b.Selected = activeFilter == kind;
+        }
+
+        /// <summary>批156: 按当前筛选态从行缓存重填日志框 (保持原色), 重填后滚到底。</summary>
+        void RebuildLogView()
+        {
+            txtLog.Clear();
+            foreach (LogCacheEntry e2 in logLines)
+            {
+                if (activeFilter != null && e2.Kind != activeFilter) continue;
+                txtLog.AppendColored(e2.Text + "\r\n\r\n", LogTextBox.ColorOf(e2.Kind));
+            }
+            txtLog.SelectionStart = txtLog.TextLength;
+            txtLog.ScrollToCaret();
+        }
+
+        /// <summary>
         /// 日志面板标题行: 右侧 [水位 N 秒 圆角壳] [清除日志] 整组贴右缘 (与内容框右缘
         /// 同一列), 窗口窄时不会把「清除日志」挤出面板。左侧「日志」标题固定不动。
         /// 垂直方向 (等高/居中) 由 <see cref="AlignLogHeaderRow"/> 负责。
@@ -614,6 +707,32 @@ namespace StereoSplitter
                 if (lblLogTitle.Left != Dpi.S(8)) lblLogTitle.Left = Dpi.S(8);
                 int ty = (Dpi.S(30) - lblLogTitle.Height) / 2;
                 if (lblLogTitle.Top != ty) lblLogTitle.Top = ty;
+                // 批156: 单枚圆角壳 (badgeShell) 装三枚徽章段, 跟在标题右边, 与水位壳/
+                // 清除日志等高垂直居中。段宽按各自内容 (PreferredWidth) 贴紧排布 ——
+                // 用户要求「三段距离在不出现显示异常的情况下缩到最小」, 不再固定等宽;
+                // 只有位数变化导致段宽变化时才 SetBounds, 避免每条日志都重排。
+                if (badgeShell != null)
+                {
+                    LogBadgeButton[] segs = new LogBadgeButton[] { btnFilterError, btnFilterWarning, btnFilterHint };
+                    using (Graphics g = badgeShell.CreateGraphics())
+                    {
+                        int x = 1, total = 2;
+                        foreach (LogBadgeButton b in segs)
+                        {
+                            if (b == null) continue;
+                            int w = Math.Max(Dpi.S(28), b.PreferredWidth(g));
+                            total += w;
+                            if (b.Width != w || b.Left != x || b.Top != 1 || b.Height != h - 2)
+                                b.SetBounds(x, 1, w, h - 2);
+                            x += w;
+                        }
+                        if (badgeShell.Width != total) badgeShell.Width = total;
+                    }
+                    if (badgeShell.Height != h) badgeShell.Height = h;
+                    if (badgeShell.Top != y) badgeShell.Top = y;
+                    if (badgeShell.Left != lblLogTitle.Right + Dpi.S(6))
+                        badgeShell.Left = lblLogTitle.Right + Dpi.S(6);
+                }
             }
         }
 
