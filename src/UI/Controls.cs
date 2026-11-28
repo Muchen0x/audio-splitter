@@ -4041,7 +4041,7 @@ namespace StereoSplitter
     /// <summary>
     /// 喇叭图标按钮: 顶替「音量」文字标签 + 独立静音勾选框。点一下静音, 再点恢复。
     /// <para>图标有三种样子 (照用户给的 SVG 描的, 描边风格):</para>
-    /// <para>· 带两道声波 = 正常出声;  · 喇叭 + × = 已静音 (点的);  · 裸喇叭 = 音量为 0。
+    /// <para>· 带声波 = 正常出声 (声波 1~3 道随音量增减);  · 喇叭 + × = 已静音 (点的);  · 裸喇叭 = 音量为 0。
     /// "音量为 0"和"被静音"是两件不同的事: 前者是滑条拖到底的自然结果, 后者是明确的开关 ——
     /// 音量 0 时优先画裸喇叭 (没声就是没声, 不管是不是手动关的), 拖离 0 后若仍是静音再画 ×。</para>
     /// <para>比原来「文字标签 + 勾选框」省下 ~84px 横向空间 (卡片第二行), 主音量行省 ~66px,
@@ -4174,7 +4174,25 @@ namespace StereoSplitter
             // 几何按 22×22 设计, 与 GainGlyph 同一 /23 缩放基准: 笔画伸出路径两侧各
             // 1.1px, 缩一档给抗锯齿留余量, 同时保证两者在 22px 下的实际线宽完全一致。
             float s = Math.Min(Width, Height) / 23f;
-            DrawSpeaker(g, Width / 2f, Height / 2f, s, ink, back, look);
+            DrawSpeaker(g, Width / 2f, Height / 2f, s, ink, back, look, volumeValue);
+        }
+
+        /// <summary>三道声波的中径 (设计px, 内→外)。外弧直径 13.8 &lt; 喇叭高度 20。</summary>
+        internal static readonly float[] WaveRadii = { 2.4f, 4.7f, 6.9f };
+        /// <summary>三道声波的笔宽 (设计px, 内→外渐细)。外弧 2.2 与喇叭/圆环同粗。</summary>
+        internal static readonly float[] WavePens = { 1.2f, 1.6f, 2.2f };
+        /// <summary>
+        /// 声波圆心相对控件中心的右移量 (设计px)。喇叭竖边在 0, 描边右缘 1.1;
+        /// 内弧左缘 3.0-0.6=2.4 —— 两者之间留 1.3px 空隙, 不再贴住。
+        /// </summary>
+        internal const float WaveCenterX = 3.0f;
+        /// <summary>音量 → 声波道数: 0 无声, 1~33 一道, 34~66 两道, 67~100 三道。</summary>
+        internal static int WaveCountForVolume(int v)
+        {
+            if (v <= 0) return 0;
+            if (v <= 33) return 1;
+            if (v <= 66) return 2;
+            return 3;
         }
 
         /// <summary>
@@ -4184,12 +4202,15 @@ namespace StereoSplitter
         /// 对准控件中心 —— 喇叭占左半边, 声波/×占右半边。</para>
         /// <para>喇叭轮廓: (512,102.4)→(224.768,269.312)→(102.4,269.312)→(102.4,754.688)
         /// →(224.768,754.688)→(512,921.6) 闭合; 折算后 409.6→10.0、287.232→7.01、242.688→5.93。</para>
-        /// <para>声波: 两道圆弧 (圆心右移到控件中心右 3.2 —— 批112: 原圆心 1.25 太贴喇叭口,
-        /// 弧端与锥口只隔 0.15px, 用户要求中间留缝; 右移后弧端离喇叭轮廓约 1~1.3px),
-        /// 内弧中径 2.6、笔宽 1.5 (用户要求小音波比喇叭/大波细一档), 外弧中径 6.6、
-        /// 笔宽 2.2 与喇叭轮廓/×/增益圆环同粗; 都是右半圆 (±90°)。</para>
+        /// <para>声波 (批158b): 最多三道同心右半圆弧 (±90°), 圆心在控件中心右 3.0 —— 比
+        /// 最初批158 的 2.2 更靠右, 让最内弧与喇叭竖边之间明确留空 (1.3 设计px)。三道中径
+        /// 2.4/4.7/6.9, 笔宽 1.2/1.6/2.2 由内向外渐细; 外弧 2.2 与喇叭/×/增益圆环同粗,
+        /// 直径 13.8 &lt; 喇叭高度 20 (用户要求不超过喇叭), 右缘 3.0+6.9+1.1=11.0 恰好
+        /// 收在 22px 控件内。音量决定画几道: 1~33 一道、34~66 两道、67~100 三道, 音量 0
+        /// 裸喇叭。</para>
         /// </summary>
-        static void DrawSpeaker(Graphics g, float cx, float cy, float s, Color ink, Color back, SpeakerLook look)
+        static void DrawSpeaker(Graphics g, float cx, float cy, float s, Color ink, Color back,
+            SpeakerLook look, int volume)
         {
             // 镂空喇叭本体: 闭合轮廓一次描出, 圆角连接 (22px 下尖角不会戳出毛刺)
             var horn = new[]
@@ -4211,14 +4232,17 @@ namespace StereoSplitter
 
             if (look == SpeakerLook.Waves)
             {
-                // 两道声波弧: 圆心右移到 3.2 (原 1.25 时弧端几乎贴住喇叭锥口, 无缝),
-                // 都取右半圆, 平头端帽。小波 1.5 比大波 2.2 细一档 (批112 用户要求);
-                // 大波仍与喇叭轮廓/增益圆环同粗。
-                float acx = cx + 3.2f * s;
-                using (var p = new Pen(ink, Math.Max(1f, 1.5f * s)))
-                    g.DrawArc(p, acx - 2.6f * s, cy - 2.6f * s, 5.2f * s, 5.2f * s, -90f, 180f);
-                using (var p = new Pen(ink, Math.Max(1f, 2.2f * s)))
-                    g.DrawArc(p, acx - 6.6f * s, cy - 6.6f * s, 13.2f * s, 13.2f * s, -90f, 180f);
+                // 三道同心右半圆弧, 由内向外画。道数随音量增减 (0 道时 look 已是 Bare)。
+                // 圆心右移 3.0: 喇叭竖边描边右缘 1.1, 内弧左缘 3.0-0.6=2.4, 净空 1.3px;
+                // 外弧右缘 3.0+6.9+1.1=11.0 仍收在 22px 控件内 (cx=11), 不会被裁。
+                float acx = cx + WaveCenterX * s;
+                int n = WaveCountForVolume(volume);
+                for (int i = 0; i < n && i < WaveRadii.Length; i++)
+                {
+                    float r = WaveRadii[i] * s;
+                    using (var p = new Pen(ink, Math.Max(1f, WavePens[i] * s)))
+                        g.DrawArc(p, acx - r, cy - r, 2f * r, 2f * r, -90f, 180f);
+                }
                 return;
             }
 

@@ -2315,6 +2315,90 @@ namespace StereoSplitter
                     }
                     Console.Out.WriteLine("ICONS speaker x4 / gain / gear / add / remove -> " + file);
                 }
+
+                // 批158: 三道声波 (渐细) + 数量随音量。静态几何 + 放大渲染像素双验证。
+                {
+                    float[] radii = SpeakerButton.WaveRadii, pens = SpeakerButton.WavePens;
+                    float acx = SpeakerButton.WaveCenterX;
+                    // 喇叭竖边在 0, 描边右缘 1.1; 内弧左缘 acx-0.6 —— 间距须明显 (>1.2)。
+                    float gap = acx - pens[0] / 2f - 1.1f;
+                    float right = acx + radii[2] + pens[2] / 2f;
+                    bool geoOk = radii.Length == 3 && pens.Length == 3
+                        && pens[0] < pens[1] && pens[1] < pens[2]      // 由内向外渐细
+                        && 2f * radii[2] < 20f                          // 外弧直径 < 喇叭高度 20
+                        && gap >= 1.2f                                  // 声波与喇叭之间留空隙
+                        && right <= 11.001f                             // 外弧不超出 22px 控件
+                        && SpeakerButton.WaveCountForVolume(0) == 0
+                        && SpeakerButton.WaveCountForVolume(20) == 1
+                        && SpeakerButton.WaveCountForVolume(50) == 2
+                        && SpeakerButton.WaveCountForVolume(100) == 3;
+                    Console.Out.WriteLine("ICON-WAVE geo=" + string.Join("/", radii)
+                        + " pens=" + string.Join("/", pens)
+                        + " cx=" + acx.ToString("F1")
+                        + " gap=" + gap.ToString("F1")
+                        + " right=" + right.ToString("F1")
+                        + " verdict=" + (geoOk ? "OK" : "FAIL<<<"));
+
+                    // 放大到 230x230 (s=10) 渲染, 数右侧 (x>140) 中带的墨迹像素 ——
+                    // 喇叭右缘在 x=115, 不会混进来; 音量 20/50/100 → 1/2/3 道 → 墨迹递增。
+                    Func<int, int> inkRight = delegate(int vol)
+                    {
+                        using (var waveBtn = new SpeakerButton { Size = new Size(230, 230), VolumeValue = vol })
+                        using (var bmp = new Bitmap(230, 230))
+                        {
+                            waveBtn.DrawToBitmap(bmp, new Rectangle(0, 0, 230, 230));
+                            int ink = 0;
+                            for (int y = 100; y <= 130; y++)
+                                for (int x = 140; x < 230; x++)
+                                    if (bmp.GetPixel(x, y).R < 200) ink++;
+                            return ink;
+                        }
+                    };
+                    int i20 = inkRight(20), i50 = inkRight(50), i100 = inkRight(100);
+                    bool pixOk = i20 > 0 && i50 > i20 && i100 > i50;
+                    Console.Out.WriteLine("ICON-WAVE-PIX ink20=" + i20 + " ink50=" + i50
+                        + " ink100=" + i100 + " verdict=" + (pixOk ? "OK" : "FAIL<<<"));
+
+                    // 批158b: 喇叭右缘 x=126, 内弧上端点 (y=91) 左缘 x=145 —— 中间
+                    // x=127..138 必须连续是底色, 证明声波没有贴到喇叭。
+                    int clear = 0;
+                    using (var waveBtn = new SpeakerButton { Size = new Size(230, 230), VolumeValue = 100 })
+                    using (var bmp = new Bitmap(230, 230))
+                    {
+                        waveBtn.DrawToBitmap(bmp, new Rectangle(0, 0, 230, 230));
+                        for (int x = 127; x <= 138; x++)
+                            if (bmp.GetPixel(x, 91).R >= 200) clear++;
+                    }
+                    bool gapPixOk = clear >= 9;
+                    Console.Out.WriteLine("ICON-WAVE-GAPPIX clear=" + clear
+                        + " verdict=" + (gapPixOk ? "OK" : "FAIL<<<"));
+
+                    // 三种音量各放大渲染一张, 拼起来人工核对弧的粗细/裁切 (薄底白, 不依赖屏幕截图)
+                    using (var strip = new Bitmap(230 * 3, 230))
+                    {
+                        using (var sg = Graphics.FromImage(strip)) sg.Clear(Color.White);
+                        int[] vols = { 20, 50, 100 };
+                        for (int k = 0; k < vols.Length; k++)
+                        {
+                            using (var waveBtn = new SpeakerButton
+                            {
+                                Size = new Size(230, 230), VolumeValue = vols[k],
+                                BackColor = Color.White
+                            })
+                            using (var bmp = new Bitmap(230, 230))
+                            {
+                                waveBtn.DrawToBitmap(bmp, new Rectangle(0, 0, 230, 230));
+                                using (var sg = Graphics.FromImage(strip))
+                                    sg.DrawImage(bmp, k * 230, 0);
+                            }
+                        }
+                        string stripPath = System.IO.Path.Combine(
+                            System.IO.Directory.Exists(path) ? path : System.IO.Path.GetDirectoryName(path),
+                            "icons-wave-gap-b158.png");
+                        strip.Save(stripPath, System.Drawing.Imaging.ImageFormat.Png);
+                        Console.Out.WriteLine("ICON-WAVE-STRIP -> " + stripPath);
+                    }
+                }
                 return;
             }
 
