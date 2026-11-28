@@ -35,6 +35,10 @@ namespace StereoSplitter
         static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
         static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+        const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004,
+                   RDW_ALLCHILDREN = 0x0080, RDW_UPDATENOW = 0x0100;
 
         static int GetStyle(IntPtr h)
         {
@@ -65,6 +69,20 @@ namespace StereoSplitter
             int style = GetStyle(h);
             int want = on ? (style | WS_EX_COMPOSITED) : (style & ~WS_EX_COMPOSITED);
             if (want != style) SetStyleBits(h, want);
+        }
+
+        /// <summary>
+        /// 批157: 显隐/恢复帧的整窗补刷 (三个自绘窗口共用)。合成位常开时 DWM 只合成子控件,
+        /// 父窗背景的 WM_PAINT 会被跳过 —— 标题栏一条或整片空白透出后面的窗口。短暂摘掉
+        /// 合成位走一次普通逐 HWND 绘制, 再挂回去。只在显隐/恢复这种低频时机调用, 不用于
+        /// 缩放过程中的逐帧防闪 (批134 已证实动态改样式对防闪无效)。
+        /// </summary>
+        public static void ForceFullRepaint(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return;
+            SetComposited(h, false);
+            RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            SetComposited(h, true);
         }
 
         /// <summary>探针读: 当前是否处于合成绘制状态。</summary>

@@ -241,6 +241,21 @@ namespace StereoSplitter
         internal int resizeDepth;   // 批132: ENTER/EXIT 配对深度
         internal bool ResizeComposited { get { return IsHandleCreated && ResizeFlickerGuard.IsComposited(Handle); } }
 
+        // 批157: 与主窗/校准窗同款 —— 显隐回来后补一帧整窗背景, 防透出后面的窗口。
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible || !IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (!IsDisposed && IsHandleCreated) ResizeFlickerGuard.ForceFullRepaint(Handle);
+                }));
+            }
+            catch { }
+        }
+
         protected override void WndProc(ref Message m)
         {
             // 批131/134: 合成双缓冲创建时常开, 缩放期间子控件逐帧实时绘制。

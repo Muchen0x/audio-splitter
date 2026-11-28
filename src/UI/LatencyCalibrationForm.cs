@@ -435,6 +435,22 @@ namespace StereoSplitter
         internal int resizeDepth;   // 批132: ENTER/EXIT 配对深度 (EXIT 后可能紧接新一轮 ENTER)
         internal bool ResizeComposited { get { return IsHandleCreated && ResizeFlickerGuard.IsComposited(Handle); } }
 
+        // 批157: 显隐/激活回来时合成位常开会漏画一块父窗背景 (主窗同款问题)。
+        // 排在 Show 的消息之后补一帧整窗, 不做逐帧缩放干预。
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible || !IsHandleCreated || IsDisposed) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (!IsDisposed && IsHandleCreated) ResizeFlickerGuard.ForceFullRepaint(Handle);
+                }));
+            }
+            catch { }
+        }
+
         protected override void WndProc(ref Message m)
         {
             // 批131/134: 整窗合成双缓冲在创建时常开, 缩放期间内容仍逐帧实时重绘。

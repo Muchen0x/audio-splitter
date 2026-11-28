@@ -3994,6 +3994,372 @@ namespace StereoSplitter
                 return;
             }
 
+            // 批157: 从托盘恢复时窗口部分透明 —— 与 minfade 同款品红背景像素检测,
+            // 但走 HideToTray/RestoreFromTray (Hide/Show 不改 WindowState, 不触发批152 的强刷)。
+            if (args.Length >= 1 && args[0] == "trayfade")
+            {
+                Func<Form, int, bool, Bitmap> snapT = delegate(Form target, int tag, bool save)
+                {
+                    Rectangle r = target.RectangleToScreen(target.ClientRectangle);
+                    r.Inflate(-14, -14);
+                    if (r.Width <= 8 || r.Height <= 8) return null;
+                    var bmp = new Bitmap(r.Width, r.Height);
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Location, Point.Empty, r.Size);
+                    if (save) bmp.Save("trayfade-" + tag + ".png", System.Drawing.Imaging.ImageFormat.Png);
+                    return bmp;
+                };
+                Func<Bitmap, int> magT = delegate(Bitmap bmp)
+                {
+                    if (bmp == null) return -1;
+                    int hits = 0;
+                    for (int y = 0; y < bmp.Height; y += 2)
+                        for (int x = 0; x < bmp.Width; x += 2)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            if (c.R > 200 && c.G < 70 && c.B > 200) hits++;
+                        }
+                    return hits;
+                };
+                using (var bg = new Form())
+                {
+                    bg.FormBorderStyle = FormBorderStyle.None;
+                    bg.StartPosition = FormStartPosition.Manual;
+                    bg.Location = new Point(40, 40);
+                    bg.Size = new Size(980, 760);
+                    bg.BackColor = Color.Magenta;
+                    bg.Show();
+                    Application.DoEvents();
+
+                    var mf = new MainForm();
+                    mf.StartPosition = FormStartPosition.Manual;
+                    mf.Location = new Point(70, 70);
+                    mf.Size = new Size(860, 660);
+                    mf.TopMost = false;   // 真实场景: 托盘恢复时窗体不是置顶, 背景窗口在前台
+                    mf.Show(); mf.Activate();
+                    for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+                    using (var b0 = snapT(mf, 0, true))
+                        Console.Out.WriteLine("TRAYFADE base magenta=" + magT(b0)
+                            + " verdict=" + (magT(b0) == 0 ? "OK" : "FAIL<<<"));
+
+                    MethodInfo hideM = typeof(MainForm).GetMethod("HideToTray", BindingFlags.Instance | BindingFlags.NonPublic);
+                    MethodInfo restM = typeof(MainForm).GetMethod("RestoreFromTray", BindingFlags.Instance | BindingFlags.NonPublic);
+                    int worst = 0;
+                    for (int k = 0; k < 6; k++)
+                    {
+                        hideM.Invoke(mf, null);
+                        for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
+                        bool hidden = !mf.Visible;
+                        bg.Activate();   // 托盘停留期间前台是别的窗口
+                        restM.Invoke(mf, null);
+                        int roundWorst = 0;
+                        // 恢复后连拍 8 帧 (0/15/30/…ms): 透明可能只出现在 DWM 合成的第一帧
+                        for (int frameIdx = 0; frameIdx < 8; frameIdx++)
+                        {
+                            Application.DoEvents();
+                            using (var bk = snapT(mf, k * 10 + frameIdx, frameIdx == 7))
+                            {
+                                int m = magT(bk);
+                                if (m > roundWorst) roundWorst = m;
+                            }
+                            System.Threading.Thread.Sleep(15);
+                        }
+                        if (roundWorst > worst) worst = roundWorst;
+                        Console.Out.WriteLine("TRAYFADE round" + (k + 1) + " hidden=" + hidden
+                            + " visible=" + mf.Visible + " worst=" + roundWorst);
+                        for (int i = 0; i < 5; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                    }
+                    int repaints = (int)Field(mf, "restoreRepaints");
+                    Console.Out.WriteLine("TRAYFADE worst=" + worst + " repaints=" + repaints
+                        + " composited=" + Property(mf, "ResizeComposited")
+                        + " verdict=" + (worst == 0 && repaints >= 6 ? "OK" : "FAIL<<<"));
+                    mf.Close();
+                }
+                Environment.Exit(0);
+                return;
+            }
+
+            // 批157: 关键组件快速点击响应 —— 连点之间只 DoEvents 不 sleep, 每次都必须
+            // 立刻改状态; 6 次双击后回到初态, 不能丢事件/卡在中间态/抛异常。
+            if (args.Length >= 1 && args[0] == "clickstorm")
+            {
+                var mf = new MainForm();
+                mf.StartPosition = FormStartPosition.Manual;
+                mf.Location = new Point(120, 120); mf.Size = new Size(820, 640); mf.TopMost = true;
+                mf.Show(); mf.Activate();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                Action<string, bool> report = delegate(string tag, bool ok)
+                {
+                    Console.Out.WriteLine("CLICK-" + tag + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                Action<Control> click = delegate(Control c)
+                {
+                    // GearButton/LogBadgeButton/CaptionButton 都继承自 Control (没有 PerformClick),
+                    // 走 OnClick 直接派发 —— 与项目其他探针的做法一致。
+                    MethodInfo mi = c.GetType().GetMethod("OnClick",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                        null, new[] { typeof(EventArgs) }, null);
+                    if (mi != null) mi.Invoke(c, new object[] { EventArgs.Empty });
+                    else
+                    {
+                        mi = c.GetType().GetMethod("PerformClick", BindingFlags.Instance | BindingFlags.Public);
+                        if (mi != null) mi.Invoke(c, null);
+                    }
+                };
+                Func<Control, Func<Control, object>, bool> toggle6 = delegate(Control c, Func<Control, object> state)
+                {
+                    object start = state(c);
+                    int changes = 0;
+                    for (int i = 0; i < 6; i++)
+                    {
+                        object prev = state(c);
+                        click(c);
+                        Application.DoEvents();
+                        if (!object.Equals(prev, state(c))) changes++;
+                    }
+                    return changes == 6 && object.Equals(start, state(c));
+                };
+
+                foreach (string name in new[] { "chkMinimizeToTray", "chkDrift", "chkMuteCapture" })
+                {
+                    CheckBox cb = Field(mf, name) as CheckBox;
+                    bool ok = cb != null && toggle6(cb, x => ((CheckBox)x).Checked);
+                    report("CHK-" + name, ok);
+                }
+                Control logBtn = Field(mf, "btnLog") as Control;
+                report("LOGBTN", logBtn != null && toggle6(logBtn, x => Field(x, "glyph")));
+
+                // 三段筛选徽章: 连点同一枚 6 次, 每次都要翻转, 终态回到原值
+                foreach (string name in new[] { "btnFilterError", "btnFilterWarning", "btnFilterHint" })
+                {
+                    Control badge = Field(mf, name) as Control;
+                    bool ok = badge != null && toggle6(badge, x => Field(x, "selected"));
+                    report("BADGE-" + name, ok);
+                }
+
+                // 标题栏最大化/还原: 4 连点回到 Normal, 且还原尺寸不能被 +16 累积带偏
+                for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                Size beforeMax = mf.Size;
+                Control maxBtn = Field(mf, "btnMax") as Control;
+                int maxChanges = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    FormWindowState prev = mf.WindowState;
+                    click(maxBtn); Application.DoEvents();
+                    if (prev != mf.WindowState) maxChanges++;
+                }
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                // 批157: 4 连点后尺寸不能被 +16 带偏; 再做 3 轮单 max/restore, 确认不累积漂移
+                // (修复前每轮 +16px: 868→884→900)。
+                Size settled = mf.Size;
+                for (int r = 0; r < 3; r++)
+                {
+                    click(maxBtn); Application.DoEvents();
+                    click(maxBtn); Application.DoEvents();
+                    for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                }
+                Console.Out.WriteLine("CLICK-MAXBTN-DBG changes=" + maxChanges + " state=" + mf.WindowState
+                    + " before=" + beforeMax + " settled=" + settled + " after3=" + mf.Size);
+                bool sizeStable = Math.Abs(mf.Width - beforeMax.Width) <= 20
+                    && Math.Abs(mf.Height - beforeMax.Height) <= 20;
+                report("MAXBTN", maxBtn != null && maxChanges == 4
+                    && mf.WindowState == FormWindowState.Normal && sizeStable);
+
+                // 设置弹层: 4 连点 = 开/关/开/关, 终态不留弹层
+                Control setBtn = Field(mf, "btnSettings") as Control;
+                for (int i = 0; i < 4; i++) { click(setBtn); Application.DoEvents(); }
+                object fly = Field(mf, "settingsFlyout");
+                report("SETTINGS", setBtn != null && (fly == null || !(bool)Property(fly, "Visible")));
+
+                // 托盘键: 3 轮 点击隐藏 → 托盘恢复, 每轮都必须立即可见/隐藏
+                Control trayBtn = Field(mf, "btnTray") as Control;
+                MethodInfo restM = typeof(MainForm).GetMethod("RestoreFromTray", BindingFlags.Instance | BindingFlags.NonPublic);
+                int repaint0 = (int)Field(mf, "restoreRepaints");
+                bool trayOk = trayBtn != null;
+                for (int i = 0; i < 3 && trayOk; i++)
+                {
+                    click(trayBtn); Application.DoEvents();
+                    if (mf.Visible) trayOk = false;
+                    restM.Invoke(mf, null); Application.DoEvents();
+                    if (!mf.Visible) trayOk = false;
+                }
+                int repaints = (int)Field(mf, "restoreRepaints") - repaint0;
+                report("TRAY", trayOk && repaints >= 3);
+
+                // 下拉: 连续换选中项 6 次, 终态与最后一次一致 (RoundedCombo 不是原生 ComboBox)
+                Control cmb = Field(mf, "cmbSpec") as Control;
+                bool cmbOk = cmb != null && ItemCountOf(cmb) >= 2;
+                if (cmbOk)
+                {
+                    for (int i = 0; i < 6; i++) { SetSel(cmb, i % 2); Application.DoEvents(); }
+                    cmbOk = SelOf(cmb) == 1;
+                }
+                Console.Out.WriteLine("CLICK-COMBO-DBG items=" + (cmb != null ? ItemCountOf(cmb) : -1)
+                    + " final=" + (cmb != null ? SelOf(cmb).ToString() : "null"));
+                report("COMBO", cmbOk);
+
+                // 另两个窗口的按钮: 连点不抛异常、不残留在中间态
+                var lanes = new System.Collections.Generic.List<CalibLane>
+                {
+                    new CalibLane { DeviceId = "a", Display = "扬声器 A", CurrentDelayMs = 21 }
+                };
+                using (var cf = new LatencyCalibrationForm(lanes, 5, delegate { }))
+                {
+                    cf.StartPosition = FormStartPosition.Manual; cf.Location = new Point(200, 200);
+                    cf.Show(); Application.DoEvents();
+                    Control apply = Field(cf, "btnApply") as Control;
+                    Control rescan = Field(cf, "btnRescan") as Control;
+                    bool calibOk = apply != null && rescan != null;
+                    if (calibOk) for (int i = 0; i < 6; i++) { click(apply); click(rescan); Application.DoEvents(); }
+                    report("CALIBBTN", calibOk && cf.Visible && !cf.IsDisposed);
+                    cf.Close();
+                }
+                var chans = new System.Collections.Generic.List<KeyValuePair<string, string>>
+                {
+                    new KeyValuePair<string, string>("L", "左"), new KeyValuePair<string, string>("R", "右")
+                };
+                using (var dlg = new AddOutputDialog(new[] { "扬声器 A", "扬声器 B" }, new[] { "id-a", "id-b" },
+                    new System.Collections.Generic.HashSet<string>(), 0, chans, "L"))
+                {
+                    dlg.StartPosition = FormStartPosition.Manual; dlg.Location = new Point(300, 300);
+                    dlg.Show(); Application.DoEvents();
+                    Control okBtn = Field(dlg, "btnOk") as Control;
+                    Control cancelBtn = Field(dlg, "btnCancel") as Control;
+                    bool dlgOk = okBtn != null && cancelBtn != null;
+                    Control dcmb = Field(dlg, "cmbDevice") as Control;
+                    if (dcmb != null && ItemCountOf(dcmb) >= 2)
+                        for (int i = 0; i < 6; i++) { SetSel(dcmb, i % 2); Application.DoEvents(); }
+                    Console.Out.WriteLine("CLICK-ADDDLG-COMBO-DBG items=" + (dcmb != null ? ItemCountOf(dcmb) : -1)
+                        + " final=" + (dcmb != null ? SelOf(dcmb).ToString() : "null"));
+                    report("ADDDLG-COMBO", dlgOk && dcmb != null && SelOf(dcmb) == 1);
+                    dlg.Close();
+                }
+                mf.Close();
+                Environment.Exit(0);
+                return;
+            }
+
+            // 批157: 三个自绘窗口快速缩放/切换的显示体检 —— 品红背景透出=透明残帧,
+            // 控件几何越界=布局没跟上。每步只 DoEvents 不 sleep, 模拟连续拖边/Alt-Tab。
+            if (args.Length >= 1 && args[0] == "wincheck")
+            {
+                Func<Form, string, bool, Bitmap> snapW = delegate(Form target, string tag, bool save)
+                {
+                    Rectangle r = target.RectangleToScreen(target.ClientRectangle);
+                    r.Inflate(-14, -14);
+                    if (r.Width <= 8 || r.Height <= 8) return null;
+                    var bmp = new Bitmap(r.Width, r.Height);
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Location, Point.Empty, r.Size);
+                    if (save) bmp.Save("wincheck-" + tag + ".png", System.Drawing.Imaging.ImageFormat.Png);
+                    return bmp;
+                };
+                Func<Bitmap, int> magW = delegate(Bitmap bmp)
+                {
+                    if (bmp == null) return -1;
+                    int hits = 0;
+                    for (int y = 0; y < bmp.Height; y += 3)
+                        for (int x = 0; x < bmp.Width; x += 3)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            if (c.R > 200 && c.G < 70 && c.B > 200) hits++;
+                        }
+                    return hits;
+                };
+                Func<Form, int> outOfBounds = delegate(Form win)
+                {
+                    int bad = 0;
+                    foreach (Control c in win.Controls)
+                    {
+                        if (!c.Visible || c.Width <= 0 || c.Height <= 0) continue;
+                        if (c.Left < -2 || c.Top < -2 || c.Right > win.ClientSize.Width + 2
+                            || c.Bottom > win.ClientSize.Height + 2) bad++;
+                    }
+                    return bad;
+                };
+                Action<Form, Form, Form, Form> only = delegate(Form a, Form b, Form c, Form show)
+                {
+                    a.Visible = (show == a); b.Visible = (show == b); c.Visible = (show == c);
+                    if (show != null) show.Activate();
+                };
+                using (var bg = new Form())
+                {
+                    bg.FormBorderStyle = FormBorderStyle.None;
+                    bg.StartPosition = FormStartPosition.Manual;
+                    bg.Location = new Point(30, 30);
+                    bg.Size = new Size(1280, 900);
+                    bg.BackColor = Color.Magenta;
+                    bg.Show();
+                    Application.DoEvents();
+
+                    var mf = new MainForm();
+                    mf.StartPosition = FormStartPosition.Manual;
+                    mf.Location = new Point(60, 60); mf.Size = new Size(760, 600); mf.TopMost = true;
+                    var lanes = new System.Collections.Generic.List<CalibLane>
+                    {
+                        new CalibLane { DeviceId = "a", Display = "OF24Q (NVIDIA High Definition Audio)", CurrentDelayMs = 24 },
+                        new CalibLane { DeviceId = "b", Display = "扬声器 (2- Xiaomi Speaker-3178)", CurrentDelayMs = 0 }
+                    };
+                    var cf = new LatencyCalibrationForm(lanes, 5, delegate { });
+                    cf.StartPosition = FormStartPosition.Manual;
+                    cf.Location = new Point(280, 120); cf.TopMost = true;
+                    var chans = new System.Collections.Generic.List<KeyValuePair<string, string>>
+                    {
+                        new KeyValuePair<string, string>("L", "左"), new KeyValuePair<string, string>("R", "右")
+                    };
+                    var dlg = new AddOutputDialog(new[] { "扬声器 A", "扬声器 B" }, new[] { "id-a", "id-b" },
+                        new System.Collections.Generic.HashSet<string>(), 0, chans, "L");
+                    dlg.StartPosition = FormStartPosition.Manual;
+                    dlg.Location = new Point(500, 300); dlg.TopMost = true;
+                    mf.Show(); cf.Show(); dlg.Show();
+                    for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    Console.Out.WriteLine("WINCHECK opened main=" + mf.Visible + " calib=" + cf.Visible + " add=" + dlg.Visible);
+
+                    Action<Form, string, Size[]> resizeTest = delegate(Form win, string tag, Size[] sizes)
+                    {
+                        only(mf, cf, dlg, win);
+                        for (int i = 0; i < 14; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                        foreach (var sz in sizes) { win.Size = sz; Application.DoEvents(); }
+                        for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                        int m;
+                        using (var b = snapW(win, tag, true)) m = magW(b);
+                        int bad = outOfBounds(win);
+                        Console.Out.WriteLine("WINCHECK-RESIZE " + tag + " size=" + win.Size
+                            + " magenta=" + m + " oob=" + bad
+                            + " verdict=" + (m == 0 && bad == 0 ? "OK" : "FAIL<<<"));
+                    };
+                    resizeTest(mf, "main", new[] { new Size(760, 600), new Size(420, 330), new Size(300, 260),
+                        new Size(900, 700), new Size(520, 400), new Size(760, 600) });
+                    resizeTest(cf, "calib", new[] { new Size(500, 500), new Size(320, 260), new Size(700, 520),
+                        new Size(380, 330), new Size(560, 460), new Size(500, 500) });
+                    resizeTest(dlg, "add", new[] { new Size(420, 360), new Size(300, 250), new Size(620, 440),
+                        new Size(360, 300), new Size(480, 380), new Size(420, 360) });
+
+                    // 快速切换: 每轮三窗轮流显示, 只 DoEvents 不 sleep, 抓当前窗的透明/布局
+                    int switchBad = 0;
+                    Form[] all = { mf, cf, dlg };
+                    string[] names = { "main", "calib", "add" };
+                    for (int round = 0; round < 3; round++)
+                    {
+                        for (int k = 0; k < all.Length; k++)
+                        {
+                            only(mf, cf, dlg, all[k]);
+                            // 显隐后给 DWM 1~2 帧呈递窗口 (真 Alt-Tab 也有这一帧), 再抓稳态
+                            for (int q = 0; q < 3; q++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
+                            int m;
+                            using (var b = snapW(all[k], "switch-" + round + "-" + names[k], true)) m = magW(b);
+                            int bad = outOfBounds(all[k]);
+                            if (m != 0 || bad != 0) switchBad++;
+                            Console.Out.WriteLine("WINCHECK-SWITCH r" + round + " " + names[k]
+                                + " magenta=" + m + " oob=" + bad);
+                        }
+                    }
+                    Console.Out.WriteLine("WINCHECK-SWITCH verdict=" + (switchBad == 0 ? "OK" : "FAIL<<<"));
+                    mf.Close(); cf.Close(); dlg.Close();
+                }
+                Environment.Exit(0);
+                return;
+            }
+
             // 圆角锯齿检查: 按控件真实位置抓左上角, 打印像素灰度矩阵 + 存 16x 放大图
             // 批101: 收进托盘 —— 标题栏新增 btnTray + 关闭键×改成收托盘(分流继续)。
             // 验证: 按钮存在/顺序(托盘在日志左边)/点击后窗口隐藏但进程仍在/托盘图标仍 Visible;

@@ -51,8 +51,15 @@ namespace StereoSplitter
 
         void RestoreFromTray()
         {
-            if (!Visible) Show();
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            // 批157: Hide()/Show() 不改 WindowState, 走不到批152 的最小化恢复强刷分支;
+            // 合成位常开时恢复帧只有子控件重画, 父窗背景漏画 → 窗口部分透明。
+            // 隐藏态托盘恢复在这里补一次; 最小化态恢复由 ClampRestoredBounds 从 Min 分支补,
+            // 不重复。窗口本来就可见 (第二实例激活) 时也不补, 避免无谓重绘。
+            bool wasHidden = !Visible;
+            bool wasMinimized = WindowState == FormWindowState.Minimized;
+            if (wasHidden) Show();
+            if (wasMinimized) WindowState = FormWindowState.Normal;
+            else if (wasHidden) ForceRestoreRepaint();
 
             IntPtr h = Handle;
             ShowWindow(h, SW_RESTORE);

@@ -62,6 +62,7 @@ namespace StereoSplitter
         System.Windows.Forms.Timer refreshKickTimer;   // 刷新: 等图标转完一圈再开始同步枚举
         System.Windows.Forms.Timer runNoteTimer;       // 运行期事件插播状态字的保留时长 (到点回"运行中")
         System.Windows.Forms.Timer runWaterTimer;      // 批156f: 运行中状态字交替 (水位数值/判定词)
+        System.Windows.Forms.Timer repaintKickTimer;   // 批157: 快速缩放/显隐后的整窗补刷 debounce
         int waterShowPhase;                            // 两拍相位: 0=数值 1=判定词 (无水位读数时显示「运行中」)
         List<long> lastWaterUnder;                     // 批156i: 上一拍各路欠载累计计数 (判定用增量)
         /// <summary>
@@ -934,6 +935,16 @@ namespace StereoSplitter
             runWaterTimer = new System.Windows.Forms.Timer { Interval = 5000 };
             runWaterTimer.Tick += (s, e) => AdvanceWaterCaption();
 
+            // 批157: 连续缩放/显隐后合成位常开的主窗会漏画一小块父窗背景 (标题栏一条或
+            // 整片空白透出后面的程序)。停手 90ms 后补刷一次整窗, 既覆盖突发几何变化,
+            // 又不会在每一帧缩放里反复摘挂合成位。
+            repaintKickTimer = new System.Windows.Forms.Timer { Interval = 90 };
+            repaintKickTimer.Tick += (s, e) =>
+            {
+                repaintKickTimer.Stop();
+                ForceRestoreRepaint();
+            };
+
             // ini 写盘 debounce (SaveSettings 同步字典后排队, 300ms 无新变更才落盘)
             saveDebounce = new System.Windows.Forms.Timer { Interval = 300 };
             saveDebounce.Tick += (s, e) =>
@@ -1424,6 +1435,20 @@ namespace StereoSplitter
             ClampRestoredBounds();
             LayoutCaption();
             SyncCaptionState();
+            KickRepaint();   // 批157: 连续缩放停手后补一帧整窗背景
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible) ForceRestoreRepaint();   // 批157: 显隐切换当帧补背景, 不等 debounce
+        }
+
+        void KickRepaint()
+        {
+            if (repaintKickTimer == null) return;
+            repaintKickTimer.Stop();
+            repaintKickTimer.Start();
         }
 
         /// <summary>
@@ -1440,30 +1465,18 @@ namespace StereoSplitter
             {
                 if (lastWindowState != FormWindowState.Normal && !normalBounds.IsEmpty)
                 {
-                    // 恢复瞬间: 只在从**最小化**来时开观察窗 (最大化还原走下面的下一轮路径)。
+                    // 恢复瞬间: 批157 —— 最小化/最大化还原都开观察窗拦系统补算的 +16px。
+                    // 最大化还原原来只走下面的 BeginInvoke 下一轮改回, 但 1511 行那句
+                    // "连续记录 normalBounds" 会把补算的 +16 跳当成新基准记下来, 下一轮
+                    // 还原的 target 就带上了它 —— 探针实测每轮 max/restore 尺寸 +16 累积
+                    // (868→884→900)。统一开观察窗, 在 WM_WINDOWPOSCHANGING 落地前拦掉。
                     bool fromMin = lastWindowState == FormWindowState.Minimized;
-                    watchRestoreTicks = fromMin ? Environment.TickCount : -1;
+                    watchRestoreTicks = Environment.TickCount;
                     // 批152: 常开 WS_EX_COMPOSITED 时恢复那一帧只有子控件重画, 父窗口/容器
                     // 背景的 WM_PAINT 没来 → 窗口空白处透出后面的程序。排队强刷整窗一次。
                     if (fromMin)
                     {
-                        restoreRepaints++;
-                        BeginInvoke((Action)(() =>
-                        {
-                            try
-                            {
-                                if (IsDisposed || WindowState != FormWindowState.Normal) return;
-                                // 批152: 合成位常开时恢复帧只合成子控件、父窗背景 WM_PAINT
-                                // 被 DWM 跳过。短暂摘掉合成位, 让窗口走普通逐 HWND 绘制补一次
-                                // 整窗背景, 再挂回去 (批134 "动态改不生效" 指的是缩放防闪,
-                                // 这里只用一次强刷, 不依赖它持续生效)。
-                                ResizeFlickerGuard.SetComposited(Handle, false);
-                                RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero,
-                                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-                                ResizeFlickerGuard.SetComposited(Handle, true);
-                            }
-                            catch { }
-                        }));
+                        ForceRestoreRepaint();
                     }
                     Size target = normalBounds.Size;
                     if (Bounds.Size != target)
@@ -1499,13 +1512,39 @@ namespace StereoSplitter
                 {
                     watchRestoreTicks = -1;   // 观察窗超时关闭: 之后用户手动改尺寸不再受干预
                 }
-                normalBounds = Bounds;      // 连续记录: 用户拖动边缘时这里一直在更新
+                // 连续记录: 用户拖动边缘时这里一直在更新。但还原观察窗内系统还会补一次
+                // +16px 的边框尺寸, 那一跳不是用户意图, 记下来就成了下一轮还原的错误基准
+                // (批157 尺寸漂移的根因)。观察窗内交给 WM_WINDOWPOSCHANGING 拦 + 下面
+                // BeginInvoke 改回, 这里不记。
+                if (watchRestoreTicks < 0) normalBounds = Bounds;
             }
             else
             {
                 watchRestoreTicks = -1;     // 离开正常态: 观察窗关闭
             }
             lastWindowState = st;
+        }
+
+        /// <summary>
+        /// 恢复显示后的整窗补刷 (批152 最小化恢复 / 批157 托盘恢复共用)。
+        /// 合成位常开时恢复帧只合成子控件、父窗背景的 WM_PAINT 被 DWM 跳过, 窗口空白处
+        /// 就会透出后面的程序。短暂摘掉合成位走一次普通逐 HWND 绘制, 再挂回去 ——
+        /// 批134 "动态改不生效" 指的是缩放防闪, 这里只用一次强刷, 不依赖它持续生效。
+        /// </summary>
+        internal void ForceRestoreRepaint()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            if (repaintKickTimer != null) repaintKickTimer.Stop();   // 立即补过了, 不再排队重复的一帧
+            restoreRepaints++;
+            BeginInvoke((Action)(() =>
+            {
+                try
+                {
+                    if (IsDisposed || WindowState != FormWindowState.Normal) return;
+                    ResizeFlickerGuard.ForceFullRepaint(Handle);
+                }
+                catch { }
+            }));
         }
 
         /// <summary>最大化/还原键的字形与可访问名跟着窗口状态走; 顺带更新圆角偏好。</summary>
@@ -3125,6 +3164,7 @@ namespace StereoSplitter
             DisposeTimer(ref refreshKickTimer);    // 刷新动画的延迟启动
             DisposeTimer(ref runNoteTimer);        // 运行期事件插播状态字的保留时长
             DisposeTimer(ref runWaterTimer);       // 批156l: 状态字水位轮番 (补漏, 与 runNoteTimer 同批)
+            DisposeTimer(ref repaintKickTimer);    // 批157: 快速缩放/显隐补刷
 
             // 标题栏图标: 由窗体图标缩放生成的一份副本 (Icon 每 new 一次都要自己释放)
             if (titleBarIcon != null)
