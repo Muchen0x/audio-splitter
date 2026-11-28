@@ -2623,6 +2623,11 @@ namespace StereoSplitter
                         Console.Out.WriteLine("ANIM refresh diff=" + ZoneDiff(r1, r2) + " (>0=意外在动, 应≈0)");
                     }
 
+                    // 规格行实拍/插播桥的前提是 Running: 上面为测 Idle 呼吸已切回 Ready,
+                    // 不切回来 running=false → Log 里的插播桥整段空转 (批156l 新断言会误报)。
+                    setState.Invoke(sf2, new object[] { AppState.Running });
+                    for (int k = 0; k < 20; k++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
+
                     // 规格行实拍 (运行中): 状态字替换声道标注后的样子
                     // DrawToBitmap 在高 DPI 下会把内容按 DPI 比例画进同样大小的位图 (偏移随之放大),
                     // 所以整窗落盘、由外部按像素找红字裁剪, 不在探针里猜偏移
@@ -2659,6 +2664,24 @@ namespace StereoSplitter
                                 + " holdTimer=" + (noteT != null && noteT.Enabled)
                                 + " rect=" + lblM.Left + "," + lblM.Top + "x" + lblM.Width + "x" + lblM.Height);
                         }
+                        // 批156l: 周期性水位行**不再插播** (水位间隔不得影响标注轮番),
+                        // 事件行 (缓冲水位已恢复) 仍插播 —— 钉住两者的分野。
+                        {
+                            // 先回权威态清掉上一条事件插播的计时器, 确保下面测的是"周期行没有插播"
+                            // 而不是"周期行没能把还在计时的插播顶掉"(后者本来就允许)。
+                            setState.Invoke(sf2, new object[] { AppState.Running });
+                            Application.DoEvents();
+                            string before = lblM.Text;
+                            logM.Invoke(sf2, new object[] { fakes[0] });   // "缓冲水位 调节…" 周期行
+                            Application.DoEvents();
+                            bool periodicQuiet = lblM.Text == before && !(noteT != null && noteT.Enabled);
+                            logM.Invoke(sf2, new object[] { fakes[2] });   // "缓冲水位已恢复" 事件行
+                            Application.DoEvents();
+                            bool eventNote = lblM.Text.Contains("水位已恢复") && noteT != null && noteT.Enabled;
+                            Console.Out.WriteLine("MIRROR-156L periodicQuiet=" + periodicQuiet
+                                + " eventNote=" + eventNote
+                                + " verdict=" + ((periodicQuiet && eventNote) ? "OK" : "FAIL<<<"));
+                        }
                         // 迁移接管: 状态一变, 插播计时器必须停, 文案回到权威版
                         setState.Invoke(sf2, new object[] { AppState.Stopping });
                         Application.DoEvents();
@@ -2667,7 +2690,7 @@ namespace StereoSplitter
                         Application.DoEvents();
 
                         // 插播态整窗实拍 (先回 Running, 再播一条事件让状态字停在插播文案上)
-                        logM.Invoke(sf2, new object[] { fakes[0] });
+                        logM.Invoke(sf2, new object[] { fakes[2] });
                         for (int k = 0; k < 8; k++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
                         using (var full2 = new Bitmap(sf2.Width, sf2.Height))
                         {
@@ -4369,11 +4392,41 @@ namespace StereoSplitter
                     // 批156h: 5s 一跳 + 判定滞后说明 (低通平滑水位, 非实时)
                     && runTip2.Contains("5 秒") && runTip2.Contains("滞后")
                     // 批156j: 有水位不显示「运行中」, 读不到水位才兜底显示
-                    && runTip2.Contains("读不到水位");
+                    && runTip2.Contains("读不到水位")
+                    // 批156l: 轮番不受水位间隔影响
+                    && runTip2.Contains("不受");
+                // 批156l NUDWATER: 水位间隔只管日志计时器 —— 改 nudWaterInterval 全程,
+                // runWaterTimer (轮番, 固定 5s) 的间隔与启停必须纹丝不动 (Ready 态不跑)。
+                var nudWI = Field(mf, "nudWaterInterval") as System.Windows.Forms.NumericUpDown;
+                bool nudOk = waterTimer156 != null && nudWI != null;
+                if (nudOk)
+                {
+                    decimal oldWI = nudWI.Value;
+                    foreach (decimal v in new decimal[] { 0, 1, 5, 99, oldWI })
+                    {
+                        nudWI.Value = v;
+                        Application.DoEvents();
+                        if (waterTimer156.Interval != 5000 || waterTimer156.Enabled) { nudOk = false; break; }
+                    }
+                    nudWI.Value = oldWI;
+                    Application.DoEvents();
+                }
+                // 批156l 源码守卫 (运行态需要真引擎读数, 探针没有可注入的假引擎):
+                // ① 状态变化回 Running 必须立即推进一拍, 不得驻留 5 秒「运行中」;
+                // ② 周期水位行必须直接 return, 不进 ShowRunStateNote。
+                string mainSrcPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "..", "..", "..", "src", "UI", "MainForm.cs"));
+                string mainSrc = System.IO.File.Exists(mainSrcPath)
+                    ? System.IO.File.ReadAllText(mainSrcPath).Replace("\r\n", "\n") : "";
+                bool srcOk = !System.IO.File.Exists(mainSrcPath)
+                    || (mainSrc.Contains("if (s == AppState.Running) AdvanceWaterCaption();")
+                        && mainSrc.Contains("批156l: 周期性水位行")
+                        && mainSrc.Contains("            else return;\n            ShowRunStateNote(txt, c);"));
                 Console.Out.WriteLine("RUNWATER vHealth=" + vHealth + " vLow=" + vLow
                     + " vStack=" + vStack + " vUnder=" + vUnder + " itemOk=" + itemOk
-                    + " timerOk=" + timerOk + " altTipOk=" + altTipOk
-                    + " verdict=" + ((vHealth && vLow && vStack && vUnder && itemOk && timerOk && altTipOk)
+                    + " timerOk=" + timerOk + " altTipOk=" + altTipOk + " nudOk=" + nudOk
+                    + " srcOk=" + srcOk
+                    + " verdict=" + ((vHealth && vLow && vStack && vUnder && itemOk && timerOk && altTipOk && nudOk && srcOk)
                         ? "OK" : "FAIL<<<"));
 
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大

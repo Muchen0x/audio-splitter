@@ -143,15 +143,16 @@ namespace StereoSplitter
             "分流运行中这一行会被运行状态字暂时替换，停止后原样回来。";
 
         /// <summary>
-        /// 运行状态字的提示文案 (批154/156j)。讲两拍交替 (逐设备水位数值 ↔ 逐设备判定词)
-        /// 与事件插播; 读不到水位才显示「运行中」。判定词的判据指路到「水位 N 秒」的
-        /// 提示框, 这里不重复; 日志里的水位行与此互不相连。
+        /// 运行状态字的提示文案 (批154/156l)。轮番 (逐设备水位数值 ↔ 逐设备判定词) 每
+        /// 5 秒一跳, **不受「水位 N 秒」间隔影响** (间隔只管往日志写水位行, 日志里的
+        /// 周期水位行也不再插播到这里); 「运行中」只在读不到水位 (无输出设备) 或状态
+        /// 变化 (启动/停止/事件插播) 时出现。判定词的判据指路到「水位 N 秒」的提示框。
         /// </summary>
         internal const string RunStateTipText =
-            "运行状态字：运行中每 5 秒在 逐设备水位数值（如 水位 [1] 79/80ms [0] 80/80ms）与 逐设备判定词（如 [1] 健康(99%)）之间交替显示。\n" +
+            "运行状态字：运行中每 5 秒在 逐设备水位数值（如 水位 [1] 79/80ms [0] 80/80ms）与 逐设备判定词（如 [1] 健康(99%)）之间交替显示，不受「水位 N 秒」间隔影响。\n" +
             "判定基于 2.1 秒低通后的平滑水位，不是实时值（滞后约 2 秒）；判定词档口与 % 对齐：" +
             "< 60% 偏低 / 60%–140% 健康 / > 140% 堆积；欠载 = 距上次读数有新增欠载（欠载计数是累计值，只看增量）。\n" +
-            "读不到水位（无输出设备）时显示「运行中」。日志里的水位行与此互不相连。运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到交替显示。";
+            "「运行中」只在读不到水位（无输出设备）或状态变化（启动/停止/事件插播）时显示；日志里的水位行与此互不相连，也不再插播到这里。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -1934,17 +1935,22 @@ namespace StereoSplitter
                 if (runWaterTimer != null) runWaterTimer.Stop();   // 非运行态, 交替退场
                 return;
             }
-            // 批156f: 交替只在 Running 跑; 从别的状态/插播回收回到权威文案时相位归零
+            // 批156f: 交替只在 Running 跑。批156l: 相位预置 1 —— 下一拍 (0+1)%2=0
+            // 落**数值拍**, 轮番从数值开始; 权威文案落盘后再立即推进 (见函数末尾)。
             if (runWaterTimer != null)
             {
                 runWaterTimer.Stop();
-                if (s == AppState.Running) { waterShowPhase = 0; runWaterTimer.Start(); }
+                if (s == AppState.Running) { waterShowPhase = 1; runWaterTimer.Start(); }
             }
             lblRunState.Text = txt;
             lblRunState.ForeColor = c;
             if (flwSpecChannels != null && flwSpecChannels.Visible) flwSpecChannels.Visible = false;
             if (!lblRunState.Visible) lblRunState.Visible = true;
             PlaceRunStateLabel();   // 与声道标注同一个居中规则: 换的只是内容, 位置语言不变
+            // 批156l: 状态变化 (启动/插播回收) 回到 Running 时**立即推进一拍** ——
+            // 有水位读数马上切数值拍, 读不到才落「运行中」兜底, 不再驻留 5 秒红字
+            // (用户要求"轮番时不显示运行状态")。插播回收时 runNoteTimer 已停, 让位检查放行。
+            if (s == AppState.Running) AdvanceWaterCaption();
         }
 
         /// <summary>状态字落位: 交给 <see cref="RunNoteLabel.PlaceIn"/> —— 放得下按文字宽
@@ -2089,9 +2095,8 @@ namespace StereoSplitter
         /// <summary>
         /// 日志 → 状态字的插播桥 (在 <see cref="Log"/> 里对 <c>[状态]</c> 条目调用)。
         /// 状态机迁移的那六条不插 —— UpdateRunStateLabel 是它们的唯一入口, 这里再插一遍
-        /// 只会跟权威文案打架; 只补**运行期事件**: 捕获源静默/恢复、水位恢复、周期水位。
-        /// 缓冲水位的全文有一百多字符 (调节/瞬时/校正/最低/欠载/电平/时序), 状态字只有
-        /// 一格文字宽, 挑最有用的调节与最低两组, 其余留给日志框。
+        /// 只会跟权威文案打架; 只补**运行期事件**: 捕获源静默/恢复、水位恢复。周期水位行
+        /// (批156l) 不插播 —— 它有独立的水位间隔, 不能去打断状态字自己的 5 秒轮番。
         /// </summary>
         void MirrorRunStateEvent(string body)
         {
@@ -2111,49 +2116,12 @@ namespace StereoSplitter
                 // "缓冲水位已恢复: 62ms / 目标 120ms" → "水位已恢复 62ms"
                 txt = "水位已恢复 " + FirstMs(body); c = RunNoteInfo;
             }
-            else if (body.StartsWith("缓冲水位 "))
-            {
-                txt = "水位 " + BriefWater(body.Substring(5)); c = RunNoteInfo;
-            }
+            // 批156l: 周期性水位行 ("缓冲水位 调节…") **不再插播** —— waterTimer 每 N 秒
+            // 写一条, 间隔小时会把规格行状态字的数值↔判定词轮番打得七零八落 (用户要求
+            // "水位间隔不要影响标注那里的水位")。水位数值/判定轮番走自己的 5 秒拍,
+            // 与水位间隔彻底无关; 状态字只认事件性变化 (上面"已恢复"/捕获源静默等)。
             else return;
             ShowRunStateNote(txt, c);
-        }
-
-        /// <summary>缓冲水位单行简版: 双输出取「调节 L/R」「最低 L/R」两组; 多输出
-        /// (设备编号格式) 每台都列出 调节/最低 —— 用户要求"全显示, 放不下靠滚动",
-        /// 不再把第三台往后的折成 "+N台"。欠载时补一笔。解析失败退回截断 ——
-        /// 日志里永远有全文。</summary>
-        static string BriefWater(string body)
-        {
-            try
-            {
-                var ms = System.Text.RegularExpressions.Regex.Matches(body, @"[LR]=(\d+)ms");
-                if (ms.Count >= 6)   // 双输出顺序: 调节(0,1) 瞬时(2,3) 最低(4,5)
-                {
-                    string s = "调节 " + ms[0].Groups[1].Value + "/" + ms[1].Groups[1].Value + "ms"
-                             + " 最低 " + ms[4].Groups[1].Value + "/" + ms[5].Groups[1].Value + "ms";
-                    // 欠载计数为 0 时不显示 (引擎哪怕没欠过载也会带 "欠载 L=0 R=0" 字段)
-                    var u = System.Text.RegularExpressions.Regex.Match(body, @"欠载 L=(\d+) R=(\d+)");
-                    if (u.Success && (u.Groups[1].Value != "0" || u.Groups[2].Value != "0"))
-                        s += " 欠载" + u.Groups[1].Value + "/" + u.Groups[2].Value;
-                    return s;
-                }
-                // 多输出: "[4] 66/29ms +496ppm 电平0.6% | [5] …" → 每台都列 调节/最低,
-                // 超宽交给 RunNoteLabel 跑马灯 (不折台数)
-                var dv = System.Text.RegularExpressions.Regex.Matches(body, @"(\S+) (\d+)/(\d+)ms");
-                if (dv.Count >= 1)
-                {
-                    var parts = new string[dv.Count];
-                    for (int i = 0; i < dv.Count; i++)
-                        parts[i] = dv[i].Groups[1].Value + " " + dv[i].Groups[2].Value
-                                 + "/" + dv[i].Groups[3].Value + "ms";
-                    return string.Join(" ", parts);
-                }
-                if (ms.Count >= 2)
-                    return "调节 " + ms[0].Groups[1].Value + "/" + ms[1].Groups[1].Value + "ms";
-            }
-            catch { }
-            return body.Length > 30 ? body.Substring(0, 30) + "…" : body;
         }
 
         /// <summary>取字符串里第一个 "Nms"。</summary>
@@ -3156,6 +3124,7 @@ namespace StereoSplitter
             DisposeTimer(ref sinkRetryTimer);      // R-10 补
             DisposeTimer(ref refreshKickTimer);    // 刷新动画的延迟启动
             DisposeTimer(ref runNoteTimer);        // 运行期事件插播状态字的保留时长
+            DisposeTimer(ref runWaterTimer);       // 批156l: 状态字水位轮番 (补漏, 与 runNoteTimer 同批)
 
             // 标题栏图标: 由窗体图标缩放生成的一份副本 (Icon 每 new 一次都要自己释放)
             if (titleBarIcon != null)
