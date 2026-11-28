@@ -131,19 +131,23 @@ namespace StereoSplitter
         SettingsFlyout settingsFlyout;     // 打开中的"更多"弹层 (null = 未打开)
         ToolTip tipTop;                    // 顶部控件提示 (需要随状态刷新设置按钮的文案)
         /// <summary>
-        /// 规格行标注的提示文案 (批154)。只解释标注本身 —— 声道名与输出路数角标。
-        /// 未分流时标注在场, 那时没有水位可讲, 所以这里不掺任何水位/分流描述。
+        /// 规格行标注的提示文案 (批154/156d)。**显示什么就说明什么** (用户要求): 逐条讲
+        /// 画面上实际画的东西 —— 声道名、蓝/灰颜色、右上角数字, 以及运行中被状态字替换。
         /// </summary>
         internal const string SpecBadgeTipText =
-            "当前规格下各逻辑声道的输出路数: 声道名旁的蓝色数字 = 该声道接了几路输出, 灰色 = 还没接。";
+            "声道标注：显示当前声道规格下的每个逻辑声道（左/右/…）。\n" +
+            "蓝色 = 已有输出卡片接到它，右上角的数字 = 接到它的输出路数；灰色 = 还没有输出接到。\n" +
+            "分流运行中这一行会被运行状态字暂时替换，停止后原样回来。";
 
         /// <summary>
-        /// 运行状态字的提示文案 (批154)。分流后这一行替换标注、显示状态与缓冲水位,
-        /// 提示只解释水位监控这一功能本身 (定时写日志的间隔、0=关闭), 不掺标注的角标说明。
+        /// 运行状态字的提示文案 (批154/156d)。只讲这一行实际显示的东西 —— 状态词与事件
+        /// 插播; 水位只指路 (数值与好坏判断在「水位 N 秒」的提示框里讲, 用户要求"水位要
+        /// 说明怎么看")。
         /// </summary>
         internal const string RunStateTipText =
-            "这一行分流后显示运行状态与缓冲水位。\n" +
-            "缓冲水位由日志标题行的「水位 N 秒」监控定时写入日志（0 = 关闭监控）; 这里只显示简版, 完整数值见日志。";
+            "运行状态字：显示当前状态（启动中… / 运行中 / 正在停止… / 启动失败（见日志））。\n" +
+            "运行期事件（捕获源静默/恢复等）也会在这里插播几秒，然后回到「运行中」。\n" +
+            "缓冲水位由日志标题行的「水位 N 秒」定时写入日志，水位怎么看见那个框的提示框。";
         Infrastructure.SessionLog sessionLog;
         SplitContainer splitContainer;
         LogTextBox txtLog;               // 日志正文 (原生控件, 圆角框与自绘滚动条由外壳画)
@@ -678,10 +682,10 @@ namespace StereoSplitter
             // 「清除日志」按钮由 AlignLogHeaderRow() 跟着壳高走, 三者自然等高。
             nudWaterShell.FixedHeight = OutputCardControl.RowControlHeight;
 
-            // 「日志」标题加大一号 (用户要求); 批156c: 再放大 1.5 倍 (11F → 16.5F, 用户要求
-            // 「日志字样放大1.5倍」)。位置由 AlignLogHeaderRow() 摆 (左缘与内容框对齐,
-            // 在标题行内垂直居中), 这里的 Location 只是初始占位。
-            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 16.5F) };
+            // 「日志」标题加大一号 (用户要求); 批156c 放大 1.5 倍 (11F→16.5F), 批156d:
+            // 用户要求再缩到原来的 0.9 → 14.85F。位置由 AlignLogHeaderRow() 摆 (左缘与
+            // 内容框对齐, 在标题行内垂直居中), 这里的 Location 只是初始占位。
+            lblLogTitle = new Label { Text = "日志", Location = new Point(15, 8), AutoSize = true, Font = new Font("Microsoft YaHei UI", 14.85F) };
             // 「清除日志」: 原先用系统 Button (系统灰边 + 系统圆角), 与旁边的下拉/添加设备
             // 并排时框色明显不是一套; 换成自绘描边按钮, 同一套浅灰框 (与输出卡片一致)。
             btnClearLog = new RoundButton
@@ -762,7 +766,14 @@ namespace StereoSplitter
             tipTop.SetToolTip(btnMuteMaster, "点击静音 / 取消静音（总静音，作用在采样层，不写设备端点）。\n音量拖到 0 会自动静音，拖回去自动恢复。\n运行中可调。");
             tipTop.SetToolTip(btnLog, LogTip());   // 文案随状态换 (显示中/已收起), SetLogPanelVisible 里同步
             tipTop.SetToolTip(btnTray, "收进托盘（分流继续，双击托盘图标或右键菜单恢复）");
-            tipTop.SetToolTip(nudWaterInterval, "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n随时可改，回车提交。");
+            // 批156d: 水位提示框讲"怎么看" (用户要求) —— 数值含义 + 好坏判断, 与日志里
+            // BufferStatus 的字段 (调节/瞬时/欠载/校正) 对得上。
+            tipTop.SetToolTip(nudWaterInterval,
+                "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n" +
+                "水位 = 输出端缓冲里还没播完的音频时长，运行中每隔 N 秒写一条进日志。\n" +
+                "怎么看：平稳或小幅波动 = 正常；持续上涨 = 消费跟不上（延迟越积越多）；" +
+                "跌到 0 / 日志出现「欠载」= 缓冲断粮（会卡顿、爆音）。\n" +
+                "刚启动先涨到目标水位再走平是正常的；目标水位由「更多」里的缓冲档位决定。");
             // 批156c: 三枚筛选徽章各挂各的提示框 (用户要求), 讲清数字含义 + 点击行为。
             tipTop.SetToolTip(btnFilterError, "错误日志条数。点击只显示错误行（红色），再点已选中恢复全部；与另两枚互斥。");
             tipTop.SetToolTip(btnFilterWarning, "警告日志条数。点击只显示警告行，再点已选中恢复全部；与另两枚互斥。");

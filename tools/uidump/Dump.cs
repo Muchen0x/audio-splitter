@@ -128,22 +128,23 @@ namespace StereoSplitter
                         + " verdict=" + (mainTip is RoundedToolTip && flyTip is RoundedToolTip
                             ? "OK" : "FAIL<<<"));
 
-                    // 批154: 标注与状态字各挂各的提示 —— 标注只讲角标 (未分流时在场, 不掺水位),
-                    // 状态字只讲水位监控 (分流后在场, 不掺角标)。两份文案不得相同、不得串味。
+                    // 批154: 标注与状态字各挂各的提示, 不得串味。批156d: 文案改成"显示什么
+                    // 就说明什么" —— 标注逐条讲声道名/蓝灰颜色/右上角数字 (只指路到状态字,
+                    // 不掺水位监控); 状态字讲状态词与事件插播, 水位只指路到「水位 N 秒」。
                     ToolTip topTip = mainTip as ToolTip;
                     Control badge = Field(mf, "flwSpecChannels") as Control;
                     Control runState = Field(mf, "lblRunState") as Control;
                     string badgeTip = topTip != null && badge != null ? topTip.GetToolTip(badge) : "";
                     string stateTip = topTip != null && runState != null ? topTip.GetToolTip(runState) : "";
-                    // 标注: 有声道/角标, 无水位/分流/监控
+                    // 标注: 讲声道名/颜色/数字/被状态字替换, 不掺水位监控
                     bool badgeOk = !string.IsNullOrEmpty(badgeTip)
-                        && badgeTip.Contains("声道") && badgeTip.Contains("蓝色数字")
-                        && !badgeTip.Contains("水位") && !badgeTip.Contains("分流")
-                        && !badgeTip.Contains("监控");
-                    // 状态字: 有水位监控/日志/间隔, 无角标/声道名
+                        && badgeTip.Contains("声道") && badgeTip.Contains("数字")
+                        && badgeTip.Contains("灰色") && badgeTip.Contains("状态字")
+                        && !badgeTip.Contains("水位") && !badgeTip.Contains("监控");
+                    // 状态字: 讲状态词/事件插播, 水位只指路 (怎么看在水位框的提示框里), 无角标
                     bool stateOk = !string.IsNullOrEmpty(stateTip)
-                        && stateTip.Contains("水位") && stateTip.Contains("监控")
-                        && stateTip.Contains("日志") && stateTip.Contains("关闭")
+                        && stateTip.Contains("运行状态字") && stateTip.Contains("插播")
+                        && stateTip.Contains("水位")
                         && !stateTip.Contains("角标") && !stateTip.Contains("蓝色数字");
                     bool tipOk = badgeOk && stateOk && badgeTip != stateTip;
                     Console.Out.WriteLine("SPEC-TIP badge='" + badgeTip + "' state='" + stateTip
@@ -4254,15 +4255,29 @@ namespace StereoSplitter
                     + "' hint='ⓘ" + (bHint != null ? bHint.Count.ToString() : "?")
                     + "' posOk=" + badgePos + " verdict=" + ((badgeOk && badgePos) ? "OK" : "FAIL<<<"));
 
-                // (b2) LOG-TIP 批156c: 三枚徽章各挂提示框 + 「日志」标题放大 1.5 倍 (16.5F)
+                // (b2) LOG-TIP 批156c/156d: 三枚徽章各挂提示框 + 「日志」标题 16.5F×0.9=14.85F
+                // + 文案内容: 水位提示讲"怎么看", 标注提示逐条讲显示内容 (显示什么说明什么)
                 var tip156 = Field(mf, "tipTop") as ToolTip;
                 bool tipErr = tip156 != null && bErr != null && tip156.GetToolTip(bErr).Length > 0;
                 bool tipWarn = tip156 != null && bWarn != null && tip156.GetToolTip(bWarn).Length > 0;
                 bool tipHint = tip156 != null && bHint != null && tip156.GetToolTip(bHint).Length > 0;
-                bool bigTitle = title156 != null && title156.Font.Size >= 16.4f;   // 11F × 1.5 = 16.5F
+                bool bigTitle = title156 != null && Math.Abs(title156.Font.Size - 14.85f) < 0.2f;
+                var nudWater156 = Field(mf, "nudWaterInterval") as Control;
+                string waterTip156 = tip156 != null && nudWater156 != null ? tip156.GetToolTip(nudWater156) : "";
+                bool waterHow = waterTip156.Contains("怎么看") && waterTip156.Contains("上涨")
+                    && waterTip156.Contains("欠载");   // 水位怎么看好/坏 (用户要求)
+                var flwSpec156 = Field(mf, "flwSpecChannels") as Control;
+                string specTip156 = tip156 != null && flwSpec156 != null ? tip156.GetToolTip(flwSpec156) : "";
+                bool specOk = specTip156.Contains("数字") && specTip156.Contains("灰色")
+                    && specTip156.Contains("状态字");   // 显示什么说明什么 (名字/颜色/数字/被替换)
+                var runLbl156 = Field(mf, "lblRunState") as Control;
+                string runTip156 = tip156 != null && runLbl156 != null ? tip156.GetToolTip(runLbl156) : "";
+                bool runOk = runTip156.Contains("运行状态字") && runTip156.Contains("插播");
                 Console.Out.WriteLine("LOG-TIP err/warn/hint=" + tipErr + "/" + tipWarn + "/" + tipHint
-                    + " titleFont=" + (title156 != null ? title156.Font.Size.ToString("0.#") : "?") + "F"
-                    + " verdict=" + ((tipErr && tipWarn && tipHint && bigTitle) ? "OK" : "FAIL<<<"));
+                    + " titleFont=" + (title156 != null ? title156.Font.Size.ToString("0.##") : "?") + "F"
+                    + " waterHow=" + waterHow + " specOk=" + specOk + " runOk=" + runOk
+                    + " verdict=" + ((tipErr && tipWarn && tipHint && bigTitle && waterHow && specOk && runOk)
+                        ? "OK" : "FAIL<<<"));
 
                 // (c) LOG-FILTER: 互斥筛选 + 再点已选中恢复全部 + 选中态 (Selected 属性 + 语义色浅衬)
                 MethodInfo onClickMi = typeof(Control).GetMethod("OnClick",
