@@ -4294,6 +4294,17 @@ namespace StereoSplitter
                     && txtAll156.Contains("[提示] H") && txtAll156.Contains("[状态] S");
                 Console.Out.WriteLine("LOG-FILTER toggleOff=" + restored + " verdict=" + (restored ? "OK" : "FAIL<<<"));
 
+                // 批156b: 选中效果不波及外框 —— 壳描边恒浅灰 (LogBadgeShell 不再有 FrameColor
+                // 开关, 语义色只落段内) + 图标风格一致 —— 三枚矢量自绘 (LogBadgeButton 不再有
+                // Segoe UI Symbol 字形字段 IconFont)。
+                bool frameNeutral = typeof(LogBadgeShell).GetProperty("FrameColor",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) == null;
+                bool vectorIcons = typeof(LogBadgeButton).GetField("IconFont",
+                    BindingFlags.Static | BindingFlags.NonPublic) == null;
+                Console.Out.WriteLine("LOG-FILTER styleOk=" + (frameNeutral && vectorIcons)
+                    + " frameNeutral=" + frameNeutral + " vectorIcons=" + vectorIcons
+                    + " verdict=" + ((frameNeutral && vectorIcons) ? "OK" : "FAIL<<<"));
+
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
                 var clearBtn2 = Field(mf, "btnClearLog") as Control;
                 var title2 = Field(mf, "lblLogTitle") as Label;

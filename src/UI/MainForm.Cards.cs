@@ -631,17 +631,13 @@ namespace StereoSplitter
             RebuildLogView();
         }
 
-        /// <summary>批156: 徽章选中效果 —— 选中段的图标/数字翻语义色; 壳描边同步翻语义色,
-        /// 无筛选时回到统一浅灰 (用户要求「用一个框」后的选中效果)。</summary>
+        /// <summary>批156: 徽章选中效果 —— 选中段的图标/数字翻语义色。批156b: 选中效果
+        /// 不再波及壳描边 (用户要求), 外框恒为统一浅灰。</summary>
         void UpdateLogFilterBadges()
         {
             SetBadgeSelected(btnFilterError, LogTextBox.LogKind.Error);
             SetBadgeSelected(btnFilterWarning, LogTextBox.LogKind.Warning);
             SetBadgeSelected(btnFilterHint, LogTextBox.LogKind.Hint);
-            if (badgeShell != null)
-                badgeShell.FrameColor = activeFilter == null
-                    ? OutputCardControl.BorderColor
-                    : LogTextBox.ColorOf(activeFilter.Value);
         }
 
         void SetBadgeSelected(LogBadgeButton b, LogTextBox.LogKind kind)

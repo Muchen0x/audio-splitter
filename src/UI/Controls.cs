@@ -1373,15 +1373,18 @@ namespace StereoSplitter
 
     /// <summary>
     /// 批156: 日志筛选徽章段 —— 放进 <see cref="LogBadgeShell"/> 的单框三段之一 (用户要求
-    /// 「用一个框」: 一枚圆角壳包住三枚徽章, 段本身不再画框)。图标按**真实墨迹**包围盒
-    /// (GraphicsPath bounds, 不含字形留白) 等比缩进固定正方形盒子并居中 —— 三个字形
-    /// 视觉等大; 数字 11F 与图标相配。选中 = 图标/数字翻语义色; 悬停 = 极浅圆角衬。
+    /// 「用一个框」: 一枚圆角壳包住三枚徽章, 段本身不再画框)。批156b: 图标改**自绘矢量**
+    /// (同一支 Pen、统一线宽) —— Segoe UI Symbol 的 ⊗/⚠/ⓘ 字形线条粗细天然不一致
+    /// (用户要求风格一致); 选中 = 图标/数字翻语义色; 悬停 = 极浅圆角衬。
+    /// 数字 11F 与图标相配。段宽按内容收紧 (PreferredWidth)。
     /// </summary>
     class LogBadgeButton : Control
     {
-        static readonly Font IconFont = new Font("Segoe UI Symbol", 24F);          // 放大源字号, 绘制时缩进盒子
+        enum BadgeShape { Err, Warn, Info }
+
         static readonly Font NumFont = new Font("Microsoft YaHei UI", 11F);        // 与图标相配 (同「日志」标题字号)
         string glyph = "⊗";
+        BadgeShape shape = BadgeShape.Err;
         int count;
         bool selected, hot;
         Color selColor = Color.FromArgb(196, 43, 28);
@@ -1395,7 +1398,17 @@ namespace StereoSplitter
             Cursor = Cursors.Hand;
         }
 
-        internal string GlyphIcon { get { return glyph; } set { if (glyph != value) { glyph = value; Invalidate(); } } }
+        internal string GlyphIcon
+        {
+            get { return glyph; }
+            set
+            {
+                if (glyph == value) return;
+                glyph = value;
+                shape = value == "⚠" ? BadgeShape.Warn : value == "ⓘ" ? BadgeShape.Info : BadgeShape.Err;
+                Invalidate();
+            }
+        }
         internal int Count { get { return count; } set { if (count != value) { count = value; Invalidate(); } } }
         internal bool Selected { get { return selected; } set { if (selected != value) { selected = value; Invalidate(); } } }
         internal Color SelColor { get { return selColor; } set { if (selColor != value) { selColor = value; Invalidate(); } } }
@@ -1437,28 +1450,54 @@ namespace StereoSplitter
                 using (var path = UiDraw.RoundRect(new RectangleF(1, 1, Width - 2, Height - 2),
                     NoFocusSplitContainer.WindowRadiusPx))
                     using (var b = new SolidBrush(Color.FromArgb(14, 0, 0, 0))) g.FillPath(b, path);
-            // 图标: 按**真实墨迹**包围盒 (GraphicsPath bounds, 不含字形留白) 等比缩进固定
-            // 正方形盒子并居中 —— MeasureString 带留白, ⊗/ⓘ 圈形留白多、⚠ 几乎满框,
-            // 用墨迹包围盒三个图标才真正视觉等大 (用户要求)。
             LayoutContent(g, out float box, out float gap, out SizeF nsz, out float contentW);
             var sfC = new System.Drawing.StringFormat
             {
                 Alignment = System.Drawing.StringAlignment.Center,
                 LineAlignment = System.Drawing.StringAlignment.Center
             };
-            using (var gp = new System.Drawing.Drawing2D.GraphicsPath())
+            // 图标: 自绘矢量 (批156b) —— 三枚共用同一支 Pen (线宽统一 = 盒宽/8, 圆头圆
+            // 拐角), 外接尺寸都落在同一个 box 盒子里居中, 风格一致 (用户要求线条粗细等):
+            // 错误 = 圆 + 45° 叉; 警告 = 顶点朝上三角 + 叹号线/点; 提示 = 圆 + i (点+竖笔)。
+            float cx = (Width - contentW) / 2f + box / 2f, cy = Height / 2f;
+            float penW = Math.Max(1f, box / 8f);
+            float r = box / 2f - penW / 2f - 0.75f;   // 外距防描边裁切
+            using (var p = new Pen(iconCol, penW)
             {
-                float emSize = IconFont.Size * g.DpiY / 72f;   // AddString 的 em 尺寸按世界单位
-                gp.AddString(glyph, IconFont.FontFamily, (int)IconFont.Style, emSize,
-                    new PointF(0, 0), sfC);
-                RectangleF ink = gp.GetBounds();
-                float inkMax = Math.Max(ink.Width, ink.Height);
-                float scale = box / Math.Max(1f, inkMax);
-                g.TranslateTransform((Width - contentW) / 2f + box / 2f, Height / 2f);
-                g.ScaleTransform(scale, scale);
-                g.TranslateTransform(-(ink.X + ink.Width / 2f), -(ink.Y + ink.Height / 2f));
-                using (var b = new SolidBrush(iconCol)) g.FillPath(b, gp);
-                g.ResetTransform();
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+            })
+            using (var fb = new SolidBrush(iconCol))
+            {
+                if (shape == BadgeShape.Err)
+                {
+                    g.DrawEllipse(p, cx - r, cy - r, 2 * r, 2 * r);
+                    float d = r * 0.52f;
+                    g.DrawLine(p, cx - d, cy - d, cx + d, cy + d);
+                    g.DrawLine(p, cx - d, cy + d, cx + d, cy - d);
+                }
+                else if (shape == BadgeShape.Warn)
+                {
+                    // 三角形与圆同外接界, 略放大 1.12 补齐视觉尺寸 (同线宽下三角显得瘦小)
+                    float rt = r * 1.12f;
+                    g.DrawPolygon(p, new[]
+                    {
+                        new PointF(cx, cy - rt),
+                        new PointF(cx + rt * 0.866f, cy + rt * 0.5f),
+                        new PointF(cx - rt * 0.866f, cy + rt * 0.5f)
+                    });
+                    g.DrawLine(p, cx, cy - rt * 0.30f, cx, cy + rt * 0.18f);
+                    float dot = penW * 1.1f;
+                    g.FillEllipse(fb, cx - dot / 2f, cy + rt * 0.40f, dot, dot);
+                }
+                else   // Info
+                {
+                    g.DrawEllipse(p, cx - r, cy - r, 2 * r, 2 * r);
+                    float dot = penW * 1.1f;
+                    g.FillEllipse(fb, cx - dot / 2f, cy - r * 0.62f, dot, dot);
+                    g.DrawLine(p, cx, cy - r * 0.08f, cx, cy + r * 0.58f);
+                }
             }
             using (var b = new SolidBrush(numCol))
                 g.DrawString(count.ToString(), NumFont, b,
@@ -1468,13 +1507,11 @@ namespace StereoSplitter
 
     /// <summary>
     /// 批156: 三枚筛选徽章共用的圆角壳 (用户要求「用一个框」) —— 与窗口/按钮同一弧度、
-    /// 与下拉/延迟壳同一套浅灰描边; 有徽章被选中时描边翻成该段的语义色 (选中效果的一部分)。
+    /// 与下拉/延迟壳同一套浅灰描边。批156b: 选中效果**不波及外框** (用户要求) ——
+    /// 描边恒为统一浅灰, 语义色只落在徽章段自身的图标/数字上。
     /// </summary>
     class LogBadgeShell : Panel
     {
-        Color frameCol = OutputCardControl.BorderColor;
-        internal Color FrameColor { get { return frameCol; } set { if (frameCol != value) { frameCol = value; Invalidate(); } } }
-
         public LogBadgeShell()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
@@ -1490,7 +1527,7 @@ namespace StereoSplitter
                 NoFocusSplitContainer.WindowRadiusPx))
             {
                 using (var b = new SolidBrush(Color.White)) g.FillPath(b, path);
-                using (var p = new Pen(frameCol)) g.DrawPath(p, path);
+                using (var p = new Pen(OutputCardControl.BorderColor)) g.DrawPath(p, path);
             }
             base.OnPaint(e);   // 子段 (三枚 LogBadgeButton) 照常绘制
         }
