@@ -1702,27 +1702,24 @@ namespace StereoSplitter
                             + " want=" + new Point(ex, ey) + " src=" + centerSrc + " start=" + cfC.StartPosition
                             + " verdict=" + (centerOk && centerSrc ? "OK" : "FAIL<<<"));
                     }
-                    // 批163: 测量模式从下拉框改成一对按钮 —— 「直连设备」/「分流延迟测量」并排,
-                    // 默认直连, 始终可点 (分流没跑也能选, 条件在点开始时校验)。
-                    Button modeDirectBtn = Field(cf, "btnModeDirect") as Button;
-                    Button modeSplitBtn = Field(cf, "btnModeSplit") as Button;
+                    // 批163: 「分流延迟测量」是**动作按钮** (按下就直接测), 不再是模式选择器;
+                    // 也不再有「直连设备」这个模式键 —— 直连就是左边的「开始校准」。
+                    Button splitBtn = Field(cf, "btnSplit") as Button;
+                    Button startBtn = Field(cf, "btnStart") as Button;
                     Control applyBtn = Field(cf, "btnApply") as Control;
-                    bool modeUiOk = modeDirectBtn != null && modeSplitBtn != null && applyBtn != null
-                        && modeDirectBtn.Text == "直连设备"
-                        && modeSplitBtn.Text == "分流延迟测量"
-                        && !(bool)Property(cf, "SplitMode")                       // 默认直连
-                        && modeDirectBtn.Left >= applyBtn.Right
-                        && Math.Abs(modeDirectBtn.Top - applyBtn.Top) <= 2
-                        && modeSplitBtn.Left >= modeDirectBtn.Right
-                        && modeDirectBtn.Enabled && modeSplitBtn.Enabled;
-                    Console.Out.WriteLine("CALIB-MODE ui=" + (modeDirectBtn != null ? modeDirectBtn.Bounds.ToString() : "null")
-                        + " split=" + (modeSplitBtn != null ? modeSplitBtn.Bounds.ToString() : "null")
+                    bool modeUiOk = splitBtn != null && startBtn != null && applyBtn != null
+                        && startBtn.Text == "开始校准"
+                        && splitBtn.Text == "分流延迟测量"
+                        && Field(cf, "btnModeDirect") == null          // 直连模式键必须不存在
+                        && splitBtn.Left >= applyBtn.Right
+                        && Math.Abs(splitBtn.Top - applyBtn.Top) <= 2
+                        && splitBtn.Enabled && startBtn.Enabled;
+                    Console.Out.WriteLine("CALIB-MODE start=" + (startBtn != null ? startBtn.Text : "null")
+                        + " split=" + (splitBtn != null ? splitBtn.Bounds.ToString() : "null")
                         + " apply=" + (applyBtn != null ? applyBtn.Bounds.ToString() : "null")
-                        + " direct=" + (modeDirectBtn != null ? modeDirectBtn.Text : "null")
-                        + " splitText=" + (modeSplitBtn != null ? modeSplitBtn.Text : "null")
-                        + " selected=" + Property(cf, "SplitMode")
-                        + " enabled=" + (modeDirectBtn != null && modeDirectBtn.Enabled)
-                        + "/" + (modeSplitBtn != null && modeSplitBtn.Enabled)
+                        + " splitText=" + (splitBtn != null ? splitBtn.Text : "null")
+                        + " directBtn=" + (Field(cf, "btnModeDirect") != null)
+                        + " enabled=" + (splitBtn != null && splitBtn.Enabled)
                         + " verdict=" + (modeUiOk ? "OK" : "FAIL<<<"));
 
                     bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
@@ -1747,16 +1744,17 @@ namespace StereoSplitter
                     bool pureSrc = calibModeText.Length == 0
                         || (calibModeText.Contains("if (!measuredThroughSplitter) ComputeSuggestions();")
                             && calibModeText.Contains("MarkAggregateRows();")
+                            && calibModeText.Contains("void StartMeasure(bool split)")
+                            && !calibModeText.Contains("btnModeDirect")      // 批163: 没有直连模式键
                             && !calibModeText.Contains("setLaneMuted")
                             && !calibModeText.Contains("laneIsMuted"));
                     Console.Out.WriteLine("CALIB-MODE-PURE src=" + pureSrc + " verdict=" + (pureSrc ? "OK" : "FAIL<<<"));
                     using (var cfM = new LatencyCalibrationForm(lanes, 5, delegate { }, true, Rectangle.Empty,
                         "fake-capture"))
                     {
-                        Button modeDirectM = Field(cfM, "btnModeDirect") as Button;
-                        Button modeSplitM = Field(cfM, "btnModeSplit") as Button;
-                        bool modeEnabledOk = modeDirectM != null && modeSplitM != null
-                            && modeDirectM.Enabled && modeSplitM.Enabled
+                        Button splitBtnM = Field(cfM, "btnSplit") as Button;
+                        bool modeEnabledOk = splitBtnM != null && splitBtnM.Enabled
+                            && Field(cfM, "btnModeDirect") == null
                             && (bool)Property(cfM, "ThroughModeAvailable");
                         cfM.Show();
                         cfM.ClientSize = new Size(Dpi.S(580), cfM.ClientSize.Height);
@@ -1765,19 +1763,14 @@ namespace StereoSplitter
                         cfM.TopMost = true;
                         cfM.BringToFront();
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        // PerformClick 要求 Visible, 所以必须放在 Show 之后 (b163 头一次放在 Show
-                        // 前面, 点击被 CanSelect 挡掉, SplitMode 一直是 false)。
-                        if (modeSplitM != null) modeSplitM.PerformClick();
-                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        modeEnabledOk = modeEnabledOk && (bool)Property(cfM, "SplitMode");
-                        Console.Out.WriteLine("CALIB-MODE-ENABLED enabled=" + (modeSplitM != null && modeSplitM.Enabled)
+                        Console.Out.WriteLine("CALIB-MODE-ENABLED enabled=" + (splitBtnM != null && splitBtnM.Enabled)
                             + " src=" + modeSrc + " verdict=" + (modeEnabledOk && modeSrc ? "OK" : "FAIL<<<"));
                         Rectangle shotRect = cfM.RectangleToScreen(cfM.ClientRectangle);
                         using (var shot = new Bitmap(shotRect.Width, shotRect.Height))
                         {
                             using (var g = Graphics.FromImage(shot))
                                 g.CopyFromScreen(shotRect.Location, Point.Empty, shotRect.Size);
-                            shot.Save("calib-measure-mode-b163.png", System.Drawing.Imaging.ImageFormat.Png);
+                            shot.Save("calib-split-button-b164.png", System.Drawing.Imaging.ImageFormat.Png);
                         }
                     }
 
@@ -1793,23 +1786,19 @@ namespace StereoSplitter
                     cf.TopMost = true;
                     cf.BringToFront();
                     for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                    // 批163: 真实点击验证 —— 在分流未运行的 cf 上, 两个模式按钮都必须点得动。
-                    // 用 PerformClick (仍走 Button.CanSelect, 置灰时点不动); 不能用 SendMessage 合成
+                    // 批163: 「分流延迟测量」是动作按钮 —— 按下就**直接开始测**, 不再有模式选中态。
+                    // cf 这次是 hostRunning=false, 所以按下去应被跳过并写日志提示 (而不是静默开始直连)。
+                    // 用 PerformClick (走 Button.CanSelect, 置灰时点不动); 不能用 SendMessage 合成
                     // 鼠标消息 —— 那会把按钮的捕获/按下态留在句柄上, 之后真实鼠标拖拽全打空 (b163 实测)。
-                    Button modeDirectC = Field(cf, "btnModeDirect") as Button;
-                    Button modeSplitC = Field(cf, "btnModeSplit") as Button;
-                    if (modeSplitC != null) modeSplitC.PerformClick();
+                    Button splitBtnC = Field(cf, "btnSplit") as Button;
+                    if (splitBtnC != null) splitBtnC.PerformClick();
                     for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
-                    bool afterSplit = (bool)Property(cf, "SplitMode");
-                    bool applyGrayed = applyBtn != null && !applyBtn.Enabled;   // 纯测量不产建议值
-                    if (modeDirectC != null) modeDirectC.PerformClick();
-                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
-                    bool backDirect = !(bool)Property(cf, "SplitMode");
-                    bool modeClickOk = modeSplitC != null && modeSplitC.Enabled
-                        && afterSplit && applyGrayed && backDirect;
-                    Console.Out.WriteLine("CALIB-MODE-CLICK enabled=" + (modeSplitC != null && modeSplitC.Enabled)
-                        + " split=" + afterSplit + " applyGray=" + applyGrayed + " back=" + backDirect
-                        + " verdict=" + (modeClickOk ? "OK" : "FAIL<<<"));
+                    bool notMeasuring = !(bool)Field(cf, "measuring");
+                    bool notSplit = !(bool)Property(cf, "MeasuredThroughSplitter");
+                    bool clickOk = splitBtnC != null && splitBtnC.Enabled && notMeasuring && notSplit;
+                    Console.Out.WriteLine("CALIB-MODE-CLICK enabled=" + (splitBtnC != null && splitBtnC.Enabled)
+                        + " measuring=" + !notMeasuring + " splitMode=" + !notSplit
+                        + " verdict=" + (clickOk ? "OK" : "FAIL<<<"));
                     for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                     // 批119: 日志对齐主窗口风格 —— 裸 TextBox 换成 RoundLogShell 包 LogTextBox,
                     // 字体/底色/右键菜单与主窗口日志同款。
@@ -2377,13 +2366,14 @@ namespace StereoSplitter
                         }
                         MethodInfo refreshM = typeof(LatencyCalibrationForm).GetMethod("RefreshState",
                             BindingFlags.Instance | BindingFlags.NonPublic);
-                        // 这个窗体不 Show (PerformClick 需要 Visible), 直接调 SelectMode 切模式。
-                        MethodInfo selectM = typeof(LatencyCalibrationForm).GetMethod("SelectMode",
-                            BindingFlags.Instance | BindingFlags.NonPublic);
-                        if (selectM != null) selectM.Invoke(cfPure, new object[] { true, true });
+                        // 没有模式选择器了, 直接摆出"本轮是分流合测且已有总延迟"的状态:
+                        // 此时「应用建议值」必须置灰 (纯测量不产建议值); 改回直连状态才可启用。
+                        SetField(cfPure, "measuredThroughSplitter", true);
+                        SetField(cfPure, "chainMeasuredMs", 123.4);
                         if (refreshM != null) refreshM.Invoke(cfPure, null);
                         bool pureGray = pureApply != null && !pureApply.Enabled;
-                        if (selectM != null) selectM.Invoke(cfPure, new object[] { false, true });
+                        SetField(cfPure, "measuredThroughSplitter", false);
+                        SetField(cfPure, "chainMeasuredMs", double.NaN);
                         if (refreshM != null) refreshM.Invoke(cfPure, null);
                         bool directOk = pureApply != null && pureApply.Enabled;
                         Console.Out.WriteLine("CALIB-MODE-PUREBTN pureGray=" + pureGray + " directOk=" + directOk

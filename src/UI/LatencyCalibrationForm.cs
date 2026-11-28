@@ -87,12 +87,10 @@ namespace StereoSplitter
         readonly RoundButton btnStart = new RoundButton { Text = "开始校准" };
         readonly RoundButton btnApply = new RoundButton { Text = "应用建议值" };
         /// <summary>
-        /// 批163: 模式选择从下拉框改成一对方便点的按钮 —— 「直连设备」/「分流延迟测量」,
-        /// 摆在应用建议值右边。选中的那个填实色, 另一个只描边。
-        /// 批162 起后者是纯测量 (只报分流链路总延迟, 不生成建议值)。
+        /// 批163: 「分流延迟测量」不再是一个"模式选项", 而是一个**动作按钮** —— 按下就直接开始
+        /// 测分流链路的延迟 (不需要先选模式再点开始)。左边「开始校准」仍然是原来的直连设备校准。
         /// </summary>
-        readonly RoundButton btnModeDirect = new RoundButton { Text = "直连设备" };
-        readonly RoundButton btnModeSplit = new RoundButton { Text = "分流延迟测量" };
+        readonly RoundButton btnSplit = new RoundButton { Text = "分流延迟测量" };
         // 批129: 底部「关闭」按钮去掉 —— 标题栏 × 是唯一关闭入口 (Alt+F4 亦可用)。
         readonly LogTextBox txtLog = new LogTextBox();
         /// <summary>批119: 日志圆角壳 (与主窗口同一套): 圆角浅灰框 + 左右对称内衬 + 自绘细滚动条。
@@ -104,10 +102,8 @@ namespace StereoSplitter
         volatile bool cancel;
         bool measuring;
         bool applied;
-        /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 中途换按钮不影响已测数据。</summary>
+        /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 测量中不会被改动。</summary>
         bool measuredThroughSplitter;
-        /// <summary>批163: 当前选中的模式按钮 (true = 分流延迟测量)。</summary>
-        bool splitMode;
         /// <summary>
         /// 批163: 分流延迟测量的一次合测结果 (ms)。该模式下所有路一起发声, 麦克风听到的是
         /// 整条链路的声音, 只能给出一个总延迟 —— 不再逐路读数, 所以单独存一个值。
@@ -118,16 +114,14 @@ namespace StereoSplitter
 
         /// <summary>
         /// 分流延迟测量是否具备运行条件 (分流在跑 + 拿得到回环源)。
-        /// <para>批160: 它不再控制模式的 Enabled —— 用户任何时候都能选; 只在点「开始校准」时
-        /// 用来校验收到的选择, 不具备条件就明确提示, 不静默退回直连。</para>
+        /// <para>批160: 它不再控制按钮 Enabled —— 按钮随时可点; 按下时用它校验,
+        /// 不具备条件就明确提示, 不静默退回直连。</para>
         /// <para>批163: 不再要求「能逐路静音」—— 合测模式不碰任何路的静音状态。</para>
         /// </summary>
         internal bool ThroughModeAvailable
         {
             get { return hostRunning && !string.IsNullOrEmpty(captureDeviceId); }
         }
-        /// <summary>当前是否选中「分流延迟测量」(探针读)。</summary>
-        internal bool SplitMode { get { return splitMode; } }
         /// <summary>本轮测量是否走了分流链路 (探针读)。</summary>
         internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
 
@@ -296,18 +290,11 @@ namespace StereoSplitter
             btnApply.Size = new Size(112, 28);
             btnApply.Click += (s, e) => ApplySuggestions();
 
-            // 批163: 模式改成一对按钮 —— 下拉要点开再选, 而这里只有两个互斥模式,
-            // 平铺出来一眼看到全部选项, 一次点击就切换。
-            btnModeDirect.Location = new Point(252, 216 + top);
-            btnModeDirect.Size = new Size(88, 28);
-            btnModeDirect.Click += (s, e) => SelectMode(false);
-
-            btnModeSplit.Location = new Point(346, 216 + top);
-            btnModeSplit.Size = new Size(124, 28);
-            btnModeSplit.Click += (s, e) => SelectMode(true);
-            // 只改选中态与「应用建议值」的可用性, 不调 RefreshState():
-            // 后者会重排按钮/状态文案, 在探针的真实鼠标拖拽序列里反复触发就打乱滚动条状态 (b162 实测)。
-            SelectMode(false, force: true);
+            // 批163: 「分流延迟测量」是一个动作按钮 —— 按下直接开始测分流链路, 不用先选模式。
+            // 左边「开始校准」保持原样 (直连设备逐路校准 + 建议值)。
+            btnSplit.Location = new Point(252, 216 + top);
+            btnSplit.Size = new Size(124, 28);
+            btnSplit.Click += (s, e) => ToggleSplitMeasure();
 
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
 
@@ -328,7 +315,7 @@ namespace StereoSplitter
             txtLog.ContextMenuStrip = BuildLogMenu();
 
             // 按钮换成主窗口同款自绘圆角描边按钮 (白底 + 同一支浅灰边框 + 深灰字)
-            foreach (var b in new[] { btnRescan, btnStart, btnApply })
+            foreach (var b in new[] { btnRescan, btnStart, btnApply, btnSplit })
             {
                 b.Outline = true;
                 b.FillColor = Color.White;
@@ -339,7 +326,7 @@ namespace StereoSplitter
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, listShell, lblState,
-                btnStart, btnApply, btnModeDirect, btnModeSplit, logShell, titleClose
+                btnStart, btnApply, btnSplit, logShell, titleClose
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
@@ -404,9 +391,8 @@ namespace StereoSplitter
             int btnY = lblState.Bottom + Dpi.S(4);
             btnStart.SetBounds(m, btnY, Dpi.S(112), Dpi.S(28));
             btnApply.SetBounds(btnStart.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
-            // 批163: 模式按钮接在「应用建议值」右边, 两者之间 6 设计px (同一组成员, 比按钮间距紧一档)。
-            btnModeDirect.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(88), Dpi.S(28));
-            btnModeSplit.SetBounds(btnModeDirect.Right + Dpi.S(6), btnY, Dpi.S(124), Dpi.S(28));
+            // 批163: 「分流延迟测量」是动作按钮, 接在「应用建议值」右边 (与按钮间距同样 8 设计px)。
+            btnSplit.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(124), Dpi.S(28));
             int logY = btnY + Dpi.S(28) + Dpi.S(10);
             logShell.SetBounds(m, logY, Math.Max(0, w - 2 * m), Math.Max(Dpi.S(24), h - logY - m));
 
@@ -783,11 +769,10 @@ namespace StereoSplitter
                 "（每路预热 2 秒后测 3 次），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。");
-            Append("测量模式（「应用建议值」右边两个按钮，选中的那个是实底）：" +
-                "「直连设备」逐路直接向目标设备放测试音，测完给出建议值；" +
-                "「分流延迟测量」把测试音送回环源、走真实分流链路，所有路一起发声一次测完，" +
-                "只报告整条链路的到达总延迟 —— 纯测量，不生成建议值、不改任何设置，也不会临时静音任何一路。" +
-                "选「分流延迟测量」需分流正在运行，否则点开始时会提示。");
+            Append("两个按钮各管一件事：「开始校准」逐路直接向目标设备放测试音（就是上面说的校准），" +
+                "测完给出建议值；「分流延迟测量」按下去就直接测 —— 把测试音送回环源、走真实分流链路，" +
+                "所有路一起发声一次测完，只报整条链路的到达总延迟（纯测量，不生成建议值、" +
+                "不改任何设置，也不会临时静音任何一路）。后者需要分流正在运行，否则按下会提示。");
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -883,21 +868,17 @@ namespace StereoSplitter
 
         void RefreshState()
         {
-            UpdateMeasureModeEnabled();
             if (measuring) return;
             if (mics.Count == 0) return;
             int valid = 0;
             for (int i = 0; i < lanes.Count; i++) if (!double.IsNaN(lanes[i].MeasuredMs)) valid++;
-            // 批162: 分流延迟测量是纯测量模式 —— 只报链路实测总延迟, 不算建议值、也不让应用。
-            // 用当前选中的模式按钮判断 (而非 measuredThroughSplitter): 用户一开始就切到该模式时,
-            // 即便还没测, 「应用建议值」也必须立刻置灰。
-            bool pureMeasure = splitMode;
+            // 批162: 分流延迟测量是纯测量 —— 只报链路实测总延迟, 不算建议值、也不让应用。
+            // 批163: 用 measuredThroughSplitter 判断"这一轮测的是不是分流链路" (没有模式选择器了)。
+            bool pureMeasure = measuredThroughSplitter && !double.IsNaN(chainMeasuredMs);
             if (pureMeasure)
             {
-                // 批163: 合测模式没有单路读数, 只有一个链路总延迟。
-                lblState.Text = double.IsNaN(chainMeasuredMs)
-                    ? "点「开始校准」把扫频送回环源（约 6 秒）——所有路一起发声, 测整条链路的总延迟。"
-                    : "分流链路总延迟 " + chainMeasuredMs.ToString("0.0") + " ms（纯测量，不生成建议值）。";
+                // 合测没有单路读数, 只有一个链路总延迟。
+                lblState.Text = "分流链路总延迟 " + chainMeasuredMs.ToString("0.0") + " ms（纯测量，不生成建议值）。";
                 btnApply.Enabled = false;
             }
             else if (valid == lanes.Count && lanes.Count > 0)
@@ -918,11 +899,13 @@ namespace StereoSplitter
             else
             {
                 // 每路 = 2 段预热 + Takes 段测量, 每段 1 秒, 再加开流/分析开销
-                lblState.Text = "点「开始校准」逐路播放测试音（约 " +
-                    (int)Math.Ceiling(lanes.Count * 5.5) + " 秒），过程中可点「停止校准」中止。";
+                lblState.Text = "「开始校准」逐路测直连延迟并给建议值（约 " +
+                    (int)Math.Ceiling(lanes.Count * 5.5) + " 秒）；" +
+                    "「分流延迟测量」按一次直接测整条分流链路的总延迟（需分流运行）。";
                 btnApply.Enabled = false;
             }
-            btnStart.Enabled = !measuring;
+            btnStart.Enabled = mics.Count > 0;
+            btnSplit.Enabled = true;
         }
 
         void Append(string line)
@@ -948,90 +931,78 @@ namespace StereoSplitter
 
         // ==================== 测量流程 ====================
 
-        /// <summary>同一个按钮两副面孔: 空闲时开始, 测量中变成停止。宽度按"停止校准"排的, 不跳。</summary>
+        /// <summary>「开始校准」= 原来的直连设备校准 (逐路测 + 建议值); 测量中变停止。</summary>
         void ToggleMeasure()
         {
             if (measuring) StopMeasure();
-            else StartMeasure();
+            else StartMeasure(false);
+        }
+
+        /// <summary>
+        /// 「分流延迟测量」= 直接开始测分流链路的延迟 (纯测量, 只报总延迟)。
+        /// 批163: 它不是模式开关, 按下去就测; 测量中变停止。
+        /// </summary>
+        void ToggleSplitMeasure()
+        {
+            if (measuring) StopMeasure();
+            else StartMeasure(true);
         }
 
         /// <summary>
         /// 请求停止。真正的收尾 (按钮复位、状态文案) 在线程的 finally 里做 ——
         /// 这里只负责让线程**尽快**发现, 并立刻给出"正在停止"的反馈, 免得用户以为点了没反应。
+        /// 批163: 暂停/停止的反馈落在**当初按下的那个按钮**上。
         /// </summary>
         void StopMeasure()
         {
             if (!measuring) return;
             cancel = true;
-            btnStart.Text = "正在停止…";
-            btnStart.Enabled = false;
+            if (measuredThroughSplitter)
+            {
+                btnSplit.Text = "正在停止…";
+                btnSplit.Enabled = false;
+            }
+            else
+            {
+                btnStart.Text = "正在停止…";
+                btnStart.Enabled = false;
+            }
             lblState.Text = "正在停止…（当前这段放完就停）";
         }
 
-        /// <summary>两个模式按钮始终可选, 测量中锁住 (线程里绝不碰控件)。</summary>
-        void UpdateMeasureModeEnabled()
-        {
-            btnModeDirect.Enabled = !measuring;
-            btnModeSplit.Enabled = !measuring;
-        }
-
         /// <summary>
-        /// 切换测量模式。选中的按钮填实色、文字白; 另一个只描边 —— 一眼看出当前是哪一档。
-        /// <para>不调 RefreshState(): 见 BuildUi 里的说明 (会打乱探针的真实拖拽)。</para>
+        /// 测量期间锁住输入: 换麦克风/刷新/应用都会和采集线程打架。
+        /// 批163: 两个入口按钮各自把守自己的模式 —— 当前模式那个变「停止…」, 另一个禁用。
         /// </summary>
-        void SelectMode(bool split, bool force = false)
-        {
-            if (measuring && !force) return;
-            if (splitMode == split && !force) return;
-            splitMode = split;
-            ApplyModeVisuals();
-            if (split) btnApply.Enabled = false;
-        }
-
-        void ApplyModeVisuals()
-        {
-            StyleModeButton(btnModeDirect, !splitMode);
-            StyleModeButton(btnModeSplit, splitMode);
-        }
-
-        void StyleModeButton(RoundButton b, bool selected)
-        {
-            if (b == null) return;
-            b.Outline = !selected;
-            b.FillColor = selected ? Color.FromArgb(0, 120, 215) : Color.White;
-            b.BorderColor = selected ? Color.FromArgb(0, 120, 215) : OutputCardControl.BorderColor;
-            b.TextColor = selected ? Color.White : Color.FromArgb(64, 64, 64);
-        }
-
-        /// <summary>测量期间锁住输入: 换麦克风/刷新/应用都会和采集线程打架。</summary>
         void SetMeasuringUi(bool on)
         {
-            btnStart.Text = on ? "停止校准" : "开始校准";
-            btnStart.Enabled = on || mics.Count > 0;
+            bool split = measuredThroughSplitter;
+            btnStart.Text = !on || split ? "开始校准" : "停止校准";
+            btnStart.Enabled = on ? !split : mics.Count > 0;
+            btnSplit.Text = on && split ? "停止测量" : "分流延迟测量";
+            btnSplit.Enabled = on ? split : true;
             cmbMic.Enabled = !on;
             btnRescan.Enabled = !on;
-            UpdateMeasureModeEnabled();
             if (on) btnApply.Enabled = false;
         }
 
-        void StartMeasure()
+        void StartMeasure(bool split)
         {
             if (measuring) return;
             int idx = cmbMic.SelectedIndex;
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
 
-            // 只在本轮开始时读一次 UI: 测量中模式按钮锁住, 线程里绝不碰控件。
-            // 批160: 模式始终可选, 条件校验挪到这里 —— 选了分流延迟但不具备条件时明确提示。
-            // 不能静默退回直连: 用户以为测的是分流链路, 得到的却是直连读数, 那是错的。
-            bool wantSplit = splitMode;
-            if (wantSplit && !ThroughModeAvailable)
+            // 批163: 模式由按下的按钮决定 (「开始校准」=直连, 「分流延迟测量」=合测)。
+            // 条件不具备时明确提示并放弃这一轮 —— 不能静默退回直连: 用户以为测的是分流链路,
+            // 得到的却是直连读数, 那是错的。
+            if (split && !ThroughModeAvailable)
             {
                 Append(hostRunning
-                    ? "[跳过] 分流延迟测量暂不可用: 拿不到回环源设备。请停止分流后重开校准窗, 或切回「直连设备」。"
-                    : "[跳过] 分流延迟测量需要分流正在运行。请先启动分流再开校准窗, 或切回「直连设备」。");
+                    ? "[跳过] 分流延迟测量暂不可用: 拿不到回环源设备。请停止分流后重开校准窗。"
+                    : "[跳过] 分流延迟测量需要分流正在运行。请先启动分流再开校准窗。");
                 return;
             }
-            measuredThroughSplitter = wantSplit;
+            measuredThroughSplitter = split;
             chainMeasuredMs = double.NaN;
 
             for (int i = 0; i < lanes.Count; i++)
@@ -1082,7 +1053,7 @@ namespace StereoSplitter
                         "测试音叠在正在播放的音乐上。");
                     Append(measuredThroughSplitter
                         ? "模式: 分流延迟测量（纯测量，不生成建议值）—— 扫频送回环源, 所有路一起发声, 一次测出整条链路的总延迟; 不改动任何路的静音。"
-                        : "模式: 直连设备 —— 扫频逐路直接送到目标输出设备。");
+                        : "模式: 直连设备校准 —— 扫频逐路直接送到目标输出设备。");
                 });
                 if (cancel) return;
 
@@ -1179,7 +1150,7 @@ namespace StereoSplitter
                 string msg = ex == null ? "(未知错误)" : ex.Message;
                 // 分流在跑时最常见的失败原因: 该系统的驱动不允许同一端点被两个共享流同时打开
                 string hint = measuredThroughSplitter
-                    ? " — 分流延迟测量要求分流持续运行、回环源设备不变；可切回「直连设备」重试"
+                    ? " — 分流延迟测量要求分流持续运行、回环源设备不变；可改用「开始校准」测直连延迟"
                     : (hostRunning
                         ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
                         : "");
@@ -1294,7 +1265,7 @@ namespace StereoSplitter
             }
             Append("链路总延迟: " + chainMeasuredMs.ToString("0.0") + " ms（所有路一起发声合测，不分单路）。");
             Append("本模式为纯测量，不生成建议值、不改动任何卡片设置，也不会临时静音任何一路。" +
-                "若要调整各路延迟，请切回「直连设备」测量并应用建议值。");
+                "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
         }
 
         void ReportSuggestions()
