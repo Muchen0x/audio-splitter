@@ -113,7 +113,11 @@ namespace StereoSplitter
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
         bool closeAfterStop;
 
-        /// <summary>分流在跑、有回环源设备、且能逐路静音时,「经分流测量」才可用。</summary>
+        /// <summary>
+        /// 经分流测量是否具备运行条件 (分流在跑 + 有回环源 + 能逐路静音)。
+        /// <para>批160: 它不再控制下拉框的 Enabled —— 用户任何时候都能选模式; 只在点「开始校准」时
+        /// 用来校验收到的选择, 不具备条件就明确提示, 不静默退回直连。</para>
+        /// </summary>
         internal bool ThroughModeAvailable
         {
             get
@@ -293,14 +297,15 @@ namespace StereoSplitter
             btnApply.Size = new Size(112, 28);
             btnApply.Click += (s, e) => ApplySuggestions();
 
-            // 批159: 测量模式下拉紧挨「应用建议值」右侧。默认直连 —— 与历史行为一致;
-            // 经分流模式只有分流正在跑且拿得到回环源设备时才可选 (分流没跑时两条路径等价)。
+            // 批159: 测量模式下拉紧挨「应用建议值」右侧。默认直连 —— 与历史行为一致。
+            // 批160: 两个选项始终可选 (此前分流未跑时置灰, 用户点不动); 经分流模式不满足条件时
+            // 在点「开始校准」处明确提示, 而不是不让选。
             cmbMeasureMode.Location = new Point(252, 216 + top);
             cmbMeasureMode.Size = new Size(136, 28);
             cmbMeasureMode.Items.Add("直连设备");
             cmbMeasureMode.Items.Add("经分流测量");
             cmbMeasureMode.SelectedIndex = 0;
-            cmbMeasureMode.Enabled = ThroughModeAvailable;
+            cmbMeasureMode.Enabled = true;   // 批160: 始终可选; 不满足条件在 StartMeasure 提示
 
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
 
@@ -775,7 +780,8 @@ namespace StereoSplitter
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。");
             Append("测量模式（应用建议值右边）：「直连设备」逐路直接向目标设备放测试音；" +
-                "「经分流测量」把测试音送回环源、走真实分流链路一次测完所有路（需分流正在运行）。" +
+                "「经分流测量」把测试音送回环源、走真实分流链路逐路测完（每测一路临时静音其它路）。" +
+                "选「经分流测量」需分流正在运行，否则点开始时会提示；" +
                 "后者算建议值时会先扣掉各路当前已设的延迟，避免重复补偿。");
         }
 
@@ -934,10 +940,10 @@ namespace StereoSplitter
             lblState.Text = "正在停止…（当前这段放完就停）";
         }
 
-        /// <summary>模式下拉只有分流在跑且拿到回环源设备时可选; 测量中一律锁住。</summary>
+        /// <summary>模式下拉始终可选, 测量中锁住 (线程里绝不碰控件)。</summary>
         void UpdateMeasureModeEnabled()
         {
-            cmbMeasureMode.Enabled = !measuring && ThroughModeAvailable;
+            cmbMeasureMode.Enabled = !measuring;
         }
 
         /// <summary>测量期间锁住输入: 换麦克风/刷新/应用都会和采集线程打架。</summary>
@@ -958,7 +964,18 @@ namespace StereoSplitter
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
 
             // 只在本轮开始时读一次 UI: 测量中下拉锁住, 线程里绝不碰控件。
-            measuredThroughSplitter = ThroughModeAvailable && cmbMeasureMode.SelectedIndex == 1;
+            // 批160: 模式下拉始终可选, 条件校验挪到这里 —— 选了经分流但不具备条件时明确提示。
+            // 不能静默退回直连: 用户以为测的是经分流, 建议值却按直连公式算, 那是错的。
+            bool wantThrough = cmbMeasureMode.SelectedIndex == 1;
+            if (wantThrough && !ThroughModeAvailable)
+            {
+                Append(hostRunning
+                    ? "[跳过] 经分流测量暂不可用: 拿不到回环源设备或无法逐路静音。" +
+                      "请停止分流后重开校准窗, 或切回「直连设备」。"
+                    : "[跳过] 经分流测量需要分流正在运行。请先启动分流再开校准窗, 或切回「直连设备」。");
+                return;
+            }
+            measuredThroughSplitter = wantThrough;
             if (measuredThroughSplitter && lanes.Count < 2)
             {
                 Append("[跳过] 经分流测量需要至少两路输出。");

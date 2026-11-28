@@ -1702,7 +1702,9 @@ namespace StereoSplitter
                             + " want=" + new Point(ex, ey) + " src=" + centerSrc + " start=" + cfC.StartPosition
                             + " verdict=" + (centerOk && centerSrc ? "OK" : "FAIL<<<"));
                     }
-                    // 批159: 测量模式下拉摆在「应用建议值」右边, 默认直连; 分流没跑时置灰。
+                    // 批159: 测量模式下拉摆在「应用建议值」右边, 默认直连。
+                    // 批160: 始终可选 —— 原先分流没跑时置灰, 用户点不动; 现在即便 cf 是
+                    // hostRunning=false 且无 captureId, 下拉也必须 Enabled。
                     RoundedCombo modeCombo = Field(cf, "cmbMeasureMode") as RoundedCombo;
                     Control applyBtn = Field(cf, "btnApply") as Control;
                     bool modeUiOk = modeCombo != null && applyBtn != null
@@ -1712,7 +1714,7 @@ namespace StereoSplitter
                         && modeCombo.SelectedIndex == 0
                         && modeCombo.Left >= applyBtn.Right
                         && Math.Abs(modeCombo.Top - applyBtn.Top) <= 2
-                        && !modeCombo.Enabled;   // cf 构造时 hostRunning=false 且无 captureId
+                        && modeCombo.Enabled;    // 批160: 不再因分流未运行而置灰
                     Console.Out.WriteLine("CALIB-MODE ui=" + (modeCombo != null ? modeCombo.Bounds.ToString() : "null")
                         + " apply=" + (applyBtn != null ? applyBtn.Bounds.ToString() : "null")
                         + " items=" + (modeCombo != null ? modeCombo.Items.Count.ToString() : "null")
@@ -1749,7 +1751,7 @@ namespace StereoSplitter
                         {
                             using (var g = Graphics.FromImage(shot))
                                 g.CopyFromScreen(shotRect.Location, Point.Empty, shotRect.Size);
-                            shot.Save("calib-measure-mode-b159.png", System.Drawing.Imaging.ImageFormat.Png);
+                            shot.Save("calib-measure-mode-b160.png", System.Drawing.Imaging.ImageFormat.Png);
                         }
                     }
 
@@ -1765,6 +1767,30 @@ namespace StereoSplitter
                     cf.TopMost = true;
                     cf.BringToFront();
                     for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                    // 批160: 真实点击验证 —— 在分流未运行的 cf 上, 模式下拉必须能被鼠标点开。
+                    // 这正是用户报的故障: 原来 hostRunning=false 时下拉被置灰, 点了没反应。
+                    RoundedCombo modeC = Field(cf, "cmbMeasureMode") as RoundedCombo;
+                    // 直接给句柄发 WM_LBUTTONDOWN/UP (同 ClickSpin): 真实鼠标经 PointToScreen 的
+                    // 逻辑→物理换算跨 DPI 会打空, SendMessage 到句柄不受显示器缩放影响。
+                    if (modeC != null && modeC.IsHandleCreated)
+                    {
+                        int mlp = (modeC.Height / 2 << 16) | (modeC.Width / 2);
+                        SendMessage(modeC.Handle, 0x0201, (IntPtr)1, (IntPtr)mlp);   // WM_LBUTTONDOWN
+                        for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        SendMessage(modeC.Handle, 0x0202, (IntPtr)0, (IntPtr)mlp);   // WM_LBUTTONUP
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    }
+                    // OpenDropDown 会 new 一个 ComboPopup 赋回 popup 字段 —— 必须在点击之后重读,
+                    // 点击前缓存的引用还是旧的 null。
+                    ToolStripDropDown modePopup = modeC != null ? Field(modeC, "popup") as ToolStripDropDown : null;
+                    bool modePopupOpen = modePopup != null && modePopup.Visible;
+                    Console.Out.WriteLine("CALIB-MODE-CLICK enabled=" + (modeC != null && modeC.Enabled)
+                        + " popup=" + modePopupOpen
+                        + " verdict=" + (modeC != null && modeC.Enabled && modePopupOpen ? "OK" : "FAIL<<<"));
+                    // 收起弹层 + 恢复默认选择, 不影响后续场景
+                    if (modePopup != null && modePopup.Visible) modePopup.Close();
+                    if (modeC != null) modeC.SelectedIndex = 0;
+                    for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                     // 批119: 日志对齐主窗口风格 —— 裸 TextBox 换成 RoundLogShell 包 LogTextBox,
                     // 字体/底色/右键菜单与主窗口日志同款。
                     Control calibShell = Field(cf, "logShell") as Control;
