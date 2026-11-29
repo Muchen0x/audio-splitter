@@ -267,7 +267,12 @@ namespace StereoSplitter
         /// </summary>
         bool EnsureSlots(OutputCardModel m)
         {
-            int want = m.Multi ? DeviceChannelCount(m.DeviceId) : 1;
+            // 用户点「+」「−」改过行数就以那个为准; 没改过才按设备物理声道数自动补齐。
+            int want = m.Multi
+                ? (m.RowCountOverride > 0
+                    ? Math.Min(Infrastructure.LaneSettingsCodec.MaxSlotsPerCard, m.RowCountOverride)
+                    : DeviceChannelCount(m.DeviceId))
+                : 1;
             bool changed = false;
             if (m.Slots.Count > want)
             {
@@ -371,6 +376,8 @@ namespace StereoSplitter
                 cards[i].Changed -= OnCardChanged;
                 cards[i].VolumeScrolled -= OnCardVolumeScrolled;
                 cards[i].RemoveRequested -= OnCardRemoveRequested;
+                cards[i].AddRowRequested -= OnCardAddRowRequested;
+                cards[i].RemoveRowRequested -= OnCardRemoveRowRequested;
                 cards[i].ShapeBlocked -= OnCardShapeBlocked;
                 cardHost.Controls.Remove(cards[i]);
                 cards[i].Dispose();
@@ -398,6 +405,8 @@ namespace StereoSplitter
                 card.Changed += OnCardChanged;
                 card.VolumeScrolled += OnCardVolumeScrolled;
                 card.RemoveRequested += OnCardRemoveRequested;
+                card.AddRowRequested += OnCardAddRowRequested;
+                card.RemoveRowRequested += OnCardRemoveRowRequested;
                 card.ShapeBlocked += OnCardShapeBlocked;
                 // 卡片自带圆角外框: 竖向靠紧 (间隙 = Margin.Bottom), 横向留 CardGrid.GapX 供换列
                 card.Margin = gridMargin;
@@ -1393,6 +1402,75 @@ namespace StereoSplitter
             Log("[输出] 已移除: " + who + " (剩 " + models.Count + " 张)");
             // 运行中删卡: 该设备的端点音量必须立刻还原
             if (running) SyncEndpointBindingsWhileRunning();
+        }
+
+        /// <summary>多声道卡片主音量行右端「+」: 新增一个物理声道行。</summary>
+        void OnCardAddRowRequested(OutputCardControl card)
+        {
+            if (loadingSettings || normalizing) return;
+            int idx = cards.IndexOf(card);
+            if (idx < 0 || idx >= models.Count) return;
+            if (running)
+            {
+                Log("[提示] 运行中不能增删声道行（会改变设备物理声道数），请先停止分流。");
+                return;
+            }
+            SyncLanesFromCards();
+            OutputCardModel m = models[idx];
+            if (!m.Multi) return;
+            if (m.Slots.Count >= Infrastructure.LaneSettingsCodec.MaxSlotsPerCard)
+            {
+                Log("[输出] 单张卡片最多 " + Infrastructure.LaneSettingsCodec.MaxSlotsPerCard +
+                    " 个声道行，无法继续新增。");
+                return;
+            }
+            string key = NextFreeChannelKey(m);
+            // 规格声道都被用光时也给新行一个默认声道 (而不是「不使用」):
+            // 多路接到同一个逻辑声道是合法且常用的, 新行该一眼可用。
+            if (string.IsNullOrEmpty(key))
+            {
+                var specChans = CurrentSpecChannels();
+                if (specChans.Count > 0) key = specChans[0].Key;
+            }
+            m.Slots.Add(new ChannelSlot { ChannelKey = key, Volume = 100 });
+            m.RowCountOverride = m.Slots.Count;   // 锁住行数, 别被 EnsureSlots 拉回设备声道数
+            OutputCardControl.ExpandRowsFor(m.DeviceId);  // 点了「+」就得看见新行
+            RebuildCards();
+            SaveSettings();
+            RefreshSpecBadges();
+            Log("[输出] " + DevNameFor(m.DeviceId) + " 新增声道行 p" + (m.Slots.Count - 1) +
+                " → " + (string.IsNullOrEmpty(key) ? "不使用" : ChannelNameOf(key)) +
+                "（共 " + m.Slots.Count + " 行）");
+        }
+
+        /// <summary>多声道行右端「−」: 删除该行 (至少保留一行)。</summary>
+        void OnCardRemoveRowRequested(OutputCardControl card, int row)
+        {
+            if (loadingSettings || normalizing) return;
+            int idx = cards.IndexOf(card);
+            if (idx < 0 || idx >= models.Count) return;
+            if (running)
+            {
+                Log("[提示] 运行中不能增删声道行（会改变设备物理声道数），请先停止分流。");
+                return;
+            }
+            SyncLanesFromCards();
+            OutputCardModel m = models[idx];
+            if (!m.Multi || row < 0 || row >= m.Slots.Count) return;
+            if (m.Slots.Count <= 1)
+            {
+                Log("[输出] 多声道卡片至少保留一个声道行；要整张删请用卡片右上角的「×」。");
+                return;
+            }
+            string who = string.IsNullOrEmpty(m.Slots[row].ChannelKey)
+                ? "不使用" : ChannelNameOf(m.Slots[row].ChannelKey);
+            m.Slots.RemoveAt(row);
+            m.RowCountOverride = m.Slots.Count;
+            RebuildCards();
+            SaveSettings();
+            RefreshSpecBadges();
+            Log("[输出] " + DevNameFor(m.DeviceId) + " 已删除声道行 p" + row + "（" + who +
+                "，剩 " + m.Slots.Count + " 行）");
         }
 
         /// <summary>

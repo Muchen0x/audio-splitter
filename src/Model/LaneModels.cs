@@ -45,6 +45,12 @@ namespace StereoSplitter.Model
         public int Volume = 100;           // 主音量: 写设备端点音量 (端点不可用时回落为增益)
         public bool Mute;
         public bool Multi;
+        /// <summary>
+        /// 用户手动增删多声道行后锁定的行数 (0 = 跟随设备物理声道数)。
+        /// <para>没有这个字段时 EnsureSlots 每次规范化都把行数拉回设备物理声道数，
+        /// 用户点「+」「−」调好的行数会在下一次换设备/加载配置时凭空消失。</para>
+        /// </summary>
+        public int RowCountOverride;
         public readonly List<ChannelSlot> Slots = new List<ChannelSlot>();
     }
 }

@@ -251,7 +251,7 @@ namespace StereoSplitter
     }
 
     /// <summary><see cref="RoundButton"/> 可以画的自绘符号 (不依赖字体)。</summary>
-    enum ButtonGlyph { None, Plus, Nut, SquarePlus, Cross, Refresh, TriangleDown, TriangleRight, More, LogOn, LogOff, Tray }
+    enum ButtonGlyph { None, Plus, Minus, Nut, SquarePlus, Cross, Refresh, TriangleDown, TriangleRight, More, LogOn, LogOff, Tray }
 
     /// <summary>
     /// 自绘圆角矩形按钮。
@@ -3929,6 +3929,26 @@ namespace StereoSplitter
                     // 按默认比例 (≈0.85 倍按钮边长) 画出来会大出一圈, 抢掉标题的注意力。
                     DrawNut(g, cx, cy, Math.Min(Width, Height) * 0.0266f * GlyphScale, icon,
                         (hot || down) ? (down ? PressBack : HoverBack) : back);
+                    break;
+
+                case ButtonGlyph.Plus:
+                case ButtonGlyph.Minus:
+                    // 输出卡片里的「增删声道行」: 无框的 + / − (与「×」同一支圆头笔画)。
+                    // 与 SquarePlus 的区别是**不画方框** —— 这两个键挤在每行末尾,
+                    // 再套一个框就成了两个小方块, 和整张卡片的轻量感不符。
+                    {
+                        float arm = Math.Min(Width, Height) * 0.225f;   // 20px → ±4.5
+                        using (var p = new Pen(icon, 1.7f)
+                        {
+                            StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                            EndCap = System.Drawing.Drawing2D.LineCap.Round
+                        })
+                        {
+                            g.DrawLine(p, cx - arm, cy, cx + arm, cy);
+                            if (glyph == ButtonGlyph.Plus)
+                                g.DrawLine(p, cx, cy - arm, cx, cy + arm);
+                        }
+                    }
                     break;
 
                 case ButtonGlyph.SquarePlus:

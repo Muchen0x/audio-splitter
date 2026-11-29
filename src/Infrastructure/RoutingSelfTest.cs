@@ -602,16 +602,24 @@ namespace StereoSplitter
                 models.Add(c);
             }
             Check("16 卡校验通过", LaneSettingsCodec.Validate(models) == null);
+            // 用户点过 +/− 的行数要单独记下来: 否则下次规范化会被设备物理声道数拉回去
+            models[0].RowCountOverride = 3;
             var store = new SettingsStore(Path.Combine(Path.GetTempPath(), "selftest_codec.ini"));
             try
             {
                 LaneSettingsCodec.Encode(store, models);
                 Check("OutCount=16", store.GetInt("OutCount", -1) == 16);
                 Check("Out0.ChCount=8", store.GetInt("Out0.ChCount", -1) == 8);
+                Check("Out0.RowCountOverride=3", store.GetInt("Out0.RowCountOverride", -1) == 3);
+                var snap = SpecProfileStore.Capture(store);
+                Check("配置快照带上自定义行数", snap.ContainsKey("Out0.RowCountOverride")
+                    && snap["Out0.RowCountOverride"] == "3");
 
                 var back = new List<OutputCardModel>();
                 LaneSettingsCodec.Decode(store, back);
                 Check("回读 16 卡", back.Count == 16);
+                Check("回读自定义行数", back[0].RowCountOverride == 3);
+                Check("未改过的卡不锁行数", back[15].RowCountOverride == 0);
                 Check("回读 8 行", back[15].Slots.Count == 8);
                 Check("回读行音量 47", back[15].Slots[7].Volume == 47);
             }

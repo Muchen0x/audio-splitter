@@ -31,6 +31,11 @@ namespace StereoSplitter
         /// <para>只有多声道卡片才有: 单声道卡片没有"下面那些行"可收。</para>
         /// </summary>
         public readonly GearButton btnRowsToggle;
+        /// <summary>
+        /// 多声道卡片主音量行右端的「+」: 在「×」正下方那一列新增一个声道行 (截图形如 声道▾ + 滑条 + 百分比)。
+        /// 单声道卡片没有可增删的行, 不显示。
+        /// </summary>
+        public readonly GearButton btnAddRow;
 
         /// <summary>
         /// 用户主动**展开**过的设备 id (进程内视图状态)。
@@ -80,6 +85,7 @@ namespace StereoSplitter
                 rows[i].Cmb.Visible = !collapsed;
                 rows[i].Vol.Visible = !collapsed;
                 rows[i].Lbl.Visible = !collapsed;
+                rows[i].Btn.Visible = !collapsed;
             }
 
             int h = collapsed ? CardHeight : HeightFor(rows.Count);
@@ -118,6 +124,8 @@ namespace StereoSplitter
             public RoundedCombo Cmb;
             public VolumeSlider Vol;
             public Label Lbl;
+            /// <summary>行尾「−」: 与「×」同列, 删这一行。</summary>
+            public GearButton Btn;
         }
 
         readonly List<SlotRow> rows = new List<SlotRow>();
@@ -130,6 +138,8 @@ namespace StereoSplitter
         bool syncing;
         /// <summary>运行中: 单/多声道形态不可切（会改设备的物理声道数 = 链路级）。</summary>
         bool shapeLocked;
+        /// <summary>运行中: 增删声道行/换设备/删卡都禁用。</summary>
+        bool structuralLocked;
         /// <summary>启动中: 声道下拉整体禁用（新建的行要跟上这个状态）。</summary>
         bool channelLocked;
         /// <summary>启动中: 音量条整体禁用（新建的行要跟上这个状态）。</summary>
@@ -142,6 +152,10 @@ namespace StereoSplitter
         /// <summary>音量拖动中(连续)。运行中热更新用; 第二参数 true = 拖的是多声道行(增益)。</summary>
         public event Action<OutputCardControl, bool> VolumeScrolled;
         public event Action<OutputCardControl> RemoveRequested;
+        /// <summary>点主音量行右端的「+」新增一个多声道行。</summary>
+        public event Action<OutputCardControl> AddRowRequested;
+        /// <summary>点某行右端的「−」删除该行 (第二参数 = 行下标)。</summary>
+        public event Action<OutputCardControl, int> RemoveRowRequested;
         /// <summary>运行中试图切换单/多声道形态 → 已被拦下并回滚（调用方负责提示）。</summary>
         public event Action<OutputCardControl> ShapeBlocked;
 
@@ -268,23 +282,8 @@ namespace StereoSplitter
                 Glyph = ButtonGlyph.Cross,
                 Size = new Size(20, 20)
             };
-            // 贴死在卡片右边缘的按钮 (「×」和「行折叠键」) 会压住卡片自己那条右边框和圆角弧。
-            // 子控件在父容器之后绘制, 被压住的那一段不会自己回来 —— 让它们在画完自己之后再补一遍。
-            // 坐标换算: 按钮坐标 → 卡片坐标 (平移回去), 再把裁剪限制在按钮自己那块。
-            void PatchOwnerFrame(GearButton b)
-            {
-                b.OwnerFrame = g =>
-                {
-                    var st = g.Save();
-                    g.TranslateTransform(-b.Left, -b.Top);
-                    g.SetClip(new Rectangle(b.Left, b.Top, b.Width, b.Height),
-                        System.Drawing.Drawing2D.CombineMode.Intersect);
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                    PaintFrame(g, false);
-                    g.Restore(st);
-                };
-            }
+            // 贴死在卡片右边缘的按钮 (「×」和下面一列 +/−) 会压住卡片自己那条右边框和圆角弧。
+            // 让它们在画完自己之后再补一遍 (见 PatchOwnerFrame)。
             PatchOwnerFrame(btnRemove);
 
             // 第二行: 喇叭(静音开关) + 滑条 + 百分比。
@@ -326,10 +325,26 @@ namespace StereoSplitter
             // 它和「×」同列贴右边缘 (见 LayoutControls), 同样要补画被盖住的那段边框
             PatchOwnerFrame(btnRowsToggle);
 
+            // 「+」: 主音量行右端、折叠键正下方, 与下面各行的「−」排成一条竖带 (都在「×」同列)。
+            btnAddRow = new GearButton
+            {
+                Glyph = ButtonGlyph.Plus,
+                Size = new Size(20, 20),
+                TabStop = true,
+                AccessibleRole = AccessibleRole.PushButton,
+                AccessibleName = "新增声道行"
+            };
+            btnAddRow.Click += (s, e) =>
+            {
+                var h = AddRowRequested;
+                if (h != null) h(this);
+            };
+            PatchOwnerFrame(btnAddRow);
+
             Controls.AddRange(new Control[]
             {
                 cmbDevice, cmbChannel, nudShell, btnRowsToggle, btnRemove,
-                btnMute, volTrack, lblVol
+                btnMute, volTrack, lblVol, btnAddRow
             });
 
             LayoutControls();
@@ -397,7 +412,34 @@ namespace StereoSplitter
             tip.SetToolTip(volTrack, "主音量。\n单声道卡片: 写该设备的端点音量(与系统音量条双向同步, 停止时还原)。\n多声道卡片: 同样是设备端点音量; 各声道的微调在下方各行。\n双击百分比可复位 100%。\n运行中可调。");
             tip.SetToolTip(btnMute, "点击静音 / 取消静音这台设备 (写设备端点 Mute, 停止时还原)。\n音量拖到 0 会自动静音, 拖回去自动恢复。\n运行中可调。");
             tip.SetToolTip(btnRemove, "移除这张输出卡片 (整台设备)。\n运行中不可移除（会改变链路），需先停止分流。");
+            tip.SetToolTip(btnAddRow, "新增一个声道行: 一行 = 这台设备的一个物理声道, 可单独选逻辑声道与音量。\n新增后会自动展开下面的行。\n运行中不可增删行（会改变设备的物理声道数），需先停止分流。");
             SyncRowsToggle();       // 初始图标方向 / 提示 / 无障碍描述 (要先有 tip 才能设)
+        }
+
+        /// <summary>
+        /// 贴死在卡片右边缘的按钮会压住卡片自己的边框与圆角弧。子控件在父容器之后绘制,
+        /// 被压住的那一段不会自己回来 —— 让按钮画完自己之后按按钮坐标把父容器外框补一遍。
+        /// </summary>
+        void PatchOwnerFrame(GearButton b)
+        {
+            b.OwnerFrame = g =>
+            {
+                var st = g.Save();
+                g.TranslateTransform(-b.Left, -b.Top);
+                g.SetClip(new Rectangle(b.Left, b.Top, b.Width, b.Height),
+                    System.Drawing.Drawing2D.CombineMode.Intersect);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                PaintFrame(g, false);
+                g.Restore(st);
+            };
+        }
+
+        /// <summary>新增行时自动展开: 否则点了「+」却看不到新行, 像是没生效。</summary>
+        internal static void ExpandRowsFor(string deviceId)
+        {
+            if (deviceId == null) deviceId = "";
+            rowsExpanded.Add(deviceId);
         }
 
         /// <summary>
@@ -471,6 +513,19 @@ namespace StereoSplitter
                 Height = 20,
                 TextAlign = ContentAlignment.MiddleLeft
             };
+            // 行尾「−」: 与「×」「+」同列 (卡片最右 20px), 删的是这一行而不是整张卡。
+            r.Btn = new GearButton
+            {
+                Glyph = ButtonGlyph.Minus,
+                Size = new Size(20, 20),
+                TabStop = true,
+                AccessibleRole = AccessibleRole.PushButton,
+                AccessibleName = "删除声道行",
+                Enabled = !structuralLocked
+            };
+            PatchOwnerFrame(r.Btn);
+            if (tip != null) tip.SetToolTip(r.Btn,
+                "删除这个声道行 (这台设备的一个物理声道)。\n只删这一行, 不影响其它行与卡片本身;\n多声道卡片至少保留一行。\n运行中不可删（会改变设备物理声道数），需先停止分流。");
 
             r.Cmb.SelectedIndexChanged += (s, e) => { if (!syncing) Fire(); };
             r.Vol.ValueChanged += (s, e) =>
@@ -483,8 +538,16 @@ namespace StereoSplitter
             r.Vol.MouseUp += (s, e) => Fire();
             r.Vol.KeyUp += (s, e) => Fire();
             r.Lbl.DoubleClick += (s, e) => { r.Vol.Value = 100; Fire(); };
+            // 行号现算: 卡片增删行会整批重建, 用行对象反查下标不会留下过期的索引。
+            r.Btn.Click += (s, e) =>
+            {
+                var h = RemoveRowRequested;
+                if (h == null) return;
+                int i = rows.IndexOf(r);
+                if (i >= 0) h(this, i);
+            };
 
-            Controls.AddRange(new Control[] { r.Cmb, r.Vol, r.Lbl });
+            Controls.AddRange(new Control[] { r.Cmb, r.Vol, r.Lbl, r.Btn });
             rows.Add(r);
         }
 
@@ -494,9 +557,11 @@ namespace StereoSplitter
             Controls.Remove(r.Cmb);
             Controls.Remove(r.Vol);
             Controls.Remove(r.Lbl);
+            Controls.Remove(r.Btn);
             r.Cmb.Dispose();
             r.Vol.Dispose();
             r.Lbl.Dispose();
+            r.Btn.Dispose();
             rows.RemoveAt(index);
         }
 
@@ -561,6 +626,11 @@ namespace StereoSplitter
 
             bool multi = rows.Count > 0;
             btnRowsToggle.Visible = multi;
+            // 「+」: 折叠键正下方、主音量行右端, 与「×」同一列贴卡片右边缘。
+            // 单声道卡片不显示 (没有可增删的行), 但右侧那条 20px 动作列始终留着,
+            // 于是单/多声道卡片的滑条列依然对齐。
+            btnAddRow.Visible = multi;
+            btnAddRow.Location = new Point(btnRemove.Left, btnRowsToggle.Bottom);
 
             // 横向链恒定从「×」左侧一个缝起算 (不看 multi): 单声道卡片不显示折叠键,
             // 但它那块位置仍然空着, 延迟壳不会被推右 —— 跨卡片列对齐 (用户要求)。
@@ -579,9 +649,10 @@ namespace StereoSplitter
             btnMute.Location = new Point(pad, row2 - Dpi.S(1));
             int volX = btnMute.Right + Dpi.S(6);
             volTrack.Location = new Point(volX, row2);
-            // 右侧只留 pad: 百分比右缘与第一行的「×」右缘落在同一条竖线上。
-            // 公式里那个 8 是滑条与百分比之间的间隙 —— 百分比不是紧贴滑条, 少减它会直接顶出卡片右缘。
-            volTrack.Width = Math.Max(Dpi.S(120), w - volX - (Dpi.S(8) + lblVol.Width + pad));
+            // 右侧留给「×」下面那一列 +/− 按钮 (6px 缝): 百分比右缘收在按钮左边,
+            // 不再顶到卡片边缘 —— 否则「+」会压住百分比。公式里的 8 是滑条与百分比之间的间隙。
+            int actionLeft = btnRemove.Left - Dpi.S(6);
+            volTrack.Width = Math.Max(Dpi.S(120), actionLeft - volX - (Dpi.S(8) + lblVol.Width));
             lblVol.Location = new Point(volTrack.Right + Dpi.S(8), row2);
 
             // 多声道行: [声道▾] [滑条] n%
@@ -599,8 +670,10 @@ namespace StereoSplitter
                 r.Cmb.Location = new Point(Dpi.S(8), y);
                 int rowVolX = r.Cmb.Right + Dpi.S(8);
                 r.Vol.Location = new Point(rowVolX, y + mid);
-                r.Vol.Width = Math.Max(Dpi.S(100), w - rowVolX - (Dpi.S(8) + r.Lbl.Width + pad));
+                r.Vol.Width = Math.Max(Dpi.S(100), actionLeft - rowVolX - (Dpi.S(8) + r.Lbl.Width));
                 r.Lbl.Location = new Point(r.Vol.Right + Dpi.S(8), y + mid);
+                // 「−」与「×」「+」同列, 垂直居中在行内 (与 22 高下拉对齐)。
+                r.Btn.Location = new Point(btnRemove.Left, y + mid);
             }
         }
 
@@ -809,8 +882,12 @@ namespace StereoSplitter
         /// <summary>链路级: 运行中禁用换设备 / 移除卡片 (换端点必须重建链路)。</summary>
         public void SetStructuralLock(bool locked)
         {
+            structuralLocked = locked;
             cmbDevice.Enabled = !locked;
             btnRemove.Enabled = !locked;
+            // 增删行 = 改设备物理声道数, 与换设备/删卡同属链路级, 运行中不可用。
+            btnAddRow.Enabled = !locked;
+            for (int i = 0; i < rows.Count; i++) rows[i].Btn.Enabled = !locked;
         }
 
         /// <summary>延迟: 只在"启动中"禁用。运行中改延迟只动本路的延迟线深度,

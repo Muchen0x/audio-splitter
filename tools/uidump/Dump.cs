@@ -41,6 +41,135 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 批172: 多声道卡片的 +/− 探针。+/− 在「×」正下方那一列, 分别增删声道行;
+            // 行数写进 Out*.RowCountOverride, 规范化不再把它拉回设备物理声道数。
+            if (args.Length >= 1 && args[0] == "rowadd")
+            {
+                string raDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-rowadd-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(raDir);
+                Type ap3 = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setAp3 = (fldName, v) =>
+                    ap3.GetField(fldName, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setAp3("dataDir", raDir); setAp3("portable", true);
+                setAp3("resolved", true); setAp3("resolveNote", null);
+
+                var mf3 = new MainForm();
+                mf3.StartPosition = FormStartPosition.Manual;
+                mf3.Location = new Point(30, 40);
+                mf3.TopMost = true;
+                mf3.Show(); mf3.Activate();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(45); }
+
+                var models3 = Field(mf3, "models") as List<OutputCardModel>;
+                var probeModel = new OutputCardModel
+                {
+                    DeviceId = "rowadd-probe-device", Multi = true, RowCountOverride = 2, Volume = 100
+                };
+                probeModel.Slots.Add(new ChannelSlot { ChannelKey = "FL", Volume = 100 });
+                probeModel.Slots.Add(new ChannelSlot { ChannelKey = "FR", Volume = 80 });
+                models3.Add(probeModel);
+                typeof(OutputCardControl).GetMethod("ExpandRowsFor",
+                    BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
+                    .Invoke(null, new object[] { probeModel.DeviceId });
+                mf3.GetType().GetMethod("RebuildCards",
+                    BindingFlags.Instance | BindingFlags.NonPublic).Invoke(mf3, null);
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
+
+                var cards3 = Field(mf3, "cards") as List<OutputCardControl>;
+                var cc = cards3[cards3.Count - 1];
+                var plus = Field(cc, "btnAddRow") as StereoSplitter.GearButton;
+                var cross = cc.btnRemove;
+                var toggle = cc.btnRowsToggle;
+                var rows3 = Field(cc, "rows") as System.Collections.IList;
+                var minus0 = Field(rows3[0], "Btn") as StereoSplitter.GearButton;
+                var minus1 = Field(rows3[1], "Btn") as StereoSplitter.GearButton;
+                var vol0 = Field(rows3[0], "Vol") as Control;
+                var lbl0 = Field(rows3[0], "Lbl") as Control;
+                string glyphOf(Control b)
+                {
+                    object gv = Field(b, "glyph");
+                    return gv != null ? gv.ToString() : "null";
+                }
+                bool addGeom = plus != null && plus.Visible && plus.Enabled
+                    && glyphOf(plus) == "Plus" && plus.Left == cross.Left
+                    && plus.Top == toggle.Bottom;
+                bool minusGeom = minus0 != null && minus1 != null
+                    && minus0.Visible && minus1.Visible && minus0.Enabled && minus1.Enabled
+                    && glyphOf(minus0) == "Minus" && glyphOf(minus1) == "Minus"
+                    && minus0.Left == cross.Left && minus1.Left == cross.Left
+                    && minus1.Top == minus0.Top + StereoSplitter.OutputCardControl.RowHeight;
+                bool noOverlap = cc.volTrack.Right < plus.Left && cc.lblVol.Right <= plus.Left - 2
+                    && vol0.Right < lbl0.Left && lbl0.Right <= minus0.Left - 2;
+                Console.Out.WriteLine("ROWADD-GEOM plus=" + glyphOf(plus) + "@" + plus.Left + "," + plus.Top
+                    + " cross=" + cross.Left + "," + cross.Top
+                    + " minus=" + glyphOf(minus0) + "@" + minus0.Left + "," + minus0.Top
+                    + " verdict=" + (addGeom && minusGeom && noOverlap ? "OK" : "FAIL<<<"));
+
+                var onClick = typeof(Control).GetMethod("OnClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                onClick.Invoke(plus, new object[] { EventArgs.Empty });
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
+                cards3 = Field(mf3, "cards") as List<OutputCardControl>;
+                var cc2 = cards3[cards3.Count - 1];
+                var rowsAfterAdd = Field(cc2, "rows") as System.Collections.IList;
+                bool addWorked = cc2.RowCount == 3 && probeModel.Slots.Count == 3
+                    && probeModel.RowCountOverride == 3 && rowsAfterAdd.Count == 3
+                    && (Field(rowsAfterAdd[2], "Btn") as StereoSplitter.GearButton).Visible;
+                Console.Out.WriteLine("ROWADD-ADD rows=" + cc2.RowCount
+                    + " model=" + probeModel.Slots.Count + " override=" + probeModel.RowCountOverride
+                    + " verdict=" + (addWorked ? "OK" : "FAIL<<<"));
+
+                var minusMid = Field(rowsAfterAdd[1], "Btn") as StereoSplitter.GearButton;
+                onClick.Invoke(minusMid, new object[] { EventArgs.Empty });
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
+                cards3 = Field(mf3, "cards") as List<OutputCardControl>;
+                var cc3 = cards3[cards3.Count - 1];
+                bool delWorked = cc3.RowCount == 2 && probeModel.Slots.Count == 2
+                    && probeModel.RowCountOverride == 2
+                    && probeModel.Slots[1].ChannelKey == "FL";
+                Console.Out.WriteLine("ROWADD-DEL rows=" + cc3.RowCount
+                    + " model=" + probeModel.Slots.Count + " override=" + probeModel.RowCountOverride
+                    + " ch1=" + probeModel.Slots[1].ChannelKey
+                    + " verdict=" + (delWorked ? "OK" : "FAIL<<<"));
+
+                // 持久化: 行数必须进 ini, 否则下次启动/规范化又变回设备物理声道数
+                var ini = new StereoSplitter.Infrastructure.SettingsStore(
+                    System.IO.Path.Combine(raDir, "SplitterGUI.ini"));
+                ini.Load();
+                int persisted = -1;
+                for (int i = 0; i < models3.Count; i++)
+                    if (models3[i] == probeModel) persisted = ini.GetInt("Out" + i + ".RowCountOverride", -1);
+                Console.Out.WriteLine("ROWADD-PERSIST override=" + persisted
+                    + " verdict=" + (persisted == 2 ? "OK" : "FAIL<<<"));
+
+                // 运行中禁用: 增删行会改设备物理声道数
+                var stateField = mf3.GetType().GetField("state",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var oldState = stateField.GetValue(mf3);
+                stateField.SetValue(mf3, StereoSplitter.Model.AppState.Running);
+                mf3.GetType().GetMethod("ApplyUiLock",
+                    BindingFlags.Instance | BindingFlags.NonPublic).Invoke(mf3, null);
+                var rowsLocked = Field(cc3, "rows") as System.Collections.IList;
+                var minusLocked = Field(rowsLocked[0], "Btn") as StereoSplitter.GearButton;
+                bool lockOk = !cc3.btnAddRow.Enabled && !minusLocked.Enabled;
+                stateField.SetValue(mf3, oldState);
+                Console.Out.WriteLine("ROWADD-LOCK verdict=" + (lockOk ? "OK" : "FAIL<<<"));
+
+                mf3.Height = Math.Max(mf3.Height, 820);
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
+                using (var bmp = new Bitmap(mf3.Width, mf3.Height))
+                {
+                    using (var g = Graphics.FromImage(bmp))
+                        g.CopyFromScreen(mf3.Location, Point.Empty, mf3.Size);
+                    bmp.Save("rowadd.png", System.Drawing.Imaging.ImageFormat.Png);
+                }
+                Console.Out.WriteLine("ROWADD-SHOT -> rowadd.png");
+                mf3.Close();
+                try { System.IO.Directory.Delete(raDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             // 批168: 「配置」管理探针 —— 第6行 / 停止态置灰 / 子菜单与缓冲档位同款外观 /
             // 每行无框 × / 底部保存项 / 保存自定义名 / 加载即时生效 / 删除确认。
             // 全部在临时 ini 目录里跑, 绝不碰用户真实配置。

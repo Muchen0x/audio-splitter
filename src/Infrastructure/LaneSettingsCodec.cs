@@ -74,9 +74,12 @@ namespace StereoSplitter.Infrastructure
                         });
                     }
 
-                    if (multi)
-                    {
-                        m.Multi = true;                 // 行数由 NormalizeModels 按设备声道数补齐
+                if (multi)
+                {
+                    m.Multi = true;
+                    // 用户手动增删过的行数优先; 没改过(0)才交给 NormalizeModels 按设备声道数补齐
+                    m.RowCountOverride = Math.Max(0, Math.Min(MaxSlotsPerCard,
+                        settings.GetInt(pk + "RowCountOverride", 0)));
                         if (m.Slots.Count == 0) m.Slots.Add(new ChannelSlot { ChannelKey = "FL", Volume = 100 });
                     }
                     else
@@ -140,6 +143,7 @@ namespace StereoSplitter.Infrastructure
                 settings.Put(pk + "Volume", m.Volume.ToString());
                 settings.Put(pk + "Mute", m.Mute ? "1" : "0");
                 settings.Put(pk + "Multi", m.Multi ? "1" : "0");
+                settings.Put(pk + "RowCountOverride", m.Multi ? m.RowCountOverride.ToString() : "0");
                 int slotCount = Math.Min(m.Slots.Count, MaxSlotsPerCard);
                 settings.Put(pk + "ChCount", slotCount.ToString());
                 for (int s = 0; s < slotCount; s++)
