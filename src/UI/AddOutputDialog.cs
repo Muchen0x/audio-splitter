@@ -19,6 +19,7 @@ namespace StereoSplitter
         // 内容整体让出这一条; 关闭键与主窗口窗口键同宽。几何全部用设计像素,
         // Load 里的 Dpi.ScaleForm 统一乘 DPI。
         const int TitleBarDesignHeight = 32;
+        const int BodyH = 188;                  // 标题栏以下的设计高度 (两行标签在上 + 下拉 + 按钮)
 
         CaptionButton titleClose;               // 标题栏右端关闭键 (中性灰悬停, 批115)
 
@@ -78,9 +79,10 @@ namespace StereoSplitter
             DoubleBuffered = true;
             // 背景与主窗口同支 SystemColors.Control, 不再是纯白 (白底会和主窗口分出两截)。
             BackColor = SystemColors.Control;
-            // 用设计像素写: 内容高 144 + 标题栏 32; Load 里 Dpi.ScaleForm 统一乘 DPI。
+            // 批171: 两行标签改到控件上方 (与保存配置窗同一手法) → 内容需要多两行.height,
+            // 内容高 188 + 标题栏 32; Load 里 Dpi.ScaleForm 统一乘 DPI。
             Padding = new Padding(0, TitleBarDesignHeight, 0, 0);
-            ClientSize = new Size(330, 144 + TitleBarDesignHeight);
+            ClientSize = new Size(330, BodyH + TitleBarDesignHeight);
             Font = new Font("Microsoft YaHei UI", 9F);
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             titleClose = new CaptionButton(CaptionGlyph.Close)
@@ -92,19 +94,20 @@ namespace StereoSplitter
             titleClose.Click += (s, e) => { DialogResult = DialogResult.Cancel; };
 
             // —— 布局 (设计像素, 相对内容区) ——
-            // 左右对称: 标签距左 16, 下拉右缘距右 16; 两行行距一致 (16/54, 均高 26)。
-            const int M = 16;               // 窗口左右留白
-            const int ComboX = 104;         // 下拉与标签的分栏线 (标签 AutoSize, 右端约 98)
-            const int ComboW = 330 - ComboX - M;
-            const int Row1Y = 16, Row2Y = 54;
+            // 批171: 按用户要求, 标签改到下拉**上方** (与保存配置窗「配置名称:」同款),
+            // 下拉占满内容宽 (左右留白都 16)。两组间距 62, 按钮贴底留白 16。
+            const int M = 16;                   // 窗口左右留白
+            const int ComboW = 330 - M * 2;     // 下拉占满内容宽
+            const int Row1LabelY = 12, Row1ComboY = 34;
+            const int Row2LabelY = 74, Row2ComboY = 96;
             int top = TitleBarDesignHeight;
 
-            var lblDev = new Label { Text = "输出到设备:", Location = new Point(M, Row1Y + 5 + top), AutoSize = true };
-            var lblChan = new Label { Text = "负责声道:", Location = new Point(M, Row2Y + 5 + top), AutoSize = true };
-            cmbDevice.Location = new Point(ComboX, Row1Y + top);
-            cmbDevice.Size = new Size(ComboW, 26);
-            cmbChannel.Location = new Point(ComboX, Row2Y + top);
-            cmbChannel.Size = new Size(ComboW, 26);
+            var lblDev = new Label { Text = "输出到设备:", Location = new Point(M, Row1LabelY + top), AutoSize = true };
+            var lblChan = new Label { Text = "负责声道:", Location = new Point(M, Row2LabelY + top), AutoSize = true };
+            cmbDevice.Location = new Point(M, Row1ComboY + top);
+            cmbDevice.Size = new Size(ComboW, 28);
+            cmbChannel.Location = new Point(M, Row2ComboY + top);
+            cmbChannel.Size = new Size(ComboW, 28);
             // 批115: 弹窗里的下拉不画蓝色焦点框 (用户要求; 弹层展开中本来也不画)
             cmbDevice.FocusCueEnabled = false;
             cmbChannel.FocusCueEnabled = false;
@@ -132,7 +135,7 @@ namespace StereoSplitter
 
             // —— 按钮组: 取消在左、添加在右 (批115 用户要求互换), 三处留白 (左端/中缝/右端)
             //    严格等宽 58; 两按钮字体/边框/文字色完全一致 (批113) ——
-            int btnY = 144 - M - BtnH;      // 100, 底部留白 = 左右留白 = 16
+            int btnY = BodyH - M - BtnH;    // 底部留白 = 左右留白 = 16
             int btnLeft = (330 - (BtnW * 2 + BtnGap)) / 2;   // = 58
             btnCancel = new RoundButton
             {

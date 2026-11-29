@@ -220,8 +220,13 @@ namespace StereoSplitter
                             innerPadded = inner.Left > 0 && inner.Top > 0
                                 && inner.Right <= ndShell.ClientSize.Width && inner.Bottom <= ndShell.ClientSize.Height;
                         }
+                        Control ndCancel = null;
+                        foreach (Control nc in nd.Controls)
+                            if (nc is RoundButton && ((RoundButton)nc).Text == "取消") ndCancel = nc;
+                        // 批171: 保存左、取消右 (与添加设备对话框一致)
+                        bool btnOrder = ndOk != null && ndCancel != null && ndOk.Left < ndCancel.Left;
                         bool stacked = ndLbl != null && ndShell != null && ndHint != null && ndOk != null
-                            && !hasExist && innerPadded
+                            && !hasExist && innerPadded && btnOrder
                             && ndLbl.Bottom <= ndShell.Top && ndShell.Bottom <= ndHint.Top
                             && ndHint.Bottom <= ndOk.Top;
                         int dx = nd.Left + nd.Width / 2, dy = nd.Top + nd.Height / 2;
@@ -3209,6 +3214,26 @@ namespace StereoSplitter
                         && ok.Size == cancel.Size
                         && dev.Right == chan.Right && dlg.Padding.Top == Dpi.S(32)
                         ? "OK" : "FAIL<<<"));
+
+                // 批171: 标签改到下拉上方 —— 找 Label「输出到设备:」「负责声道:」,
+                // 底边应 <= 对应下拉顶边; 下拉左右留白 16 且等宽。
+                Control lblDev = null, lblChan = null;
+                foreach (Control lc in dlg.Controls)
+                {
+                    if (lc is Label)
+                    {
+                        if (((Label)lc).Text == "输出到设备:") lblDev = lc;
+                        else if (((Label)lc).Text == "负责声道:") lblChan = lc;
+                    }
+                }
+                bool labelsAbove = lblDev != null && lblChan != null && dev != null && chan != null
+                    && lblDev.Bottom <= dev.Top && lblChan.Bottom <= chan.Top
+                    && dev.Left == Dpi.S(16) && chan.Left == dev.Left
+                    && dlg.ClientSize.Width - dev.Right == Dpi.S(16)
+                    && dev.Width == chan.Width && dev.Height == Dpi.S(28);
+                Console.Out.WriteLine("ADDDLG-LABELS above=" + labelsAbove
+                    + " dev=" + (dev != null ? dev.Bounds.ToString() : "null")
+                    + " verdict=" + (labelsAbove ? "OK" : "FAIL<<<"));
                 // 批116: 悬浮态截图 —— 反射置 hot, 验证关闭键的圆角浅灰底真实画出来的样子
                 if (close != null)
                 {

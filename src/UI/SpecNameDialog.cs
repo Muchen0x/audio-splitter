@@ -75,10 +75,11 @@ namespace StereoSplitter
             };
             int btnY = BodyH - M - BtnH;
             int btnLeft = (330 - (BtnW * 2 + BtnGap)) / 2;
+            // 批171: 按用户要求「保存」在左、「取消」在右 (与添加设备对话框一致)。
             btnCancel = new RoundButton
             {
                 Text = "取消",
-                Location = new Point(btnLeft, btnY + top),
+                Location = new Point(btnLeft + BtnW + BtnGap, btnY + top),
                 Size = new Size(BtnW, BtnH),
                 Outline = true,
                 FillColor = Color.White,
@@ -89,7 +90,7 @@ namespace StereoSplitter
             btnOk = new RoundButton
             {
                 Text = "保存",
-                Location = new Point(btnLeft + BtnW + BtnGap, btnY + top),
+                Location = new Point(btnLeft, btnY + top),
                 Size = new Size(BtnW, BtnH),
                 Outline = true,
                 FillColor = Color.White,
