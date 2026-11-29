@@ -22,14 +22,15 @@ namespace StereoSplitter
         {
             Console.Out.Flush();   // 探针可能被 timeout 掐死: 关掉块缓冲才看得到挂在哪一步
             Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true });
-            // 截图统一落 test-screenshots/ (批115 用户要求: 根目录不堆 png)。把工作目录切过去
-            // 后, 所有相对文件名的 bmp.Save 都自动进这个目录; 探针 path 参数请用绝对路径。
+            // 截图统一落 <仓库根>/test-screenshots (批115 用户要求: 根目录不堆 png; 批175 收口成
+            // 唯一落点)。切完工作目录后所有相对文件名的 bmp.Save 都自动进这个目录; 探针 path
+            // 参数请用绝对路径。
+            // 批175: 从 CWD 逐级向上找仓库根 (含 .git) 再拼 test-screenshots —— 以前直接拼
+            // CWD, 在 bin/Release/net48 下跑就会另起一份 bin/.../test-screenshots, 图片散成几处。
             try
             {
-                string shotDir = System.IO.Path.Combine(
-                    System.IO.Directory.GetCurrentDirectory(), "test-screenshots");
-                System.IO.Directory.CreateDirectory(shotDir);
-                System.IO.Directory.SetCurrentDirectory(shotDir);
+                System.IO.Directory.SetCurrentDirectory(FindRepoRoot(
+                    System.IO.Directory.GetCurrentDirectory(), "test-screenshots"));
             }
             catch { }   // 目录建不了就维持原状, 别让归档逻辑挡住探针本身
             // CopyFromScreen 按物理像素取屏: 不声明 DPI 感知的话, 高缩放屏上窗口会被系统
@@ -7867,6 +7868,26 @@ namespace StereoSplitter
                 }
             }
             return bad.ToString();
+        }
+
+        /// <summary>
+        /// 批175: 从 <paramref name="startDir"/> 逐级向上找仓库根 (含 .git 或 *.csproj 的目录),
+        /// 返回其下的 <paramref name="subDir"/> 并确保存在 —— 探针截图因此无论从哪个目录
+        /// 启动都只落一处 (以前在 bin/Release/net48 下跑会另起一份截图目录)。
+        /// 一路找不到仓库根时退回"当前目录/subDir"。
+        /// </summary>
+        static string FindRepoRoot(string startDir, string subDir)
+        {
+            string root = null;
+            for (var d = new System.IO.DirectoryInfo(startDir); d != null; d = d.Parent)
+            {
+                if (System.IO.Directory.Exists(System.IO.Path.Combine(d.FullName, ".git"))
+                    || System.IO.File.Exists(System.IO.Path.Combine(d.FullName, "StereoSplitter.csproj")))
+                { root = d.FullName; break; }
+            }
+            string dir = System.IO.Path.Combine(root ?? startDir, subDir);
+            System.IO.Directory.CreateDirectory(dir);
+            return dir;
         }
 
         static object Field(object o, string name)

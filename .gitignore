@@ -23,6 +23,10 @@ SplitterGUI.ini
 docs/
 SplitterGUI.ini.bak
 
-# uidump 截图输出 (临时验证用): 根目录与 test-screenshots/ 下的 png 全是探针产物
+# uidump 截图输出 (临时验证用)。批175: 唯一落点是 test-screenshots/
+#   test-screenshots/*.png      最近一次跑探针的产物
+#   test-screenshots/uidump/    按探针分组的产物
+# 不用时手动跑 tools\clean-screenshots.cmd -Days N 即可 (移进回收站)。
+# docs/artifacts 的配图是文档用的, 随 docs/ 一起忽略, 不属于探针产物。
 /*.png
 /test-screenshots/
