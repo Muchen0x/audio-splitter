@@ -156,6 +156,8 @@ src/
   Model/          纯数据模型：输出卡片 / 声道行 / 内核输入的"路" (无控件依赖)
   UI/             主窗体、输出卡片、卡片 → 路由模型翻译 (LaneRouting)
 tools/uidump/     布局量测工具：实例化真实窗口，打印控件边界/重叠/文字截断
+tools/clean-screenshots.cmd  手动清理 test-screenshots 里 N 天前的 png（移进回收站）
+test-screenshots/ 探针截图的唯一落点：从任何目录启动探针都落这里（不入库）
 CHANGELOG.md      更新日志 (版本号以 csproj 的 <Version> 为单一来源)
 app.ico           程序图标 (生成脚本在本地的 docs/artifacts/make_icon.py)
 SplitterGUI.cmd   启动脚本：增量构建后运行 bin/Release/net48/音频分流.exe
@@ -164,7 +166,7 @@ docs/  log/       本地资料与运行日志，均不入库
 ```
 
 代码风格与行尾由 `.editorconfig` / `.gitattributes` 统一：仓库内 **LF**、UTF-8 **无 BOM**，
-两个 `.cmd` 例外（CRLF，`cmd.exe` 对 LF 批处理不可靠）。
+`.cmd` 例外（CRLF，`cmd.exe` 对 LF 批处理不可靠；`clean-screenshots.ps1` 是 PowerShell 脚本，纯 ASCII）。
 
 配置文件仍为 `SplitterGUI.ini`（不入库；程序改名后沿用旧名，老用户升级不会丢设置），随 exe 同目录，因此现在位于 `bin\Release\net48\`。
 根目录刻意不放 exe / ini 副本：那份副本会与源码脱节，双击到的往往是几天前的旧二进制。

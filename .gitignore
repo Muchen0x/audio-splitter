@@ -23,6 +23,13 @@ SplitterGUI.ini
 docs/
 SplitterGUI.ini.bak
 
+# 探针/回归跑出来的临时输出记录 (uidump 里真源码只有 Dump.cs + uidump.csproj;
+# commitmsg-batch*.txt 是已入库的提交信息草稿, 故豁免)。批176: 这类 txt 曾堆积
+# 到 1583 个未跟踪文件, 一并清掉并加此规则。
+tools/uidump/*.txt
+!/tools/uidump/commitmsg-batch*.txt
+/probe-*.txt
+
 # uidump 截图输出 (临时验证用)。批175: 唯一落点是 test-screenshots/
 #   test-screenshots/*.png      最近一次跑探针的产物
 #   test-screenshots/uidump/    按探针分组的产物
