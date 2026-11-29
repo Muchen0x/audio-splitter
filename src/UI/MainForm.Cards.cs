@@ -1163,20 +1163,7 @@ namespace StereoSplitter
                 return;
             }
 
-            var list = new List<CalibLane>();
-            var seen = new HashSet<string>();
-            for (int i = 0; i < cards.Count; i++)
-            {
-                string id = SafeDeviceId(cards[i].SelectedDeviceIndex);
-                if (string.IsNullOrEmpty(id)) continue;   // 未选设备 / 「已保存设备当前不可用」占位项
-                if (!seen.Add(id)) continue;              // 同一台设备只测一次 (延迟本来就是设备级的)
-                list.Add(new CalibLane
-                {
-                    DeviceId = id,
-                    Display = CalibLaneDisplayName(id),
-                    CurrentDelayMs = (int)cards[i].nudDelay.Value
-                });
-            }
+            var list = CollectCalibLanes();
 
             if (list.Count < 2)
             {
@@ -1214,11 +1201,36 @@ namespace StereoSplitter
                 return;
             }
             // 批151: 交主窗口外框给校准窗自己算中心 —— 不挂 owner (批128) 也能开在主窗口中间。
-            calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds, captureId);
+            // 批165: 末位回调供校准窗「刷新」重新取一份卡片快照 (表格跟着一起刷新)。
+            calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds, captureId,
+                CollectCalibLanes);
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。
             calibForm.Show();
+        }
+
+        /// <summary>
+        /// 批165: 把「当前卡片 → 待校准输出设备」的组装抽成方法: 打开窗口时用一次,
+        /// 校准窗点「刷新」时再通过回调取一份新快照 (非模态下主窗口可能已经改了延迟/加减卡片)。
+        /// </summary>
+        List<CalibLane> CollectCalibLanes()
+        {
+            var list = new List<CalibLane>();
+            var seen = new HashSet<string>();
+            for (int i = 0; i < cards.Count; i++)
+            {
+                string id = SafeDeviceId(cards[i].SelectedDeviceIndex);
+                if (string.IsNullOrEmpty(id)) continue;   // 未选设备 / 「已保存设备当前不可用」占位项
+                if (!seen.Add(id)) continue;              // 同一台设备只测一次 (延迟本来就是设备级的)
+                list.Add(new CalibLane
+                {
+                    DeviceId = id,
+                    Display = CalibLaneDisplayName(id),
+                    CurrentDelayMs = (int)cards[i].nudDelay.Value
+                });
+            }
+            return list;
         }
 
         /// <summary>当前打开的延迟校准窗 (非模态, 批121); null = 没开。关窗时由 FormClosed 清空。</summary>

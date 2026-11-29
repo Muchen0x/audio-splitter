@@ -3393,6 +3393,67 @@ namespace StereoSplitter
     }
 
     /// <summary>
+    /// 批165: 静态分隔条 —— 与主窗口分隔条**同一套观感** (中间一条 2 物理px 深色细线,
+    /// 左右两端沿面板圆角张开成喇叭口, 中央一段圆头把手条), 但不可拖动。
+    /// <para>给延迟校准窗的「表格 | 日志」分区用: 那里两块是固定的圆角壳, 高度由布局算,
+    /// 不需要拖动改比例, 所以只取主窗口分隔条的画面 —— 路径直接复用
+    /// <see cref="NoFocusSplitContainer.BuildSeamPath"/> 与 <see cref="NoFocusSplitContainer.SeamLine"/>,
+    /// 只是把控件做高, 让喇叭口的圆弧**整段落在控件内** (主窗口那边弧被缝带宽裁掉, 靠让边补画)。</para>
+    /// </summary>
+    class SeamBar : Control
+    {
+        /// <summary>把手条色: 与主窗口缝带把手条同色 (140,140,140)。</summary>
+        static readonly Color ThumbColor = Color.FromArgb(140, 140, 140);
+
+        public SeamBar()
+        {
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            TabStop = false;
+        }
+
+        /// <summary>控件高度: 与主窗口缝带同宽 (6 设计px) —— 上下的留白交给布局去做。</summary>
+        internal static int DesignHeight { get { return Dpi.S(6); } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            // 1) 铺底色 (与窗体同支), 缝条上下与两块壳的留白连成一体
+            using (var b = new SolidBrush(Parent != null ? Parent.BackColor : BackColor))
+                g.FillRectangle(b, 0, 0, Width, Height);
+
+            // 2) 缝线: 中间 2 物理px, 两端用与主窗口**同一条**路径张开成喇叭口
+            //    (BuildSeamPath 的弧会超出控件上下界, 被裁成与主窗口缝带完全一样的一小段)。
+            float r = NoFocusSplitContainer.SeamRadiusPx;
+            float y1 = (Height - 2) / 2f, y2 = Height - (Height - 2) / 2f;
+            float xl = 0.5f, xr = Width - 0.5f;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            if (xr - xl > 2f * r + 2f)
+            {
+                using (var path = NoFocusSplitContainer.BuildSeamPath(xl, xr, y1, y2, r))
+                using (var b = new SolidBrush(NoFocusSplitContainer.SeamLine))
+                    g.FillPath(b, path);
+            }
+            else
+            {
+                // 极窄时退回一根直线 (不外扩, 免得画出半截弧)
+                using (var b = new SolidBrush(NoFocusSplitContainer.SeamLine))
+                    g.FillRectangle(b, xl, y1, Math.Max(0f, xr - xl), Math.Max(1f, y2 - y1));
+            }
+
+            // 3) 中央把手条: 比细线上下各凸 2 物理px, 宽 15% (至少 24px), 正半圆端头
+            float th = Math.Min(Height - 1f, 6f);
+            float tw = Math.Max(24f, Width * 0.15f);
+            float tx = (Width - tw) / 2f;
+            if (th <= 0) return;
+            using (var path = UiDraw.RoundRect(new RectangleF(tx, (Height - th) / 2f, tw, th), th / 2f))
+            using (var b = new SolidBrush(ThumbColor))
+                g.FillPath(b, path);
+        }
+    }
+
+    /// <summary>
     /// 分隔条中央把手条 (批93): 缝带视觉缩成一条 2 物理px 细线后, 把手条"突出一点"
     /// (比线粗, 上下各凸出 2 物理px) 且宽缩半 (30%→15% 缝带可视宽, 用户指定)。
     /// <para>批94 (用户: "不够圆滑"): 原来 Region 裁成胶囊 + 填充同一路径 —— Region

@@ -1451,7 +1451,9 @@ namespace StereoSplitter
                         int micW0 = micZ != null ? micZ.Width : -1;
                         cfZ.ClientSize = new Size(sz0.Width + Dpi.S(120), sz0.Height + Dpi.S(100));
                         for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        int mZ = Dpi.S(12), cwZ = cfZ.ClientSize.Width;
+                        // 批165: 主体已改成"抵到窗口边缘"—— 让边 = Padding.Left(Dpi.S(6)),
+                        // 不再是旧的 Dpi.S(12)。壳宽断言必须读实际让边, 不能写死 12。
+                        int mZ = cfZ.Padding.Left, cwZ = cfZ.ClientSize.Width;
                         // 批129: 底部关闭键已移除 —— 缩放跟随断言不再依赖它, 标题栏 × 仍贴右。
                         bool growOk = lsZ != null && lgZ != null && micZ != null && tcZ != null
                             && lsZ.Width == cwZ - 2 * mZ && lgZ.Width == cwZ - 2 * mZ
@@ -1686,7 +1688,7 @@ namespace StereoSplitter
                         Math.Min(700, Screen.PrimaryScreen.WorkingArea.Width - 80),
                         Math.Min(500, Screen.PrimaryScreen.WorkingArea.Height - 80));
                     bool centerSrc = !System.IO.File.Exists(cardsSrcPath)
-                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds, captureId)");
+                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds, captureId,");
                     using (var cfC = new LatencyCalibrationForm(lanes, 5, delegate { }, false, hostRect))
                     {
                         cfC.Show();
@@ -1723,7 +1725,7 @@ namespace StereoSplitter
                         + " verdict=" + (modeUiOk ? "OK" : "FAIL<<<"));
 
                     bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
-                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds, captureId)");
+                        || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds, captureId,");
                     // 批161: 分流延迟测量拿回环源必须用可靠的 runCaptureId, 不能用 engine.CaptureId
                     // (getter 跨线程/COM 失效时返回 null → 分流在跑却误判"拿不到回环源")。
                     string cardsText = System.IO.File.Exists(cardsSrcPath)
@@ -1817,8 +1819,10 @@ namespace StereoSplitter
                         + " menu=" + (cmsLog != null ? cmsLog.Items.Count.ToString() : "null")
                         + " verdict=" + (logOk ? "OK" : "FAIL<<<"));
 
-                    // 批129: 日志壳高度减半 (设计px 202→101); 底部「关闭」键移除, 标题栏 × 保留。
-                    bool logHalfOk = calibShell != null && Math.Abs(calibShell.Height - Dpi.S(101)) <= 3;
+                    // 批165: 日志区高度 —— 从"固定 101"改成"够看几行"的区间 (中间多了分隔条的
+                    // 上下留白, 日志区会略矮; 窗口拉高时按比例长回来)。
+                    bool logHalfOk = calibShell != null
+                        && calibShell.Height >= Dpi.S(88) && calibShell.Height <= Dpi.S(112);
                     Console.Out.WriteLine("CALIB-LOGHALF h=" + (calibShell != null ? calibShell.Height : -1)
                         + " expect=" + Dpi.S(101) + " verdict=" + (logHalfOk ? "OK" : "FAIL<<<"));
                     bool noBottomClose = Field(cf, "btnClose") == null && titleClose != null;
@@ -1839,6 +1843,211 @@ namespace StereoSplitter
                     Console.Out.WriteLine("CALIB-APPEND text=" + (logBox != null
                             ? logBox.Text.Replace("\r", "\\r").Replace("\n", "\\n") : "null")
                         + " verdict=" + (appendOk ? "OK" : "FAIL<<<"));
+
+                    // 批165: 日志自动到底 —— 追加后插入点必须在文本末尾 (同主窗口行为),
+                    // 否则新日志只会往缓冲里堆, 视图停在上面看不到最新一条。
+                    bool autoBottom = logBox != null && logBox.SelectionStart == logBox.TextLength;
+                    Console.Out.WriteLine("CALIB-LOGBOTTOM sel=" + (logBox != null ? logBox.SelectionStart : -1)
+                        + " len=" + (logBox != null ? logBox.TextLength : -1)
+                        + " verdict=" + (autoBottom ? "OK" : "FAIL<<<"));
+
+                    // 批165: 布局顺序 —— 麦克风 → 状态行 → 按钮行 → 表格 | 分隔条 | 日志。
+                    Control orderMic = Field(cf, "cmbMic") as Control;
+                    Control orderState = Field(cf, "lblState") as Control;
+                    Control orderBtn = Field(cf, "btnStart") as Control;
+                    Control orderList = Field(cf, "listShell") as Control;
+                    Control orderSeam = Field(cf, "seamBar") as Control;
+                    Control orderLog = Field(cf, "logShell") as Control;
+                    bool orderOk = orderMic != null && orderState != null && orderBtn != null
+                        && orderList != null && orderSeam != null && orderLog != null
+                        && orderState.Top >= orderMic.Bottom
+                        && orderBtn.Top >= orderState.Bottom
+                        && orderList.Top >= orderBtn.Bottom
+                        && orderSeam.Top >= orderList.Bottom
+                        && orderLog.Top >= orderSeam.Bottom;
+                    Console.Out.WriteLine("CALIB-ORDER state=" + (orderState != null ? orderState.Top : -1)
+                        + " btn=" + (orderBtn != null ? orderBtn.Top : -1)
+                        + " list=" + (orderList != null ? orderList.Bounds.ToString() : "null")
+                        + " seam=" + (orderSeam != null ? orderSeam.Bounds.ToString() : "null")
+                        + " log=" + (orderLog != null ? orderLog.Bounds.ToString() : "null")
+                        + " verdict=" + (orderOk ? "OK" : "FAIL<<<"));
+
+                    // 批165: 分隔条 —— 与主窗口同款 (SeamBar: 两端喇叭口圆弧 + 中间细线 + 中央把手),
+                    // 高 = Dpi.S(16) 的设计留白, 宽度与两块壳一致, 正好夹在表格下缘与日志上缘之间。
+                    bool seamOk = orderSeam is SeamBar
+                        && Math.Abs(orderSeam.Height - SeamBar.DesignHeight) <= 1
+                        && orderList != null && orderLog != null
+                        && Math.Abs(orderSeam.Width - orderList.Width) <= 1
+                        && Math.Abs(orderSeam.Left - orderList.Left) <= 1
+                        && Math.Abs(orderSeam.Top - orderList.Bottom) <= 1
+                        && Math.Abs(orderLog.Top - orderSeam.Bottom) <= 1;
+                    Console.Out.WriteLine("CALIB-SEAM type=" + (orderSeam != null ? orderSeam.GetType().Name : "null")
+                        + " h=" + (orderSeam != null ? orderSeam.Height : -1)
+                        + " expectH=" + SeamBar.DesignHeight
+                        + " verdict=" + (seamOk ? "OK" : "FAIL<<<"));
+
+                    // 批165b: 上下两块「左右抵到窗口边缘」—— 三件 (表格/缝条/日志) 左缘都贴
+                    // Padding.Left(窗口缩放让边), 右缘都贴 ClientSize.Width - Padding.Left;
+                    // 让边 = 主窗口 ReserveResizeBorder 同款 6 设计px。圆角同源: 两个壳的
+                    // CornerRadius 与缝带喇叭口半径都取 WindowRadiusPx/SeamRadiusPx (同一支
+                    // Dpi.S(8)), 才读成"一个窗口分成上下两个圆角矩形"。
+                    int edgePad = cf.Padding.Left;
+                    int edgeRight = cf.ClientSize.Width - cf.Padding.Right;
+                    bool edgeOk = orderList != null && orderSeam != null && orderLog != null
+                        && orderList.Left == edgePad && orderSeam.Left == edgePad && orderLog.Left == edgePad
+                        && orderList.Right == edgeRight && orderSeam.Right == edgeRight && orderLog.Right == edgeRight
+                        && cf.Padding.Left == Dpi.S(6) && cf.Padding.Right == Dpi.S(6)
+                        && Math.Abs(NoFocusSplitContainer.SeamRadiusPx - NoFocusSplitContainer.WindowRadiusPx) < 0.01f;
+                    Console.Out.WriteLine("CALIB-EDGE pad=" + cf.Padding.Left + "/" + cf.Padding.Right
+                        + " l=" + (orderList != null ? orderList.Left : -1) + "/" + (orderSeam != null ? orderSeam.Left : -1)
+                        + "/" + (orderLog != null ? orderLog.Left : -1)
+                        + " r=" + (orderList != null ? orderList.Right : -1) + "/" + (orderSeam != null ? orderSeam.Right : -1)
+                        + "/" + (orderLog != null ? orderLog.Right : -1)
+                        + " wantR=" + edgeRight + " rad=" + NoFocusSplitContainer.WindowRadiusPx
+                        + "/" + NoFocusSplitContainer.SeamRadiusPx
+                        + " verdict=" + (edgeOk ? "OK" : "FAIL<<<"));
+
+                    // 批165b: 缝隙两端要补进左右让边 (主窗口 PaintSplitterBleed 同款) ——
+                    // 源码守卫: 校准窗必须有 PaintSeamBleed 且走同一支 BuildSeamPath, 不能自己
+                    // 另画一条半径/颜色都不同的弧 (那就会在让边里看到第二套圆角)。
+                    bool bleedSrc = false;
+                    string calibSrc2 = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs")) : "";
+                    bleedSrc = calibSrc2.Contains("PaintSeamBleed")
+                        && calibSrc2.Contains("NoFocusSplitContainer.BuildSeamPath")
+                        && calibSrc2.Contains("NoFocusSplitContainer.SeamLine")
+                        && calibSrc2.Contains("InvalidateSeamBleed");
+                    Console.Out.WriteLine("CALIB-BLEED src=" + bleedSrc
+                        + " verdict=" + (bleedSrc ? "OK" : "FAIL<<<"));
+
+                    // 批165: 合测轮次表尾必须新增一行「分流总延迟」, 实测列写链路总延迟
+                    // (不再只写"见日志"), 各路行的状态写「合测不分路」。
+                    using (var cfChain = new LatencyCalibrationForm(
+                        new System.Collections.Generic.List<CalibLane>
+                        {
+                            new CalibLane { DeviceId = "ca", Display = "设备 A", CurrentDelayMs = 10 },
+                            new CalibLane { DeviceId = "cb", Display = "设备 B", CurrentDelayMs = 20 }
+                        }, 5, delegate { }))
+                    {
+                        var lvChain = Field(cfChain, "lv") as ListView;
+                        int rowsDirect = lvChain != null ? lvChain.Items.Count : -1;
+                        SetField(cfChain, "measuredThroughSplitter", true);
+                        MethodInfo fillM = typeof(LatencyCalibrationForm).GetMethod("FillLanes",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (fillM != null) fillM.Invoke(cfChain, null);
+                        SetField(cfChain, "chainMeasuredMs", 246.3);
+                        SetField(cfChain, "chainConfidence", 0.93);
+                        SetField(cfChain, "chainSpreadMs", 2.1);
+                        MethodInfo chainM = typeof(LatencyCalibrationForm).GetMethod("UpdateChainRow",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (chainM != null) chainM.Invoke(cfChain, new object[] { null });
+                        string cName = lvChain != null && lvChain.Items.Count > 2
+                            ? lvChain.Items[2].SubItems[0].Text : "null";
+                        string cMeasured = lvChain != null && lvChain.Items.Count > 2
+                            ? lvChain.Items[2].SubItems[2].Text : "null";
+                        string cState = lvChain != null && lvChain.Items.Count > 2
+                            ? lvChain.Items[2].SubItems[4].Text : "null";
+                        string laneState = lvChain != null && lvChain.Items.Count > 0
+                            ? lvChain.Items[0].SubItems[4].Text : "null";
+                        bool chainOk = lvChain != null && rowsDirect == 2
+                            && lvChain.Items.Count == 3
+                            && cName == LatencyCalibrationForm.ChainRowName
+                            && cMeasured.StartsWith("246.3")
+                            && cState.Contains("r=0.93")
+                            && laneState == "合测不分路";
+                        Console.Out.WriteLine("CALIB-CHAINROW rows=" + rowsDirect + "->"
+                            + (lvChain != null ? lvChain.Items.Count.ToString() : "null")
+                            + " name=" + cName + " measured=" + cMeasured
+                            + " state=" + cState + " laneState=" + laneState
+                            + " verdict=" + (chainOk ? "OK" : "FAIL<<<"));
+
+                        // 截图留档: 新布局顺序 (麦克风 → 状态 → 按钮 → 表格 | 分隔条 | 日志) + 「分流总延迟」行
+                        cfChain.Show();
+                        cfChain.TopMost = true;
+                        cfChain.BringToFront();
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        Rectangle scRect = cfChain.RectangleToScreen(cfChain.ClientRectangle);
+                        using (var shot = new Bitmap(scRect.Width, scRect.Height))
+                        {
+                            using (var g = Graphics.FromImage(shot))
+                                g.CopyFromScreen(scRect.Location, Point.Empty, scRect.Size);
+                            shot.Save("calib-layout-b165.png", System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                        // 分隔条局部 4x 放大图 (便于核对两端喇叭口圆弧与上下留白)
+                        Control seamShot = Field(cfChain, "seamBar") as Control;
+                        if (seamShot != null)
+                        {
+                            Rectangle sr2 = seamShot.RectangleToScreen(seamShot.ClientRectangle);
+                            using (var small = new Bitmap(sr2.Width, sr2.Height))
+                            {
+                                using (var g = Graphics.FromImage(small))
+                                    g.CopyFromScreen(sr2.Location, Point.Empty, sr2.Size);
+                                using (var big = new Bitmap(sr2.Width * 4, sr2.Height * 4))
+                                {
+                                    using (var g2 = Graphics.FromImage(big))
+                                    {
+                                        g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                                        g2.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                                        g2.DrawImage(small, 0, 0, big.Width, big.Height);
+                                    }
+                                    big.Save("calib-seam-zoom-b165.png", System.Drawing.Imaging.ImageFormat.Png);
+                                }
+                            }
+                        }
+                        cfChain.TopMost = false;
+                        cfChain.Close();
+                        cf.Activate();
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                    }
+
+                    // 批165: 「刷新」连带表格一起刷新 —— 重取卡片快照 (延迟改了 / 加了设备),
+                    // 表格行集跟着变, 但已经测出来的读数不能丢。
+                    var rescanFresh = new System.Collections.Generic.List<CalibLane>
+                    {
+                        new CalibLane { DeviceId = "dev-a", Display = "设备 A", CurrentDelayMs = 35 },
+                        new CalibLane { DeviceId = "dev-b", Display = "设备 B", CurrentDelayMs = 20 },
+                        new CalibLane { DeviceId = "dev-c", Display = "设备 C", CurrentDelayMs = 5 }
+                    };
+                    using (var cfR = new LatencyCalibrationForm(
+                        new System.Collections.Generic.List<CalibLane>
+                        {
+                            new CalibLane { DeviceId = "dev-a", Display = "设备 A", CurrentDelayMs = 10 },
+                            new CalibLane { DeviceId = "dev-b", Display = "设备 B", CurrentDelayMs = 20 }
+                        }, 5, delegate { }, false, default(Rectangle), null,
+                        delegate { return rescanFresh; }))
+                    {
+                        var lvR = Field(cfR, "lv") as ListView;
+                        var lanesR = Field(cfR, "lanes") as System.Collections.Generic.IList<CalibLane>;
+                        if (lanesR != null && lanesR.Count > 0)
+                        {
+                            lanesR[0].MeasuredMs = 43.2;      // 模拟"已经测过一轮"再点刷新
+                            lanesR[0].Confidence = 0.91;
+                        }
+                        MethodInfo rescanM = typeof(LatencyCalibrationForm).GetMethod("RescanAll",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (rescanM != null) rescanM.Invoke(cfR, null);
+                        int rowsAfter = lvR != null ? lvR.Items.Count : -1;
+                        string curA = lvR != null && rowsAfter > 0 ? lvR.Items[0].SubItems[1].Text : "null";
+                        string msA = lvR != null && rowsAfter > 0 ? lvR.Items[0].SubItems[2].Text : "null";
+                        string nameC = lvR != null && rowsAfter > 2 ? lvR.Items[2].SubItems[0].Text : "null";
+                        string msC = lvR != null && rowsAfter > 2 ? lvR.Items[2].SubItems[2].Text : "null";
+                        bool rescanOk = rescanM != null && rowsAfter == 3
+                            && curA == "35 ms" && msA.StartsWith("43.2")
+                            && nameC == "设备 C" && msC == "-";
+                        Console.Out.WriteLine("CALIB-RESCAN rows=" + rowsAfter
+                            + " curA=" + curA + " msA=" + msA + " nameC=" + nameC + " msC=" + msC
+                            + " verdict=" + (rescanOk ? "OK" : "FAIL<<<"));
+                    }
+                    // 源码守卫: 刷新键必须走 RescanAll (而不是只 ReloadMics)。
+                    string calibSrcText2 = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs")) : "";
+                    bool rescanSrc = calibSrcText2.Length == 0
+                        || (calibSrcText2.Contains("btnRescan.Click += (s, e) => RescanAll();")
+                            && !calibSrcText2.Contains("btnRescan.Click += (s, e) => ReloadMics();"));
+                    Console.Out.WriteLine("CALIB-RESCAN-SRC src=" + rescanSrc
+                        + " verdict=" + (rescanSrc ? "OK" : "FAIL<<<"));
 
                     // 批120: 列表也对齐圆角壳 + 列宽动态分配 (数值列不截断, 尾部无空白列)。
                     // 批121: lv 换 ScrollListView, 原生滚动条被壳 Region 裁掉, 滑条由壳自绘

@@ -69,6 +69,7 @@ namespace StereoSplitter
                 CaseEmbeddedAudioResources,
                 CaseMicChirpMatch,
                 CaseCalibrationSuggestion,
+                CaseCalibrationRefresh,
                 CaseAppStateMachine,
                 CaseCardGrid
             };
@@ -1590,6 +1591,51 @@ namespace StereoSplitter
             Check("直连: 基准路归零",
                 LatencyCalibrationForm.SuggestedDelay(150, 150) == 0);
 
+        }
+
+        /// <summary>
+        /// 批165: 「刷新」重扫麦克风后必须保持原来的选择 (按设备 ID 找回),
+        /// 找不到才退回第一项 —— 否则每点一次刷新就跳回第一只麦克风。
+        /// </summary>
+        static void CaseCalibrationRefresh()
+        {
+            Begin("校准窗刷新后保持麦克风选择 + 连带表格刷新");
+
+            var list = new List<MicDeviceInfo>
+            {
+                new MicDeviceInfo { Id = "mic-a", Name = "麦克风 A" },
+                new MicDeviceInfo { Id = "mic-b", Name = "麦克风 B" },
+                new MicDeviceInfo { Id = "mic-c", Name = "麦克风 C" }
+            };
+            Check("按 ID 找回原来的选择 (mic-c → 2)",
+                LatencyCalibrationForm.FindMicIndex(list, "mic-c") == 2);
+            Check("设备没了退回第一项 (mic-x → 0)",
+                LatencyCalibrationForm.FindMicIndex(list, "mic-x") == 0);
+            Check("没有记录时选第一项",
+                LatencyCalibrationForm.FindMicIndex(list, null) == 0);
+            Check("设备列表为空 → -1",
+                LatencyCalibrationForm.FindMicIndex(new List<MicDeviceInfo>(), "mic-a") == -1);
+
+            // 批165: 刷新连带表格 —— 新快照取新的当前延迟, 但已测读数按设备 ID 保留。
+            var oldLanes = new List<CalibLane>
+            {
+                new CalibLane { DeviceId = "dev-a", CurrentDelayMs = 10, MeasuredMs = 43.2,
+                    Confidence = 0.91, SpreadMs = 3.1, SuggestedMs = 47, HasSuggestion = true },
+                new CalibLane { DeviceId = "dev-b", CurrentDelayMs = 20, MeasuredMs = 51.0 }
+            };
+            oldLanes[0].Samples.Add(43.2);
+            var freshLanes = new List<CalibLane>
+            {
+                new CalibLane { DeviceId = "dev-a", CurrentDelayMs = 35 },
+                new CalibLane { DeviceId = "dev-c", CurrentDelayMs = 5 }
+            };
+            LatencyCalibrationForm.CarryMeasurements(freshLanes, oldLanes);
+            Check("刷新取新的当前延迟 (10 → 35 ms)", freshLanes[0].CurrentDelayMs == 35);
+            Check("刷新按设备 ID 保留已测读数/建议值/样本",
+                freshLanes[0].MeasuredMs == 43.2 && freshLanes[0].HasSuggestion
+                && freshLanes[0].SuggestedMs == 47 && freshLanes[0].Samples.Count == 1
+                && freshLanes[0].Confidence == 0.91);
+            Check("刷新后新增设备没有旧读数", double.IsNaN(freshLanes[1].MeasuredMs));
         }
 
         static OutputLane Lane(string key, string dev, int delay, int vol)

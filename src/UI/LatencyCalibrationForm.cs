@@ -57,6 +57,12 @@ namespace StereoSplitter
         const int Takes = 3;
 
         readonly IList<CalibLane> lanes;
+        /// <summary>
+        /// 批165: 「刷新」时重新枚举输出设备的回调 (主窗口给)。校准窗是非模态的, 用户可能
+        /// 在主窗口改了卡片延迟或增删了卡片 —— 点刷新时表格必须跟着一起刷新, 不能只重扫
+        /// 麦克风。空 = 调用方没给回源 (探针直接 new 的场景), 此时只重绘现有表格。
+        /// </summary>
+        readonly Func<IList<CalibLane>> rescanLanes;
         readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存
         /// <summary>实际分流用的输出缓冲档位 (毫秒)。测量必须用同一个值, 否则两路的缓冲差测不准。</summary>
         readonly int outLatencyMs;
@@ -83,6 +89,8 @@ namespace StereoSplitter
         readonly ScrollListView lv = new ScrollListView();   // 批121: 会汇报滚动, 供壳画自绘细滑条
         /// <summary>批120: 列表圆角壳 (与日志壳同一套观感)。在 BuildUi 里赋值, 不能 readonly。</summary>
         RoundListShell listShell;
+        /// <summary>批165: 表格与日志之间的分隔条 —— 与主窗口分隔条同一套观感 (不可拖)。</summary>
+        readonly SeamBar seamBar = new SeamBar();
         readonly Label lblState = new Label();
         readonly RoundButton btnStart = new RoundButton { Text = "开始校准" };
         readonly RoundButton btnApply = new RoundButton { Text = "应用建议值" };
@@ -109,6 +117,10 @@ namespace StereoSplitter
         /// 整条链路的声音, 只能给出一个总延迟 —— 不再逐路读数, 所以单独存一个值。
         /// </summary>
         double chainMeasuredMs = double.NaN;
+        /// <summary>批165: 合测读数的置信度与极差 —— 写进「分流总延迟」行的状态列。</summary>
+        double chainConfidence, chainSpreadMs;
+        /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
+        int chainRow = -1;
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
         bool closeAfterStop;
 
@@ -126,10 +138,12 @@ namespace StereoSplitter
         internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
 
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
-            bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null)
+            bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
+            Func<IList<CalibLane>> rescanLanes = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
+            this.rescanLanes = rescanLanes;
             this.applyDelay = applyDelay;
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
             this.hostRunning = hostRunning;
@@ -196,7 +210,10 @@ namespace StereoSplitter
             btnRescan.Location = new Point(480, 11 + top);
             btnRescan.Width = 88;
             btnRescan.Height = 24;
-            btnRescan.Click += (s, e) => ReloadMics();
+            // 批165: 刷新 = 重扫麦克风 **连带表格一起刷新** (用户原话)。表格里的「当前延迟」
+            // 是打开窗口时从卡片抄来的快照, 非模态下主窗口改了延迟/加减了卡片, 只重扫麦克风
+            // 表格就会停在旧值上 —— 所以统一走 RescanAll。
+            btnRescan.Click += (s, e) => RescanAll();
 
             // 批130: 说明文字移进日志, lblTip 占位撤掉 —— 列表上移到它的位置 (44+top)。
 
@@ -270,29 +287,31 @@ namespace StereoSplitter
             // 批120: 列表也包进圆角壳 (与日志壳同一套): 圆角浅灰描边, 系统 3D 边框藏掉。
             // 注意 Location/Size 必须用字面量 (与下面 logShell 同理) —— 构造函数里 Size 赋值
             // 会触发 Recalc 把 lv 挪到 (1,1), 引用 lv 的现值就会把壳摆错位置 (批120 实测踩坑)。
+            // 批165: 表格下移到状态行+按钮行之下 (顺序: 麦克风 → 状态 → 按钮 → 表格 | 日志)。
             listShell = new RoundListShell(lv)
             {
-                Location = new Point(12, 44 + top),
+                Location = new Point(12, 106 + top),
                 Size = new Size(556, 140)
             };
 
-            lblState.Location = new Point(12, 192 + top);
+            // 批165: 状态行上移到麦克风行下面 (用户: 「这个部分放到这个下面」)。
+            lblState.Location = new Point(12, 44 + top);
             lblState.Size = new Size(556, 20);
             lblState.ForeColor = Color.FromArgb(90, 96, 106);
             // 批135: 默认 400 宽下状态行放不下整句 —— 单行省略号截断, 拉宽窗口即完整显示。
             lblState.AutoEllipsis = true;
 
-            btnStart.Location = new Point(12, 216 + top);
+            btnStart.Location = new Point(12, 68 + top);
             btnStart.Size = new Size(112, 28);
             btnStart.Click += (s, e) => ToggleMeasure();
 
-            btnApply.Location = new Point(132, 216 + top);
+            btnApply.Location = new Point(132, 68 + top);
             btnApply.Size = new Size(112, 28);
             btnApply.Click += (s, e) => ApplySuggestions();
 
             // 批163: 「分流延迟测量」是一个动作按钮 —— 按下直接开始测分流链路, 不用先选模式。
             // 左边「开始校准」保持原样 (直连设备逐路校准 + 建议值)。
-            btnSplit.Location = new Point(252, 216 + top);
+            btnSplit.Location = new Point(252, 68 + top);
             btnSplit.Size = new Size(124, 28);
             btnSplit.Click += (s, e) => ToggleSplitMeasure();
 
@@ -306,9 +325,15 @@ namespace StereoSplitter
             txtLog.BackColor = Color.FromArgb(250, 250, 250);   // 主窗口日志同款底色
             txtLog.Font = new Font("Consolas", 9F);             // 主窗口日志同款等宽字体
             txtLog.WordWrap = true;
+            // 批165: 表格与日志之间放一条与主窗口同款的分隔条 (中间细线 + 两端喇叭口圆角 +
+            // 中央把手)。缝条本身与主窗口缝带同高 (6), 紧贴表格下缘与日志上缘 ——
+            // 最终位置/尺寸一律由 LayoutBody 在 Load 里按 DPI 重算, 这里只是缩放前的初值,
+            // 必须与 LayoutBody 的「紧贴」摆位一致 (探针 CALIB-SEAM 断言的就是这个)。
+            seamBar.Location = new Point(12, 246 + top);
+            seamBar.Size = new Size(556, SeamBar.DesignHeight);
             logShell = new RoundLogShell(txtLog)
             {
-                Location = new Point(12, 254 + top),
+                Location = new Point(12, 246 + SeamBar.DesignHeight + top),
                 // 批129: 日志框高度减半 —— 202 → 101 设计px。
                 Size = new Size(556, 101)
             };
@@ -325,13 +350,17 @@ namespace StereoSplitter
 
             Controls.AddRange(new Control[]
             {
-                lblMic, cmbMic, btnRescan, listShell, lblState,
-                btnStart, btnApply, btnSplit, logShell, titleClose
+                lblMic, cmbMic, btnRescan, lblState,
+                btnStart, btnApply, btnSplit, listShell, seamBar, logShell, titleClose
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
             {
                 Dpi.ScaleForm(this);
+                // 批165: 主体三件贴边的左右/底部让边 (主窗口 ReserveResizeBorder 同款):
+                // 6 设计px 缩放边 —— 表格/分隔条/日志贴在它内缘, 缝带两端的喇叭口弧
+                // 补画在这条让边里 (主窗口 PaintSplitterBleed 同款)。
+                Padding = new Padding(Dpi.S(6), Padding.Top, Dpi.S(6), Dpi.S(6));
                 // 批129: 取消缩放最小限制 —— 想缩多小就缩多小, 控件由 LayoutBody 尽量跟随,
                 // 极小尺寸下部分控件会被裁掉/压扁, 但不再被 Windows 拦住无法缩小。
                 LayoutBody();
@@ -374,6 +403,13 @@ namespace StereoSplitter
             int w = ClientSize.Width, h = ClientSize.Height;
             int m = Dpi.S(12), top = Padding.Top;
             if (w <= 0 || h <= 0 || cmbMic == null || logShell == null) return;
+            // 批165: 主体三件 (表格 | 分隔条 | 日志) 用主窗口同款「让边 + 贴边」结构 ——
+            // 窗口左右各让一条缩放边 (6 设计px, 与主窗口 ResizeBorderDesign 同数, Load 里
+            // 写进 Padding), 三件贴在让边内缘、日志壳底边顶到下让边。缝带两端的喇叭口弧
+            // 由 OnPaint 补画进让边 (主窗口 PaintSplitterBleed 同款), 整条缝从窗口左缘
+            // 连续通到右缘 —— 整个窗口读成上下两个圆角矩形。顶部控件 (麦克风/状态/按钮)
+            // 不属于两块面板, 仍用 12 设计px 边距。
+            int grip = Padding.Left;
 
             // 顶部麦克风行: 刷新键贴右, 下拉框吃到它左边 (初始 580 宽时 72+400+8+88+12=580)
             btnRescan.SetBounds(w - m - Dpi.S(88), top + Dpi.S(11), Dpi.S(88), Dpi.S(24));
@@ -381,22 +417,44 @@ namespace StereoSplitter
                 Math.Max(Dpi.S(120), btnRescan.Left - Dpi.S(72) - Dpi.S(8)), Dpi.S(24));
             lblMic.Location = new Point(m, top + Dpi.S(15));
 
-            // 批130: lblTip 撤掉, 列表上移到它的位置 (44+top)。
-            // 高度分配: 列表拿增量 2/5, 日志吃剩下的 (含底部留白), 中间行紧跟列表下缘
-            int baseH = Dpi.S(399);   // 批129: 451 - 批130 撤掉提示区的 52
-            int extraH = h - baseH;
-            int listH = Math.Max(Dpi.S(90), Dpi.S(140) + (extraH > 0 ? extraH * 2 / 5 : extraH));
-            listShell.SetBounds(m, top + Dpi.S(44), Math.Max(0, w - 2 * m), listH);
-            lblState.SetBounds(m, listShell.Bottom + Dpi.S(8), Math.Max(0, w - 2 * m), Dpi.S(20));
+            // 批165: 布局顺序改为 麦克风 → 状态行 → 按钮行 → 表格 | 分隔条 | 日志。
+            // 状态行与按钮行上移到麦克风行下面 (用户要求); 表格与日志分掉余下的高度,
+            // 表格拿增量 2/5, 日志吃剩下的, 两者之间是那条与主窗口同款的分隔条。
+            int topW = Math.Max(0, w - 2 * m);
+            lblState.SetBounds(m, top + Dpi.S(44), topW, Dpi.S(20));
             int btnY = lblState.Bottom + Dpi.S(4);
             btnStart.SetBounds(m, btnY, Dpi.S(112), Dpi.S(28));
             btnApply.SetBounds(btnStart.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
             // 批163: 「分流延迟测量」是动作按钮, 接在「应用建议值」右边 (与按钮间距同样 8 设计px)。
             btnSplit.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(124), Dpi.S(28));
-            int logY = btnY + Dpi.S(28) + Dpi.S(10);
-            logShell.SetBounds(m, logY, Math.Max(0, w - 2 * m), Math.Max(Dpi.S(24), h - logY - m));
+
+            int bodyTop = btnY + Dpi.S(28) + Dpi.S(10);
+            int bodyH = Math.Max(Dpi.S(120), h - bodyTop - Padding.Bottom);
+            int bodyW = Math.Max(0, w - 2 * grip);
+            int seamH = SeamBar.DesignHeight;
+            int baseH = Dpi.S(399);   // 批129: 451 - 批130 撤掉提示区的 52
+            int extraH = h - baseH;
+            int listH = Dpi.S(140) + (extraH > 0 ? extraH * 2 / 5 : extraH);
+            // 夹取: 表格至少 90 设计px, 日志至少 70 (再少就只看得见一两行), 中间扣掉分隔条。
+            listH = Math.Max(Dpi.S(90), Math.Min(listH, bodyH - seamH - Dpi.S(70)));
+            int logH = Math.Max(Dpi.S(24), bodyH - seamH - listH);
+            listShell.SetBounds(grip, bodyTop, bodyW, listH);
+            seamBar.SetBounds(grip, listShell.Bottom, bodyW, seamH);
+            logShell.SetBounds(grip, seamBar.Bottom, bodyW, logH);
+            // 分隔条挪动后, 让边里的喇叭口弧要跟着重画 (缩放已触发整窗重画, 这里兜底其余路径)
+            InvalidateSeamBleed();
 
             LayoutTitleBar();
+        }
+
+        /// <summary>批165: 失效左右让边里那两段喇叭口弧 (窗体 OnPaint 负责重画)。</summary>
+        void InvalidateSeamBleed()
+        {
+            if (seamBar == null || Padding.Left <= 0) return;
+            int pad = (int)NoFocusSplitContainer.SeamRadiusPx + 2;
+            Invalidate(new Rectangle(0, seamBar.Top - pad, Padding.Left, seamBar.Height + pad * 2));
+            Invalidate(new Rectangle(ClientSize.Width - Padding.Left, seamBar.Top - pad,
+                Padding.Left, seamBar.Height + pad * 2));
         }
 
         /// <summary>标题栏右端的关闭键: 与主窗口窗口键同宽 (46 设计px), 高 = 标题栏高。</summary>
@@ -423,6 +481,46 @@ namespace StereoSplitter
                 new Rectangle(x, 0, Math.Max(0, limit - x), h), Color.FromArgb(32, 32, 32),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter
                 | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            // 批165: 让边里的喇叭口弧 (画在标题栏之下、左右让边之上)
+            PaintSeamBleed(e.Graphics);
+        }
+
+        /// <summary>
+        /// 批165: 分隔条滑带补进左右让边 (主窗口 <c>PaintSplitterBleed</c> 同款) —— 缝带是
+        /// 上下两块圆角面板之间的**缝**, 两端沿窗口边缘外扩成喇叭口 (弧线就是上下面板朝缝
+        /// 那侧的圆角轮廓, 半径与主窗口同一支 <see cref="NoFocusSplitContainer.SeamRadiusPx"/>)。
+        /// <para>SeamBar 界内只画得到中段直边与喇叭口靠内的一截, 落在让边里的部分在这里用
+        /// **同一条** <see cref="NoFocusSplitContainer.BuildSeamPath"/> 路径补齐 —— 两边同一套
+        /// 数学, 接缝落在像素边界上, 整条缝从窗口左缘连续通到右缘。</para>
+        /// </summary>
+        void PaintSeamBleed(Graphics g)
+        {
+            if (seamBar == null || !seamBar.Visible || Padding.Left <= 0) return;
+            int gw = Padding.Left;
+            int sy = seamBar.Top, sh = seamBar.Height;
+            int linePad = (sh - 2) / 2;
+            float r = NoFocusSplitContainer.SeamRadiusPx;
+            int pad = (int)r + 2;
+            using (var light = new SolidBrush(BackColor))
+            {
+                g.FillRectangle(light, 0, sy - pad, gw, sh + pad * 2);                            // 左让边浅底
+                g.FillRectangle(light, ClientSize.Width - gw, sy - pad, gw, sh + pad * 2);        // 右让边浅底
+            }
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            using (var clip = new Region(new Rectangle(0, sy - pad, gw, sh + pad * 2)))
+            {
+                clip.Union(new Rectangle(ClientSize.Width - gw, sy - pad, gw, sh + pad * 2));
+                System.Drawing.Region oldClip = g.Clip;
+                g.Clip = clip;
+                using (var path = NoFocusSplitContainer.BuildSeamPath(
+                    0f, ClientSize.Width - 1, sy + linePad, sy + sh - linePad, r))
+                using (var line = new SolidBrush(NoFocusSplitContainer.SeamLine))
+                    g.FillPath(line, path);
+                g.Clip = oldClip;
+                oldClip.Dispose();
+            }
         }
 
         /// <summary>Win11 圆角 + 边框色, 与主窗口完全一致 (批105)。</summary>
@@ -792,8 +890,73 @@ namespace StereoSplitter
 
         // ==================== 数据填充 ====================
 
+        /// <summary>
+        /// 批165: 「刷新」= 重扫麦克风 **连带表格一起刷新**。测量中按钮本来就禁用,
+        /// 这里再守一道, 免得外部直接调 RescanAll 时把测量中的表格清空。
+        /// </summary>
+        void RescanAll()
+        {
+            ReloadMics();
+            if (measuring) return;
+            ReloadLanes();
+        }
+
+        /// <summary>重取输出设备快照并重建表格; 已测出的读数按设备 ID 保留, 不因刷新丢掉。</summary>
+        void ReloadLanes()
+        {
+            if (rescanLanes != null)
+            {
+                IList<CalibLane> fresh = null;
+                try { fresh = rescanLanes(); } catch { }
+                if (fresh != null && fresh.Count > 0 && !lanes.IsReadOnly)
+                {
+                    CarryMeasurements(fresh, lanes);
+                    lanes.Clear();
+                    for (int i = 0; i < fresh.Count; i++) lanes.Add(fresh[i]);
+                }
+            }
+            FillLanes();                 // 行集/列宽/滑条全部按新快照重算
+            // 恢复本轮已测读数: 直连轮次逐路写回; 合测轮次各路「合测不分路」+ 表尾链行。
+            if (measuredThroughSplitter) MarkAggregateRows();
+            else for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
+            RefreshState();
+        }
+
+        /// <summary>
+        /// 按设备 ID 把旧快照的测量结果搬到新快照 —— 刷新只更新「当前延迟/设备列表」,
+        /// 不动已经测出来的延迟与建议值。抽成静态方法供自检/探针直测。
+        /// </summary>
+        internal static void CarryMeasurements(IList<CalibLane> fresh, IList<CalibLane> old)
+        {
+            if (fresh == null || old == null) return;
+            for (int i = 0; i < fresh.Count; i++)
+            {
+                CalibLane f = fresh[i];
+                for (int j = 0; j < old.Count; j++)
+                {
+                    CalibLane o = old[j];
+                    if (f.DeviceId != o.DeviceId) continue;
+                    f.MeasuredMs = o.MeasuredMs;
+                    f.Confidence = o.Confidence;
+                    f.SpreadMs = o.SpreadMs;
+                    f.SuggestedMs = o.SuggestedMs;
+                    f.HasSuggestion = o.HasSuggestion;
+                    f.Samples.Clear();
+                    for (int k = 0; k < o.Samples.Count; k++) f.Samples.Add(o.Samples[k]);
+                    break;
+                }
+            }
+        }
+
         void ReloadMics()
         {
+            // 批165: 刷新按钮要"连带下拉框一起刷新" —— 重扫设备后按设备 ID 找回原来的选择,
+            // 找不到才退回第一项。否则每点一次刷新, 已选麦克风就被重置成列表第一项,
+            // 看起来像"下拉框没跟着刷新/被清了"。
+            string keepId = null;
+            int sel = cmbMic.SelectedIndex;
+            if (sel >= 0 && sel < mics.Count) keepId = mics[sel].Id;
+
             mics = MicLatencyProbe.ListDevices();
             cmbMic.BeginUpdate();
             try
@@ -809,9 +972,27 @@ namespace StereoSplitter
                 btnStart.Enabled = false;
                 return;
             }
-            cmbMic.SelectedIndex = 0;
+            int next = FindMicIndex(mics, keepId);
+            cmbMic.SelectedIndex = next;
+            cmbMic.Refresh();   // 自绘控件: 让新列表的文字/箭头当场重画, 不等下一帧
             RefreshState();
         }
+
+        /// <summary>
+        /// 批165: 刷新后该选第几项 —— 按设备 ID 找回原来的选择, 找不到退回第一项。
+        /// <para>抽成静态方法是为了能在自检/探针里直接验证 (真实刷新要枚举设备, 不可控)。</para>
+        /// </summary>
+        internal static int FindMicIndex(IList<MicDeviceInfo> list, string keepId)
+        {
+            if (list == null || list.Count == 0) return -1;
+            if (!string.IsNullOrEmpty(keepId))
+                for (int i = 0; i < list.Count; i++)
+                    if (list[i].Id == keepId) return i;
+            return 0;
+        }
+
+        /// <summary>批165: 合测轮次在表格末尾追加的那一行 —— 输出设备列写这个名字。</summary>
+        internal const string ChainRowName = "分流总延迟";
 
         void FillLanes()
         {
@@ -819,6 +1000,7 @@ namespace StereoSplitter
             try
             {
                 lv.Items.Clear();
+                chainRow = -1;
                 for (int i = 0; i < lanes.Count; i++)
                 {
                     CalibLane l = lanes[i];
@@ -826,8 +1008,21 @@ namespace StereoSplitter
                     it.SubItems.Add(l.CurrentDelayMs + " ms");
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
+                    // 批165: 合测轮次各路不单独出声, 状态直接写明 (原来统一"见日志(合计)")。
+                    it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "待测");
+                    lv.Items.Add(it);
+                }
+                // 批165: 合测轮次在表尾加一行「分流总延迟」—— 链路总延迟落到表格的「实测」列,
+                // 不用再从日志里找。
+                if (measuredThroughSplitter)
+                {
+                    var it = new ListViewItem(ChainRowName);
+                    it.SubItems.Add("-");
+                    it.SubItems.Add("-");
+                    it.SubItems.Add("-");
                     it.SubItems.Add("待测");
                     lv.Items.Add(it);
+                    chainRow = lv.Items.Count - 1;
                 }
             }
             finally { lv.EndUpdate(); }
@@ -846,24 +1041,52 @@ namespace StereoSplitter
             it.SubItems[1].Text = l.CurrentDelayMs + " ms";
             it.SubItems[2].Text = double.IsNaN(l.MeasuredMs) ? "-" : l.MeasuredMs.ToString("0.0") + " ms";
             it.SubItems[3].Text = l.HasSuggestion ? (l.SuggestedMs + " ms") : "-";
-
-            if (applied && l.HasSuggestion) it.SubItems[4].Text = "已应用";
-            else if (double.IsNaN(l.MeasuredMs)) it.SubItems[4].Text = "待测";
-            // 极差门槛 10ms: 音乐环境下本来就比纯扫频环境抖, 若放到 18ms,
-            // "三段各偏一点、中位数看着正常"的情况会被当成好数据收下。
-            else if (l.SpreadMs > 10.0) it.SubItems[4].Text = "不稳 (极差 " + l.SpreadMs.ToString("0") + "ms)";
-            else it.SubItems[4].Text = "r=" + l.Confidence.ToString("0.00");
+            it.SubItems[4].Text = RowStateText(l);
         }
 
         /// <summary>
-        /// 批163: 分流延迟测量是整条链路的合测, 没有单路读数 —— 表里每行的「实测」留白,
-        /// 状态列统一写明读数在日志里, 避免看起来像"这一路还没测"。
+        /// 批165: 状态列写**具体结论**。此前只写 "r=0.93" 或统一 "见日志（合计）",
+        /// 用户要"细致一点" —— 于是把这一路当前到底什么情况直接摆在格子里:
+        /// 待测 / 测量中 / 不稳(极差) / r 值 + 需调多少 / 已对齐 / 已应用。
+        /// </summary>
+        string RowStateText(CalibLane l)
+        {
+            if (applied && l.HasSuggestion) return "已应用";
+            if (double.IsNaN(l.MeasuredMs)) return "待测";
+            // 极差门槛 10ms: 音乐环境下本来就比纯扫频环境抖, 若放到 18ms,
+            // "三段各偏一点、中位数看着正常"的情况会被当成好数据收下。
+            // 文案保持短: 默认 400 宽下状态列只有 80~90px, 长句会被省略号吃掉。
+            if (l.SpreadMs > 10.0) return "不稳 " + l.SpreadMs.ToString("0") + "ms";
+            if (!l.HasSuggestion) return "r=" + l.Confidence.ToString("0.00");
+            int diff = l.SuggestedMs - l.CurrentDelayMs;
+            return diff == 0 ? "已对齐" : "需 " + (diff > 0 ? "+" : "") + diff + "ms";
+        }
+
+        /// <summary>
+        /// 批165: 合测轮次的行状态 —— 各路「合测不分路」(它们没有单路读数),
+        /// 表尾那行写链路总延迟的置信度/极差。
         /// </summary>
         void MarkAggregateRows()
         {
-            string txt = double.IsNaN(chainMeasuredMs) ? "待测" : "见日志（合计）";
             for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
-                lv.Items[i].SubItems[4].Text = txt;
+                lv.Items[i].SubItems[4].Text = double.IsNaN(chainMeasuredMs) ? "待测" : "合测不分路";
+            UpdateChainRow(null);
+        }
+
+        /// <summary>刷新表尾「分流总延迟」那一行: 实测列 = 链路总延迟, 状态列 = 置信度/极差。</summary>
+        void UpdateChainRow(string state)
+        {
+            if (chainRow < 0 || chainRow >= lv.Items.Count) return;
+            ListViewItem it = lv.Items[chainRow];
+            it.SubItems[2].Text = double.IsNaN(chainMeasuredMs) ? "-" : chainMeasuredMs.ToString("0.0") + " ms";
+            it.SubItems[4].Text = state ?? ChainStateText();
+        }
+
+        string ChainStateText()
+        {
+            if (double.IsNaN(chainMeasuredMs)) return "待测";
+            if (chainSpreadMs > 10.0) return "不稳 " + chainSpreadMs.ToString("0") + "ms";
+            return "r=" + chainConfidence.ToString("0.00");
         }
 
         void RefreshState()
@@ -877,8 +1100,10 @@ namespace StereoSplitter
             bool pureMeasure = measuredThroughSplitter && !double.IsNaN(chainMeasuredMs);
             if (pureMeasure)
             {
-                // 合测没有单路读数, 只有一个链路总延迟。
-                lblState.Text = "分流链路总延迟 " + chainMeasuredMs.ToString("0.0") + " ms（纯测量，不生成建议值）。";
+                // 合测没有单路读数, 只有一个链路总延迟 —— 状态行把它连同可信度一起写上。
+                lblState.Text = "链路总延迟 " + chainMeasuredMs.ToString("0.0") + " ms｜r=" +
+                    chainConfidence.ToString("0.00") + "｜极差 " + chainSpreadMs.ToString("0.0") +
+                    " ms（纯测量，不生成建议值）。";
                 btnApply.Enabled = false;
             }
             else if (valid == lanes.Count && lanes.Count > 0)
@@ -890,7 +1115,7 @@ namespace StereoSplitter
                     ? (hostRunning
                         ? "已写入卡片，新的延迟已生效（分流无需重启）。"
                         : "已写入卡片。点右上角 × 关闭后即可开始分流。")
-                    : (changes == 0 ? "各路的到达时间已经一致，无需改动。" :
+                    : (changes == 0 ? "各路已对齐（测了 " + valid + " 路），无需改动。" :
                        (hostRunning
                         ? "已算出建议值，点「应用建议值」写入卡片（分流运行中，立即生效）。"
                         : "已算出建议值，点「应用建议值」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。"));
@@ -915,6 +1140,11 @@ namespace StereoSplitter
             // 批155: 与主窗口日志同一套语义配色 (现在基类是 RichTextBox, 支持逐行染色)。
             txtLog.AppendColored(line + Environment.NewLine + Environment.NewLine,
                 LogTextBox.ColorFor(line));
+            // 批165: 与主窗口日志一致 —— 有新内容就把视图带到末尾。校准日志是本地短日志,
+            // 用户要看的就是"最新一条"; 控件在 EM_SCROLLCARET 时会通知壳重画滑条。
+            txtLog.SelectionStart = txtLog.TextLength;
+            txtLog.SelectionLength = 0;
+            txtLog.ScrollToCaret();
         }
 
         void Post(Action a)
@@ -1004,6 +1234,8 @@ namespace StereoSplitter
             }
             measuredThroughSplitter = split;
             chainMeasuredMs = double.NaN;
+            chainConfidence = 0;
+            chainSpreadMs = 0;
 
             for (int i = 0; i < lanes.Count; i++)
             {
@@ -1086,14 +1318,18 @@ namespace StereoSplitter
                     // 整条链路的声音。不静音任何路 (用户明确要求), 因此也分不出单路, 只报总延迟。
                     Post(delegate
                     {
-                        lblState.Text = "分流延迟测量中…（所有路一起发声, 共 " + Takes + " 段）";
+                        lblState.Text = "分流延迟测量中…（所有路一起发声，" + Takes + " 段，约 " +
+                            (Takes + 2) + " 秒）";
                         for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
                             lv.Items[i].SubItems[4].Text = "测量中…";
+                        UpdateChainRow("测量中…");
                     });
                     LaneMeasurement m = probe.MeasureLane(captureDeviceId, Takes);
                     if (!cancel && m != null)
                     {
                         chainMeasuredMs = m.LatencyMs;
+                        chainConfidence = m.Confidence;
+                        chainSpreadMs = m.SpreadMs;
                         measured = 1;
                         Post(delegate
                         {
@@ -1112,7 +1348,8 @@ namespace StereoSplitter
                         int row = i;
                         Post(delegate
                         {
-                            lblState.Text = "测量中… " + lane.Display + " (预热 2s + 测 " + Takes + " 次)";
+                            lblState.Text = "测量中… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
+                                lane.Display + "（预热 2s + 测 " + Takes + " 次）";
                             if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
                         });
 
@@ -1180,6 +1417,8 @@ namespace StereoSplitter
                             : (measuredThroughSplitter
                                 ? "[已停止] 校准被手动停止，该模式只报整条链路的总延迟，未测完就没有读数。"
                                 : "[已停止] 校准被手动停止，已测到的结果保留在表里，但不生成建议值 —— 需要完整测完才能算差值。"));
+                        // 批165: 合测被中途停下时, 表尾那行不能停在"测量中…"。
+                        if (measuredThroughSplitter) UpdateChainRow(null);
                     }
                     else if (!applied) RefreshState();
 
@@ -1263,7 +1502,9 @@ namespace StereoSplitter
                 Append("未取到有效读数。");
                 return;
             }
-            Append("链路总延迟: " + chainMeasuredMs.ToString("0.0") + " ms（所有路一起发声合测，不分单路）。");
+            Append(string.Format("链路总延迟: {0:0.0} ms（r={1:0.00}, 极差 {2:0.0}ms；所有路一起发声合测，不分单路）。",
+                chainMeasuredMs, chainConfidence, chainSpreadMs));
+            Append("该数值已写入表格末尾「" + ChainRowName + "」一行的「实测」列。");
             Append("本模式为纯测量，不生成建议值、不改动任何卡片设置，也不会临时静音任何一路。" +
                 "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
         }
