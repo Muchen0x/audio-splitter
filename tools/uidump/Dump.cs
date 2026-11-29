@@ -91,9 +91,11 @@ namespace StereoSplitter
                     object gv = Field(b, "glyph");
                     return gv != null ? gv.ToString() : "null";
                 }
+                // 「+」与主音量条轨道线垂直对齐: Top == 主音量条 volTrack.Top (同高 20),
+                // 与各行「−」(Top = y + mid) 对齐方式一致 —— 不再比音量条偏上一截。
                 bool addGeom = plus != null && plus.Visible && plus.Enabled
                     && glyphOf(plus) == "Plus" && plus.Left == cross.Left
-                    && plus.Top == toggle.Bottom;
+                    && plus.Top == cc.volTrack.Top;
                 bool minusGeom = minus0 != null && minus1 != null
                     && minus0.Visible && minus1.Visible && minus0.Enabled && minus1.Enabled
                     && glyphOf(minus0) == "Minus" && glyphOf(minus1) == "Minus"
@@ -154,10 +156,54 @@ namespace StereoSplitter
                 var minusLocked = Field(rowsLocked[0], "Btn") as StereoSplitter.GearButton;
                 bool lockOk = !cc3.btnAddRow.Enabled && !minusLocked.Enabled;
                 stateField.SetValue(mf3, oldState);
+                // 恢复状态后必须重跑一次 ApplyUiLock: 它才是把 Enabled 刷回 true 的地方,
+                // 只改 state 字段按钮会停在禁用灰 (截图里 +/− 发白就是漏了这一步)。
+                mf3.GetType().GetMethod("ApplyUiLock",
+                    BindingFlags.Instance | BindingFlags.NonPublic).Invoke(mf3, null);
                 Console.Out.WriteLine("ROWADD-LOCK verdict=" + (lockOk ? "OK" : "FAIL<<<"));
+
+                // 「+」只在多声道卡片**展开**时显示: 收起后 rows 控件隐掉、卡片变矮,
+                // btnAddRow 也该一并隐掉 (没有行可增、也看不到新增的行)。
+                var rowsToggleBtn = cc3.btnRowsToggle;
+                var onClick2 = typeof(Control).GetMethod("OnClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                onClick2.Invoke(rowsToggleBtn, new object[] { EventArgs.Empty });   // 展开 → 收起
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                var cardsCollapsed = Field(mf3, "cards") as List<OutputCardControl>;
+                var cc4 = cardsCollapsed[cardsCollapsed.Count - 1];
+                var plusCollapsed = Field(cc4, "btnAddRow") as StereoSplitter.GearButton;
+                var rowsVisibleAfter = cc4.RowsVisible;
+                bool collapseHidesPlus = !plusCollapsed.Visible && !rowsVisibleAfter;
+                // 先打印再还原: 还原后 btnAddRow.Visible 会回到 true, 打印放在后面会读到还原态。
+                Console.Out.WriteLine("ROWADD-COLLAPSE plusVisible=" + plusCollapsed.Visible
+                    + " rowsVisible=" + rowsVisibleAfter
+                    + " verdict=" + (collapseHidesPlus ? "OK" : "FAIL<<<"));
+                onClick2.Invoke(cc4.btnRowsToggle, new object[] { EventArgs.Empty });  // 收起 → 展开 (还原)
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
 
                 mf3.Height = Math.Max(mf3.Height, 820);
                 for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
+                {
+                    var cardsFinal = Field(mf3, "cards") as List<OutputCardControl>;
+                    var ccF = cardsFinal[cardsFinal.Count - 1];
+                    var plusF = Field(ccF, "btnAddRow") as StereoSplitter.GearButton;
+                    var rowsF = Field(ccF, "rows") as System.Collections.IList;
+                    var minusF = Field(rowsF[0], "Btn") as StereoSplitter.GearButton;
+                    var vol0F = Field(rowsF[0], "Vol") as Control;
+                    Console.Out.WriteLine("ROWADD-ALIGN plusTop=" + plusF.Top
+                        + " volTop=" + ccF.volTrack.Top
+                        + " mud=" + (plusF.Top - ccF.volTrack.Top)
+                        + " minusTop=" + minusF.Top + " row0VolTop=" + vol0F.Top
+                        + " mdiff=" + (minusF.Top - vol0F.Top)
+                        + " plusEnabled=" + plusF.Enabled + " minusEnabled=" + minusF.Enabled
+                        + " verdict=" + ((plusF.Top == ccF.volTrack.Top
+                            && minusF.Top == vol0F.Top) ? "OK" : "FAIL<<<"));
+                    ccF.SetStructuralLock(false);   // 截图前显式解锁, 免得停在禁用灰
+                }
+                // 解锁只是改了 Enabled 状态位; 必须让窗口重画一帧再截屏, 否则
+                // CopyFromScreen 抓到的还是上一帧的禁用灰图标。
+                mf3.Refresh();
+                for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
                 using (var bmp = new Bitmap(mf3.Width, mf3.Height))
                 {
                     using (var g = Graphics.FromImage(bmp))

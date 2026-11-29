@@ -626,11 +626,10 @@ namespace StereoSplitter
 
             bool multi = rows.Count > 0;
             btnRowsToggle.Visible = multi;
-            // 「+」: 折叠键正下方、主音量行右端, 与「×」同一列贴卡片右边缘。
-            // 单声道卡片不显示 (没有可增删的行), 但右侧那条 20px 动作列始终留着,
-            // 于是单/多声道卡片的滑条列依然对齐。
-            btnAddRow.Visible = multi;
-            btnAddRow.Location = new Point(btnRemove.Left, btnRowsToggle.Bottom);
+            // 「+」: 主音量行右端, 与「×」同一列贴卡片右边缘。位置在下面 row2 定好之后才摆
+            // (要和主音量条的轨道线垂直对齐, 不能提前按折叠键叠罗汉)。只在多声道卡片**展开**时显示:
+            // 收起时既没有行可增、也看不到新增的行, 干脆不显示; 单声道卡片同样没有可增删的行。
+            btnAddRow.Visible = multi && !RowsCollapsed;
 
             // 横向链恒定从「×」左侧一个缝起算 (不看 multi): 单声道卡片不显示折叠键,
             // 但它那块位置仍然空着, 延迟壳不会被推右 —— 跨卡片列对齐 (用户要求)。
@@ -654,6 +653,10 @@ namespace StereoSplitter
             int actionLeft = btnRemove.Left - Dpi.S(6);
             volTrack.Width = Math.Max(Dpi.S(120), actionLeft - volX - (Dpi.S(8) + lblVol.Width));
             lblVol.Location = new Point(volTrack.Right + Dpi.S(8), row2);
+            // 「+」与主音量条轨道线垂直对齐: 滑条 20 高、轨道画在垂直中心, 「+」也是 20 高,
+            // 所以两者 Top 相同 (row2) 时, 图标中心正好落在轨道线上 —— 与下面各行的「−」
+            // (Top = y + mid, 同高) 对齐方式完全一致, 不会再比音量条偏上一截。
+            btnAddRow.Location = new Point(btnRemove.Left, row2);
 
             // 多声道行: [声道▾] [滑条] n%
             // 行首的 "p0" 序号标签已去掉, 下拉直接贴到 8 (与第一行的设备下拉同列)。
