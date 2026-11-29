@@ -139,10 +139,10 @@ SplitterGUI.cmd --setdefault "设备名片段"        :: 切换系统默认输�
 ```bat
 SplitterGUI.cmd  :: 增量构建 + 启动 (平时双击这个)
 build.cmd        :: restore → Release 编译 → 校验 NAudio 内嵌 → 守卫根目录无游离 dll
-verify.cmd       :: 构建 + 自检 + 未提交改动检查 + log/ 体积统计
+verify.cmd       :: 构建 + 自检 + 未提交改动检查 + bin\Release\net48\log\ 体积统计
 ```
 
-路由/上混系数改动后建议先跑 `--selftest`，结果写在 `log/selftest-routing.txt`。
+路由/上混系数改动后建议先跑 `--selftest`，结果写在 `bin\Release\net48\log\selftest-routing.txt`。
 
 ---
 
@@ -162,7 +162,7 @@ CHANGELOG.md      更新日志 (版本号以 csproj 的 <Version> 为单一来�
 app.ico           程序图标 (生成脚本在本地的 docs/artifacts/make_icon.py)
 SplitterGUI.cmd   启动脚本：增量构建后运行 bin/Release/net48/音频分流.exe
 build.cmd / verify.cmd
-docs/  log/       本地资料与运行日志，均不入库
+docs/            本地资料（不入库）；运行日志在 bin\Release\net48\log\（不入库）
 ```
 
 代码风格与行尾由 `.editorconfig` / `.gitattributes` 统一：仓库内 **LF**、UTF-8 **无 BOM**，
