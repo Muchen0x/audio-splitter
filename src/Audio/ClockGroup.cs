@@ -81,6 +81,18 @@ namespace StereoSplitter
         double clampStartAvgTotal;
         int lastClampWarnTick;
 
+        // 组级同步削峰被"最保守成员余量不足"挡住时的诊断 (批180): 共享组里一路消费偏慢、
+        // 一路正常/偏快时, 慢路要削峰、快路却无余量可削 → 同步削峰物理上做不了, 只能眼看
+        // 慢路水位失控。这里记录"连续阻塞时长"暴露给看门狗, 用于**提前提示用户调高延迟档**
+        // (判死仍走原有判据, 不因这个信号提前重建 —— USB 声卡消费慢是物理瓶颈, 提前重建
+        // 只会让无效重建更频繁)。
+        // 时效性: 水位回落到 2 倍以下时 TrimOverfill 直接返回、不再调 TrimGroup, 所以必须
+        // 用"最近一次拒绝"判定阻塞是否仍在持续, 否则起始时刻会卡住造成"恢复后仍误报"。
+        int trimBlockedStart;     // 本轮连续阻塞的起始时刻 (0 = 从未阻塞)
+        int trimBlockedLast;      // 最近一次"余量不足拒绝削峰"的时刻 (用于判定阻塞是否仍在持续)
+        int lastTrimBlockedWarnTick;
+        const int BlockedFreshMs = 2000;   // 超过此值无新拒绝 = 阻塞已消退, 信号归零
+
         public ClockGroup(double targetSamples, int sampleRate, Action<string> log)
         {
             this.targetSamples = Math.Max(1, targetSamples);
@@ -286,7 +298,21 @@ namespace StereoSplitter
                     int canDrop = trimTargets[ids[k]].BufferedFrames - keepFrames;
                     if (canDrop < d) d = canDrop;
                 }
-                if (d <= 0) return 0;
+                if (d <= 0)
+                {
+                    // 批180: 同步削峰被最保守成员的余量挡住 —— 这是"组内水位失衡"(慢路堆积、
+                    // 快路偏空)。每帧刷新 trimBlockedLast; 起始时刻仅在阻塞重新出现时置位,
+                    // 供看门狗读取连续阻塞时长来提前提示用户。
+                    int now = Environment.TickCount;
+                    if (trimBlockedLast == 0 || unchecked(now - trimBlockedLast) > BlockedFreshMs)
+                        trimBlockedStart = now;
+                    trimBlockedLast = now;
+                    if (WarnAllowed(ref lastTrimBlockedWarnTick))
+                        Report("[警告] 共享组水位失衡: 有成员缓冲堆积需要削峰, 但其它成员余量不足无法同步丢弃 —— "
+                            + "该设备消费速率可能持续低于捕获速率");
+                    return 0;
+                }
+                trimBlockedStart = 0; trimBlockedLast = 0;   // 成功削峰即清除阻塞记录
 
                 for (int k = 0; k < cnt; k++) trimTargets[ids[k]].GroupTrim(d);
                 return d;
@@ -299,6 +325,27 @@ namespace StereoSplitter
             if (lastTick != 0 && unchecked(now - lastTick) < WarnIntervalMs) return false;
             lastTick = now;
             return true;
+        }
+
+        /// <summary>
+        /// 组级同步削峰被"最保守成员余量不足"阻塞的连续毫秒数 (0 = 当前未阻塞)。
+        /// 供看门狗读取以提前提示用户调高延迟档; 只作提示用, 不用于提前判死/重建。
+        /// 超过 BlockedFreshMs 没有新的阻塞请求即视为已消退 (水位回落后 TrimOverfill 不再调
+        /// TrimGroup, 没有这条时效检查起始时刻会卡住, 造成恢复后仍误报)。
+        /// </summary>
+        public int TrimBlockedMs
+        {
+            get
+            {
+                int last = trimBlockedLast;
+                if (last == 0) return 0;
+                int sinceLast = unchecked(Environment.TickCount - last);
+                if (sinceLast < 0 || sinceLast > BlockedFreshMs) return 0;
+                int span = unchecked(Environment.TickCount - trimBlockedStart);
+                // 阻塞中至少返回 1ms: 刚被拒的同一时刻 span=0, 返回 0 会让调用方分不清
+                // "从未阻塞" 与 "刚开始阻塞" (看门狗据此判断信号是否激活)。
+                return span < 0 ? 0 : (span == 0 ? 1 : span);
+            }
         }
 
         void Report(string msg) { try { if (log != null) log(msg); } catch { } }

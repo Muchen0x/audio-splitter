@@ -298,6 +298,11 @@ namespace StereoSplitter
         const int TrimBurstLimit = 8;           // 削峰次数上限 (持续不对时约 10 秒触达)
         const int TrimWindowMs = 60000;         // F-37: 判据③ 的真实滚动窗口跨度
         const int TrimGraceMs = 15000;          // 削峰后这段时间内不用"触顶+净涨"判死
+        // 批180: 共享组同步削峰被"余量不足"阻塞的持续时长阈值。共享时钟组里一路消费偏慢
+        // (USB 声卡常见)、一路正常/偏快时, 慢路要削峰、快路无余量 → 同步削峰做不了。
+        // 连续阻塞超过 8 秒即提前**提示用户调高延迟档**(治本), 不提前判死 —— 消费慢是
+        // 设备物理瓶颈, 提前重建只会把无效循环缩短得更频繁。判死仍走判据②。
+        const int TrimBlockedHintMs = 8000;
         long[] watchTrims = new long[0];        // 判据③ 上次看到的削峰计数 (-1 = 未对齐)
         int[] watchTrimBurst = new int[0];      // 当前 60 秒窗口内削峰次数
         // F-37: 这是"窗口起点"而非"上次削峰时刻" —— 只有从起点算起超过 60 秒才滚动重置,
@@ -328,6 +333,9 @@ namespace StereoSplitter
         int captureIdleSince;
         int lastCaptureCheckTick;    // 空闲期确认捕获设备是否还在 (1 分钟一次)
         int runSinceTick;            // 本次运行起点, 连续健康 5 分钟后清零重建计数
+        // 批180: "消费速率持续低于捕获速率"的用户建议只提示一次 (每次运行期)。
+        // 这是 USB/蓝牙声卡在低延迟档下的物理瓶颈, 反复弹只会刷屏; 提示后由用户决定是否调档。
+        bool slowSinkHintLogged;
         // 自动重建: 设备真的没了时不能无限重启
         const int MaxAutoRestart = 3;
         int autoRestartCount;

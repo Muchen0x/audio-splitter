@@ -206,6 +206,10 @@ namespace StereoSplitter
         /// <summary>调节水位: 校正环实际调节的那个量 (2.1s 低通后的水位, 单位 ms)。</summary>
         public int RegulatedMs { get { return smoothedMs; } }
 
+        /// <summary>共享组同步削峰被"余量不足"阻塞的持续毫秒数 (0 = 未阻塞 / 独立组恒 0)。
+        /// 看门狗据此识别"消费速率失衡"(一路慢一路快), 提前整组重建。</summary>
+        public int TrimBlockedMs { get { return group != null ? group.TrimBlockedMs : 0; } }
+
         public long UnderrunSamples { get { return System.Threading.Interlocked.Read(ref underrunSamples); } }
 
         /// <summary>累计渲染样本数 (只增不减), 看门狗用它判定输出线程是否还在跑。</summary>

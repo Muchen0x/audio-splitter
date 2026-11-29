@@ -5895,6 +5895,26 @@ namespace StereoSplitter
                     + " verdict=" + ((vHealth && vLow && vStack && vUnder && itemOk && timerOk && altTipOk && nudOk && srcOk)
                         ? "OK" : "FAIL<<<"));
 
+                // 批180 SLOWSINK: 共享时钟组消费速率失衡 — 判死走整链路 (跳过注定失败的单路重建),
+                // 削峰阻塞只提前提示用户调档、不提前判死 (USB 声卡物理瓶颈, 提前重建更扰民)。
+                // 需要真引擎+共享组才能实跑, 这里用源码守卫钉住关键分支不被回退。
+                bool slowSinkLogged = Field(mf, "slowSinkHintLogged") is bool;
+                bool hintMethod = mf.GetType().GetMethod("HintSlowSink",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) != null;
+                string engSrcPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "..", "..", "..", "src", "UI", "MainForm.Engine.cs"));
+                string engSrc = System.IO.File.Exists(engSrcPath)
+                    ? System.IO.File.ReadAllText(engSrcPath).Replace("\r\n", "\n") : "";
+                bool guardOk = slowSinkLogged && hintMethod;
+                bool src180Ok = !System.IO.File.Exists(engSrcPath)
+                    || (engSrc.Contains("stalledRt.Group.SharedGroupActive")
+                        && engSrc.Contains("直接重建整条链路")
+                        && engSrc.Contains("if (blockedMs >= TrimBlockedHintMs) HintSlowSink();")
+                        && engSrc.Contains("直接走整链路重建, 省掉")   // 注释锚点: 跳过单路重建
+                        && !engSrc.Contains("OnSinkStalled(i, \"「\" + SinkLabel(eng, i) + \"」所在共享组水位失衡"));
+                Console.Out.WriteLine("SLOWSINK logged=" + slowSinkLogged + " hintMethod=" + hintMethod
+                    + " src180=" + src180Ok + " verdict=" + ((guardOk && src180Ok) ? "OK" : "FAIL<<<"));
+
                 // 2b) 批83: 标题行等高对齐 + 内容框左右下留白一致 (各 8 设计像素) + 标题字号加大
                 var clearBtn2 = Field(mf, "btnClearLog") as Control;
                 var title2 = Field(mf, "lblLogTitle") as Label;

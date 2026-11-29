@@ -64,6 +64,7 @@ namespace StereoSplitter
                 CaseDelayLineRetarget,
                 CaseSeamCrossfade,
                 CaseClockGroupAlignment,
+                CaseTrimBlockedSignal,
                 CaseLifecycleGate,
                 CaseLogClassify,
                 CaseSessionLogClear,
@@ -1266,6 +1267,54 @@ namespace StereoSplitter
             }
             Check("只有一路堆积时组级不削峰 (L=" + p9.TrimCount + ", R=" + p10.TrimCount + ")",
                 p9.TrimCount == 0 && p10.TrimCount == 0);
+        }
+
+        /// <summary>
+        /// 批180: 共享组"削峰被余量挡住"的诊断信号 (TrimBlockedMs)。看门狗据此**提前提示用户
+        /// 调高延迟档**, 不用于提前判死。要钉死两个易错点:
+        ///   ① 时效性 —— 水位回落后 TrimOverfill 不再调 TrimGroup, 若只看"起始时刻"会卡住,
+        ///      造成"设备已恢复却仍提示"。所以超过 BlockedFreshMs 没有新拒绝必须归零。
+        ///   ② 成功削峰清零 + provider 透传 (独立组恒 0)。
+        /// 纯内存, 通过反射拨动私有时间戳模拟时间流逝, 不 sleep。
+        /// </summary>
+        static void CaseTrimBlockedSignal()
+        {
+            Begin("批180 削峰阻塞诊断信号: 时效归零 / 成功清零 / provider 透传");
+            const int sr = 48000, ch = 2, targetMs = 65;
+            int targetFrames = sr * targetMs / 1000;
+            int keep = (int)(targetFrames * 1.3);
+            int backlog = sr * 300 / 1000;
+            int drop = backlog - keep;
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+            var big = MakeFrames(backlog, ch, 1f);
+
+            var g = new ClockGroup(targetFrames, sr, null); g.MemberCount = 2;
+            var b1 = new PcmRingBuffer(fmt, 1000);
+            var p1 = new DriftCorrectingProvider(b1, targetFrames, ch, 1, 0, null, "L", 0, g);
+            var b2 = new PcmRingBuffer(fmt, 1000);
+            var p2 = new DriftCorrectingProvider(b2, targetFrames, ch, 1, 0, null, "R", 1, g);
+            Check("独立组恒 0 (两个 provider 均无共享信号)", p1.TrimBlockedMs == 0 && p2.TrimBlockedMs == 0);
+
+            // 只有 L 堆积, R 空 → 组级同步削峰被 R 的余量挡住 → 信号激活
+            b1.AddSamples(big, 0, big.Length);
+            Check("削峰被拒 (返回 0)", g.TrimGroup(drop, keep) == 0);
+            Check("阻塞后信号激活 (provider 透传 = group)", p1.TrimBlockedMs > 0 && p1.TrimBlockedMs == g.TrimBlockedMs);
+
+            // 反射把"最近一次拒绝"拨到 3 秒前 (> BlockedFreshMs=2000): 模拟水位回落后不再请求削峰
+            var fLast = typeof(ClockGroup).GetField("trimBlockedLast",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            bool reflected = fLast != null;
+            if (reflected) fLast.SetValue(g, Environment.TickCount - 3000);
+            Check("反射取到 trimBlockedLast", reflected);
+            Check("超过新鲜窗口 → 信号归零 (恢复后不误报)", g.TrimBlockedMs == 0 && p1.TrimBlockedMs == 0);
+
+            // 重新触发一次阻塞, 再让组成功削峰 → 信号必须清零
+            g.TrimGroup(drop, keep);
+            Check("重新阻塞后信号再次激活", g.TrimBlockedMs > 0);
+            b2.AddSamples(big, 0, big.Length);   // R 也堆积 → 两路都有余量 → 全组可削
+            int dropped = g.TrimGroup(drop, keep);
+            Check("两路都有余量 → 组级削峰成功 (" + dropped + " 帧)", dropped > 0);
+            Check("成功削峰后信号清零", g.TrimBlockedMs == 0 && p1.TrimBlockedMs == 0);
         }
 
         /// <summary>

@@ -120,6 +120,7 @@ namespace StereoSplitter
                 FillRunSinkIds();
 
                 autoRestartCount = 0;   // 手动启动 → 重新给自动重建机会
+                slowSinkHintLogged = false;   // 批180: 新一轮运行 → 重置消费速率建议 (只提示一次/轮)
                 StartParams params0 = SnapshotStartParams();
                 List<string> routeErrors;
                 if (!ValidateRouting(params0.Model, out routeErrors))
@@ -750,6 +751,14 @@ namespace StereoSplitter
                     }
                 }
 
+                // 判据④ (批180): 共享组同步削峰被"余量不足"阻塞 —— 组内消费速率失衡
+                // (一路慢一路快) 的明确信号, 也是 USB 声卡在低延迟档跟不上的早期征兆。
+                // 这里**只提前提示用户调档**(治本), 不提前判死: 因为消费慢是设备物理瓶颈,
+                // 提前重建只会把 60 秒一次的无效循环缩短成 8 秒一次, 更扰民。判死仍走下面
+                // 判据② (2.5 倍目标持续 10 秒) + OnSinkStalled 的共享组整链路重建路径。
+                int blockedMs = rt.Provider.TrimBlockedMs;
+                if (blockedMs >= TrimBlockedHintMs) HintSlowSink();
+
                 // 判据②: 水位绝对线, 不要求触顶 (捕捉触顶与越线交替出现的震荡期)。
                 // 阈值随目标浮动: 高延迟档位目标本身就有 100ms, 写死 200ms 会把它当故障。
                 int floorMs = Math.Max(ImbalanceThresholdMs, targetMs * 5 / 2);
@@ -931,6 +940,20 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批180: 消费速率持续偏低的可操作建议。USB/蓝牙声卡在低延迟档下跟不上捕获速率是
+        /// 物理瓶颈, 自动重建只能暂时恢复 —— 提示用户调高延迟档 (治本)。判据④的提前提示与
+        /// OnSinkStalled 的判死路径共用, 每次运行期只提示一次避免刷屏。
+        /// </summary>
+        void HintSlowSink()
+        {
+            if (slowSinkHintLogged) return;
+            slowSinkHintLogged = true;
+            Log("[提示] 有输出设备消费速率持续低于捕获速率（常见于 USB/蓝牙声卡在低延迟档），"
+                + "自动重建只能暂时恢复。建议：在「设置 → 延迟档位」调高到「标准 100ms」或更慢，"
+                + "或更换更稳定的输出设备");
+        }
+
+        /// <summary>
         /// 单路故障: 只重建这一路。健康的其它路不停、不断音 —— 这是"突然没声"感受的根源:
         /// 以前任何一路出问题都拆整条链路, 两路一起静音约 1 秒。
         /// </summary>
@@ -946,12 +969,27 @@ namespace StereoSplitter
 
             int now = Environment.TickCount;
             EnsureSinkRestartArrays(eng.SinkCount);
-            // 已经在等这一路回归 (5 秒轮询中): 看门狗的端点探测每 30 秒还会再报一次同样的故障,
-            // 不能让它把重试预算耗光、更不该因此拆掉正在正常出声的其它路
-            if (sinkRetryPending.Contains(index)) return;
-            if (sinkRestarting[index]) return;      // 这一路正在重建, 别再排一次
+
+            // 批180: 共享时钟组的恢复单位必须是"组", 单路重建会被引擎拒绝 (AudioEngine.RestartSink
+            // 里"共享时钟组需整组对齐"分支), 所以这里直接走整链路重建, 省掉"单路重建→被拒→升级"
+            // 那两层注定失败的尝试与重复日志。独立组 (SharedGroupActive=false) 仍走单路重建。
+            // 批180: 先过这两个守卫再决定是否走共享组分支 —— 已在等该路回归 / 该路正在重建时,
+            // 看门狗的重复上报不能触发整链路重建 (会拆掉正在正常出声的其它路)。
+            if (sinkRetryPending.Contains(index) || sinkRestarting[index]) return;
             if (sinkRestartTick[index] != 0 && unchecked(now - sinkRestartTick[index]) < SinkRestartMinGapMs)
-                return;     // 刚重建过, 给它稳定时间; 真的没救会由看门狗再次上报
+                return;     // 刚重建过, 给它稳定时间
+
+            var stalledRt = eng.SinkAt(index);
+            if (stalledRt != null && stalledRt.Group != null && stalledRt.Group.SharedGroupActive)
+            {
+                Log("[错误] " + why + " → 该路在共享时钟组内, 恢复单位是整组 → 直接重建整条链路");
+                // 批180: 消费速率类故障本质是设备跟不上当前延迟档, 重建治标不治本 → 给可操作建议
+                HintSlowSink();
+                Array.Clear(sinkRestartCount, 0, sinkRestartCount.Length);
+                Array.Clear(sinkRestartTick, 0, sinkRestartTick.Length);
+                OnEngineStalled(why);
+                return;
+            }
 
             if (sinkRestartCount[index] >= MaxSinkRestart)
             {
