@@ -3393,27 +3393,62 @@ namespace StereoSplitter
     }
 
     /// <summary>
-    /// 批165: 静态分隔条 —— 与主窗口分隔条**同一套观感** (中间一条 2 物理px 深色细线,
-    /// 左右两端沿面板圆角张开成喇叭口, 中央一段圆头把手条), 但不可拖动。
-    /// <para>给延迟校准窗的「表格 | 日志」分区用: 那里两块是固定的圆角壳, 高度由布局算,
-    /// 不需要拖动改比例, 所以只取主窗口分隔条的画面 —— 路径直接复用
+    /// 批165/166: 分隔条 —— 与主窗口分隔条**同一套观感** (中间一条 2 物理px 深色细线,
+    /// 左右两端沿面板圆角张开成喇叭口, 中央一段圆头把手条), 批166 起**可拖动**
+    /// (和主窗口一样, 拖它改上下面板的高度比)。
+    /// <para>给延迟校准窗的「表格 | 日志」分区用: 路径直接复用
     /// <see cref="NoFocusSplitContainer.BuildSeamPath"/> 与 <see cref="NoFocusSplitContainer.SeamLine"/>,
     /// 只是把控件做高, 让喇叭口的圆弧**整段落在控件内** (主窗口那边弧被缝带宽裁掉, 靠让边补画)。</para>
+    /// <para>批166 修"左端残余黑块": 弧必须用**窗体边缘坐标**描述 (xl=-Left, xr=Parent 宽-1-Left),
+    /// 与 LatencyCalibrationForm.PaintSeamBleed 的 xl=0/xr=ClientSize.Width-1 同源。此前用
+    /// 控件局部 0.5f/Width-0.5f 画, 弧心比让边补画的那条右移 6px (一个让边宽), 两条弧在
+    /// 左端叠出一个多余的深色块 —— 用户截图里的"错误残余"。</para>
     /// </summary>
     class SeamBar : Control
     {
         /// <summary>把手条色: 与主窗口缝带把手条同色 (140,140,140)。</summary>
         static readonly Color ThumbColor = Color.FromArgb(140, 140, 140);
 
+        /// <summary>拖到新位置时回调宿主: 参数是缝条新的 Top (窗体客户区坐标)。</summary>
+        internal Action<int> SplitMoved;
+
+        bool dragging;
+        int dragStartY, dragStartTop;
+
         public SeamBar()
         {
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
                 | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
             TabStop = false;
+            Cursor = Cursors.SizeNS;   // 和主窗口分隔条一样: 上下箭头, 提示可拖
         }
 
         /// <summary>控件高度: 与主窗口缝带同宽 (6 设计px) —— 上下的留白交给布局去做。</summary>
         internal static int DesignHeight { get { return Dpi.S(6); } }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || SplitMoved == null) return;
+            dragging = true;
+            dragStartY = e.Y;
+            dragStartTop = Top;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!dragging) return;
+            int top = dragStartTop + (e.Y - dragStartY);
+            if (top != Top) SplitMoved(top);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (dragging) { dragging = false; Capture = false; }
+            base.OnMouseUp(e);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -3422,11 +3457,11 @@ namespace StereoSplitter
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : BackColor))
                 g.FillRectangle(b, 0, 0, Width, Height);
 
-            // 2) 缝线: 中间 2 物理px, 两端用与主窗口**同一条**路径张开成喇叭口
-            //    (BuildSeamPath 的弧会超出控件上下界, 被裁成与主窗口缝带完全一样的一小段)。
+            // 2) 缝线: 中间 2 物理px, 两端用与主窗口**同一条**路径张开成喇叭口。
+            //    坐标用窗体边缘映射 (局部 = 窗体 - Left), 与让边补画同源 —— 批166 修残余块。
             float r = NoFocusSplitContainer.SeamRadiusPx;
             float y1 = (Height - 2) / 2f, y2 = Height - (Height - 2) / 2f;
-            float xl = 0.5f, xr = Width - 0.5f;
+            float xl = -Left, xr = (Parent != null ? Parent.ClientSize.Width - 1 : Left + Width - 1) - Left;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
             if (xr - xl > 2f * r + 2f)

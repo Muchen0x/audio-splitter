@@ -1872,18 +1872,22 @@ namespace StereoSplitter
                         + " log=" + (orderLog != null ? orderLog.Bounds.ToString() : "null")
                         + " verdict=" + (orderOk ? "OK" : "FAIL<<<"));
 
-                    // 批165: 分隔条 —— 与主窗口同款 (SeamBar: 两端喇叭口圆弧 + 中间细线 + 中央把手),
-                    // 高 = Dpi.S(16) 的设计留白, 宽度与两块壳一致, 正好夹在表格下缘与日志上缘之间。
+                    // 批165/166: 分隔条 —— 与主窗口同款 (SeamBar: 两端喇叭口圆弧 + 中间细线 +
+                    // 中央把手), 批166 起上下各留 8 设计px 空白 (不再贴住两块壳)。
+                    int seamGapWant = Dpi.S(8);
                     bool seamOk = orderSeam is SeamBar
                         && Math.Abs(orderSeam.Height - SeamBar.DesignHeight) <= 1
                         && orderList != null && orderLog != null
                         && Math.Abs(orderSeam.Width - orderList.Width) <= 1
                         && Math.Abs(orderSeam.Left - orderList.Left) <= 1
-                        && Math.Abs(orderSeam.Top - orderList.Bottom) <= 1
-                        && Math.Abs(orderLog.Top - orderSeam.Bottom) <= 1;
+                        && Math.Abs(orderSeam.Top - orderList.Bottom - seamGapWant) <= 1
+                        && Math.Abs(orderLog.Top - orderSeam.Bottom - seamGapWant) <= 1;
                     Console.Out.WriteLine("CALIB-SEAM type=" + (orderSeam != null ? orderSeam.GetType().Name : "null")
                         + " h=" + (orderSeam != null ? orderSeam.Height : -1)
                         + " expectH=" + SeamBar.DesignHeight
+                        + " gap=" + (orderSeam != null && orderList != null ? orderSeam.Top - orderList.Bottom : -1)
+                        + "/" + (orderLog != null && orderSeam != null ? orderLog.Top - orderSeam.Bottom : -1)
+                        + " wantGap=" + seamGapWant
                         + " verdict=" + (seamOk ? "OK" : "FAIL<<<"));
 
                     // 批165b: 上下两块「左右抵到窗口边缘」—— 三件 (表格/缝条/日志) 左缘都贴
@@ -1920,6 +1924,90 @@ namespace StereoSplitter
                         && calibSrc2.Contains("InvalidateSeamBleed");
                     Console.Out.WriteLine("CALIB-BLEED src=" + bleedSrc
                         + " verdict=" + (bleedSrc ? "OK" : "FAIL<<<"));
+
+                    // 批166: 左端"错误残余黑块" —— SeamBar 画弧必须用窗体边缘坐标
+                    // (xl=-Left / xr=Parent宽-1-Left), 与 PaintSeamBleed 同源。若写死控件
+                    // 局部 0.5f/Width-0.5f, 弧心右移一个让边(6px), 两条弧在左端叠出多余块。
+                    string seamCtrlSrc = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(cardsSrcPath), "Controls.cs")) : "";
+                    bool arcAligned = seamCtrlSrc.Contains("float xl = -Left, xr = (Parent != null ? Parent.ClientSize.Width - 1")
+                        && !seamCtrlSrc.Contains("float xl = 0.5f, xr = Width - 0.5f");
+                    Console.Out.WriteLine("CALIB-ARCALIGN src=" + arcAligned
+                        + " verdict=" + (arcAligned ? "OK" : "FAIL<<<"));
+
+                    // 批166: 分隔条可拖动 —— 真实鼠标按住缝条中段往下拖, 表格变高/日志变矮;
+                    // 拖后改窗口高度, 比例要保持 (与主窗口 SplitContainer 行为一致)。
+                    Control dragSeam = Field(cf, "seamBar") as Control;
+                    Control dragList = Field(cf, "listShell") as Control;
+                    Control dragLog = Field(cf, "logShell") as Control;
+                    int listH0 = dragList != null ? dragList.Height : -1;
+                    int logH0 = dragLog != null ? dragLog.Height : -1;
+                    int seamY0 = dragSeam != null ? dragSeam.Top : -1;
+                    bool movedOk = false, ratioOk = false;
+                    if (dragSeam != null && listH0 > 0 && logH0 > 0)
+                    {
+                        Point grab = cf.PointToScreen(new Point(dragSeam.Left + dragSeam.Width / 2,
+                            dragSeam.Top + dragSeam.Height / 2));
+                        SetCursorPos(grab.X, grab.Y);
+                        Application.DoEvents(); System.Threading.Thread.Sleep(40);
+                        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);       // LEFTDOWN
+                        int step = Dpi.S(8);
+                        for (int i = 1; i <= 6; i++)
+                        {
+                            SetCursorPos(grab.X, grab.Y + i * step);
+                            Application.DoEvents(); System.Threading.Thread.Sleep(30);
+                        }
+                        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);       // LEFTUP
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        int listH1 = dragList.Height, logH1 = dragLog.Height;
+                        int seamY1 = dragSeam.Top;
+                        movedOk = seamY1 > seamY0 + Dpi.S(20)
+                            && listH1 > listH0 + Dpi.S(20) && logH1 < logH0 - Dpi.S(20)
+                            && Math.Abs((listH1 + logH1) - (listH0 + logH0)) <= Dpi.S(4);
+                        // 缩放后比例保持: 表格/日志的相对大小应大致不变
+                        double ratioBefore = (double)listH1 / (listH1 + logH1);
+                        Size szKeep = cf.ClientSize;
+                        cf.ClientSize = new Size(szKeep.Width, szKeep.Height + Dpi.S(80));
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        double ratioAfter = (double)dragList.Height / (dragList.Height + dragLog.Height);
+                        ratioOk = Math.Abs(ratioAfter - ratioBefore) < 0.05;
+                        cf.ClientSize = szKeep;
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                    }
+                    Console.Out.WriteLine("CALIB-VDRAG-SEAM seam=" + seamY0 + "->"
+                        + (dragSeam != null ? dragSeam.Top : -1)
+                        + " list=" + listH0 + "->" + (dragList != null ? dragList.Height : -1)
+                        + " log=" + logH0 + "->" + (dragLog != null ? dragLog.Height : -1)
+                        + " verdict=" + (movedOk ? "OK" : "FAIL<<<"));
+                    Console.Out.WriteLine("CALIB-SPLITRATIO keep=" + ratioOk
+                        + " verdict=" + (ratioOk ? "OK" : "FAIL<<<"));
+
+                    // 批166: 未收到音/停止要有对应状态 —— RowStateText 对 NoSignal 的路写
+                    // "未收到音", 未测的写"待测"; 源码守卫停止分支要把"测量中…"恢复掉。
+                    bool stateOk = false;
+                    MethodInfo rowStateM = typeof(LatencyCalibrationForm).GetMethod("RowStateText",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    if (rowStateM != null)
+                    {
+                        var probeLane = new CalibLane { DeviceId = "no-sig", Display = "无声设备", CurrentDelayMs = 10 };
+                        probeLane.NoSignal = true;
+                        string noSigText = (string)rowStateM.Invoke(cf, new object[] { probeLane });
+                        probeLane.NoSignal = false;
+                        string pendingText = (string)rowStateM.Invoke(cf, new object[] { probeLane });
+                        stateOk = noSigText == "未收到音" && pendingText == "待测";
+                    }
+                    bool stopRestoreSrc = false;
+                    if (System.IO.File.Exists(cardsSrcPath))
+                    {
+                        string calibSrc3 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                            System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs"));
+                        stopRestoreSrc = calibSrc3.Contains("l.NoSignal ? \"未收到音\" : \"已停止\"")
+                            && calibSrc3.Contains("第 \" + (row + 1) + \"/\" + lanes.Count + \" 路未收到音")
+                            && calibSrc3.Contains("UpdateChainRow(\"未收到音\")");
+                    }
+                    Console.Out.WriteLine("CALIB-NOSIGNAL row=" + stateOk + " src=" + stopRestoreSrc
+                        + " verdict=" + (stateOk && stopRestoreSrc ? "OK" : "FAIL<<<"));
 
                     // 批165: 合测轮次表尾必须新增一行「分流总延迟」, 实测列写链路总延迟
                     // (不再只写"见日志"), 各路行的状态写「合测不分路」。

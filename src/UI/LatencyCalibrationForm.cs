@@ -17,6 +17,8 @@ namespace StereoSplitter
         public double SpreadMs;
         public int SuggestedMs;
         public bool HasSuggestion;
+        /// <summary>批166: 这一路测过但没收到有效音 (如被音乐盖住/设备无声) —— 状态列据此写"未收到音"。</summary>
+        public bool NoSignal;
         /// <summary>每次采到的延迟 (毫秒)。多轮取中位数, 单次抖动不左右结果。</summary>
         public readonly List<double> Samples = new List<double>();
     }
@@ -55,6 +57,9 @@ namespace StereoSplitter
         /// 而蓝牙端点每次重开都要重新建链, 那是在测冷启动延迟。
         /// </summary>
         const int Takes = 3;
+
+        /// <summary>批166: 分隔条上下各留的空白 (设计px) —— 缝条不与表格/日志壳贴住。</summary>
+        const int SeamGapDesign = 8;
 
         readonly IList<CalibLane> lanes;
         /// <summary>
@@ -121,6 +126,11 @@ namespace StereoSplitter
         double chainConfidence, chainSpreadMs;
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
         int chainRow = -1;
+        /// <summary>
+        /// 批166: 用户拖分隔条后表格占主体高度的比 (0~1); -1 = 还没拖过, 用默认 2/5。
+        /// 存比例而非像素, 窗口缩放时两块面板能保持用户调好的相对大小。
+        /// </summary>
+        double listRatio = -1;
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
         bool closeAfterStop;
 
@@ -348,6 +358,19 @@ namespace StereoSplitter
                 b.TextColor = Color.FromArgb(64, 64, 64);
             }
 
+            // 批166: 分隔条可拖动 —— 拖到新位置后按新 Top 反算表格占比, 再走 LayoutBody
+            // 重排 (比例存字段, 窗口缩放时保留用户调好的大小, 与主窗口 SplitContainer 一致)。
+            seamBar.SplitMoved = delegate(int newTop)
+            {
+                int bodyTop = listShell.Top, bodyH = ClientSize.Height - bodyTop - Padding.Bottom;
+                int seamZone = SeamBar.DesignHeight + 2 * Dpi.S(SeamGapDesign);
+                int usable = bodyH - seamZone;
+                if (usable <= 0) return;
+                double r = (double)(newTop - bodyTop - Dpi.S(SeamGapDesign)) / usable;
+                listRatio = Math.Max(0.15, Math.Min(0.85, r));
+                LayoutBody();
+            };
+
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, lblState,
@@ -432,15 +455,23 @@ namespace StereoSplitter
             int bodyH = Math.Max(Dpi.S(120), h - bodyTop - Padding.Bottom);
             int bodyW = Math.Max(0, w - 2 * grip);
             int seamH = SeamBar.DesignHeight;
+            // 批166: 分隔条上下各留一段空白 (设计px), 不贴住两块壳 —— 缝条读作"缝",
+            // 上下留白与面板底色连成一体, 看着更松弛, 也和主窗口缝带两侧的留白一致。
+            int seamGap = Dpi.S(SeamGapDesign);
+            int seamZone = seamH + 2 * seamGap;
             int baseH = Dpi.S(399);   // 批129: 451 - 批130 撤掉提示区的 52
             int extraH = h - baseH;
             int listH = Dpi.S(140) + (extraH > 0 ? extraH * 2 / 5 : extraH);
-            // 夹取: 表格至少 90 设计px, 日志至少 70 (再少就只看得见一两行), 中间扣掉分隔条。
-            listH = Math.Max(Dpi.S(90), Math.Min(listH, bodyH - seamH - Dpi.S(70)));
-            int logH = Math.Max(Dpi.S(24), bodyH - seamH - listH);
+            // 批166: 拖过分隔条就用用户保存的比例 (相对主体高度), 窗口缩放时跟着保持;
+            // 没拖过仍按原来的默认分配 (表格 140 设计px + 增量的 2/5)。
+            if (listRatio >= 0)
+                listH = (int)Math.Round((bodyH - seamZone) * listRatio);
+            // 夹取: 表格至少 90 设计px, 日志至少 70 (再少就只看得见一两行), 中间扣掉分隔条与留白。
+            listH = Math.Max(Dpi.S(90), Math.Min(listH, bodyH - seamZone - Dpi.S(70)));
+            int logH = Math.Max(Dpi.S(24), bodyH - seamZone - listH);
             listShell.SetBounds(grip, bodyTop, bodyW, listH);
-            seamBar.SetBounds(grip, listShell.Bottom, bodyW, seamH);
-            logShell.SetBounds(grip, seamBar.Bottom, bodyW, logH);
+            seamBar.SetBounds(grip, listShell.Bottom + seamGap, bodyW, seamH);
+            logShell.SetBounds(grip, seamBar.Bottom + seamGap, bodyW, logH);
             // 分隔条挪动后, 让边里的喇叭口弧要跟着重画 (缩放已触发整窗重画, 这里兜底其余路径)
             InvalidateSeamBleed();
 
@@ -1052,6 +1083,8 @@ namespace StereoSplitter
         string RowStateText(CalibLane l)
         {
             if (applied && l.HasSuggestion) return "已应用";
+            // 批166: 测过但没收到有效音 —— 和"还没测"要分开, 否则用户以为这一路漏了。
+            if (l.NoSignal) return "未收到音";
             if (double.IsNaN(l.MeasuredMs)) return "待测";
             // 极差门槛 10ms: 音乐环境下本来就比纯扫频环境抖, 若放到 18ms,
             // "三段各偏一点、中位数看着正常"的情况会被当成好数据收下。
@@ -1338,6 +1371,16 @@ namespace StereoSplitter
                             Append("各段: " + JoinMs(m.Samples));
                         });
                     }
+                    else if (!cancel)
+                    {
+                        // 批166: 合测没收到音 (MeasureLane 返回空) —— 不能让状态行停在"测量中…"。
+                        Post(delegate
+                        {
+                            Append("[未收到音] 分流链路测量没有取到有效样本，未生成任何读数。");
+                            UpdateChainRow("未收到音");
+                            lblState.Text = "未收到音：分流链路测量没有取到有效样本（可重试，或改用「开始校准」测直连）。";
+                        });
+                    }
                 }
                 else
                 {
@@ -1361,7 +1404,16 @@ namespace StereoSplitter
                         catch (Exception ex)
                         {
                             if (cancel) return;
-                            Post(delegate { Append(lane.Display + ": 未取到 — " + ex.Message); });
+                            // 批166: 没收到音要给明确状态 —— 只写日志的话, 行停在"测量中…"、
+                            // 状态行回到默认介绍, 用户看不出这一路到底测没测到。
+                            lane.NoSignal = true;
+                            Post(delegate
+                            {
+                                Append(lane.Display + ": 未收到音 — " + ex.Message);
+                                if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "未收到音";
+                                lblState.Text = "第 " + (row + 1) + "/" + lanes.Count + " 路未收到音：" +
+                                    lane.Display + "（" + ex.Message + "）。继续测其余路…";
+                            });
                         }
                     }
                 }
@@ -1417,8 +1469,15 @@ namespace StereoSplitter
                             : (measuredThroughSplitter
                                 ? "[已停止] 校准被手动停止，该模式只报整条链路的总延迟，未测完就没有读数。"
                                 : "[已停止] 校准被手动停止，已测到的结果保留在表里，但不生成建议值 —— 需要完整测完才能算差值。"));
-                        // 批165: 合测被中途停下时, 表尾那行不能停在"测量中…"。
+                        // 批166: 停止后各行不能停在"测量中…" —— 已测到的按结果写状态,
+                        // 没测到的写"已停止"(区别于"待测"=还没开始)。
                         if (measuredThroughSplitter) UpdateChainRow(null);
+                        else for (int i = 0; i < lanes.Count && i < lv.Items.Count; i++)
+                        {
+                            CalibLane l = lanes[i];
+                            lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
+                                ? (l.NoSignal ? "未收到音" : "已停止") : RowStateText(l);
+                        }
                     }
                     else if (!applied) RefreshState();
 
