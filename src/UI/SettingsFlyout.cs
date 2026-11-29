@@ -21,6 +21,21 @@ namespace StereoSplitter
     /// </summary>
     sealed class SettingsFlyout : ToolStripDropDown
     {
+        /// <summary>
+        /// 「配置」行的宿主回调 (MainForm 实现)。所有动作都在主窗体里做 —— 配置快照、
+        /// 即时生效、删除确认都属主窗体的职责, 弹层只负责把用户点击递过去。
+        /// </summary>
+        internal sealed class ConfigCallbacks
+        {
+            public Func<string> CurrentName;                 // 当前生效配置名 (null = 未加载)
+            public Func<string> CurrentId;                   // 当前生效配置 id (蓝条标记用)
+            public Func<bool> CanEdit;                       // 停止态才可加载/删除
+            public Func<IList<Infrastructure.SpecProfileEntry>> Entries;  // 已存配置列表
+            public Action<string> Load;                       // 加载 (id)
+            public Action Save;                               // 保存当前配置 (弹名称框)
+            public Action<string> Delete;                     // 删除 (id, 含确认)
+        }
+
         /// <summary>借来的一个控件 + 它的状态快照 (跟随用户改动刷新, 见 ReturnControls)。</summary>
         sealed class Borrowed
         {
@@ -47,7 +62,10 @@ namespace StereoSplitter
 
         /// <summary>借来的缓冲档位下拉: 菜单行只镜像它的值与可用性, 自己的弹窗不再用 (隐藏托管)。</summary>
         RoundedCombo cmbBuf;
+        readonly ConfigCallbacks config;
         ProfileMenu profileMenu;
+        SpecMenu specMenu;
+        MenuRow configRow;
         /// <summary>子菜单刚被"点在父弹层上"收起的时刻 (NowMs 基准); 0 = 没有。
         /// 400ms 内的行点击视为同一次点击, 不再重开子菜单。</summary>
         long submenuTogglePendingMs;
@@ -73,7 +91,7 @@ namespace StereoSplitter
         const int PadX = 0;
         const int RowH = 28;
         const int PadY = 0;
-        static readonly int DesignH = PadY + 5 * RowH + PadY;
+        static readonly int DesignH = PadY + 6 * RowH + PadY;
 
         /// <summary>弹层收起 (点外面/Esc/程序收起) 的时刻 (NowMs 基准)。MainForm 用它做
         /// "刚收起的那次点击别再打开" 的闸 —— 与 RoundedCombo 的 AutoCloseGuardMs 同一套竞态。</summary>
@@ -86,8 +104,10 @@ namespace StereoSplitter
         /// <param name="controls">顺序与 <see cref="MainForm.SettingsControls"/> 严格一致:
         /// 0 缓冲档位标签 (不再使用) / 1 缓冲档位下拉 / 2 自动时钟校正 / 3 捕获消音
         /// / 4 关闭进托盘 / 5 延迟校准。</param>
-        public SettingsFlyout(Control[] controls)
+        /// <param name="configCallbacks">「配置」行回调; null = 探针里单独构造弹层时的空壳。</param>
+        public SettingsFlyout(Control[] controls, ConfigCallbacks configCallbacks = null)
         {
+            config = configCallbacks;
             AutoSize = false;
             AutoClose = true;
             DropShadowEnabled = false;       // 与 ComboPopup 同: 系统投影跟方角窗口对不上, 一并去掉
@@ -119,6 +139,7 @@ namespace StereoSplitter
             {
                 LastAutoCloseMs = NowMs();
                 if (profileMenu != null) { try { profileMenu.Close(); } catch { } }
+                if (specMenu != null) { try { specMenu.Close(); } catch { } }
                 if (!AutoClose) AutoClose = true;    // 收起时必回常态, 下一次打开才是干净状态
             };
         }
@@ -131,6 +152,13 @@ namespace StereoSplitter
             Control chkTray = c != null && c.Length > 4 ? c[4] : null;    // 关闭进托盘
             Control btnCalib = c != null && c.Length > 5 ? c[5] : null;   // 延迟校准
 
+            // 批168: 「配置」放最上面 (用户指定: 缓冲档位上方), 行序必须与探针断言一致。
+            configRow = NewRow(MenuRow.IconKind.Config, "配置",
+                () => config != null && config.CurrentName != null ? config.CurrentName() : "",
+                null, true, null,
+                "保存当前输出卡片 / 捕获设备 / 音量 / 增益 / 延迟等设置; 停止分流后可加载或删除已存配置。",
+                () => OpenSpecMenu(configRow));
+            RefreshConfigEnabled();
             MenuRow rowBuf = null;
             rowBuf = NewRow(MenuRow.IconKind.Mixer, "缓冲档位",
                 () => cmbBuf != null ? ProfileShort(cmbBuf.SelectedIndex) : "",
@@ -153,6 +181,21 @@ namespace StereoSplitter
                 null, null, false, btnCalib,
                 "用麦克风实测各路声音到达耳朵的时间差并自动补齐, 适合有线 + 无线混用对不齐; 需要一支可用麦克风。",
                 () => RaiseClick(btnCalib));  // 原按钮 Click → OpenLatencyCalibration (运行中可点, 启动中行已被镜像置灰)
+        }
+
+        /// <summary>「配置」行镜像停止态: 运行中/启动中置灰 (与缓冲档位同规则, 防止撞上正在跑的引擎)。
+        /// 状态切换 (SetAppState) 时主窗体调一次; 保存项在子菜单里始终可点, 只有加载/删除受此闸。</summary>
+        public void RefreshConfigEnabled()
+        {
+            if (configRow == null || configRow.IsDisposed) return;
+            configRow.Enabled = config != null && config.CanEdit != null && config.CanEdit();
+            configRow.Invalidate();
+        }
+
+        /// <summary>配置列表变了 (保存/删除/加载) → 重绘右侧值。</summary>
+        public void RefreshConfigValue()
+        {
+            if (configRow != null && !configRow.IsDisposed) configRow.Invalidate();
         }
 
         /// <summary>造一行菜单: 借来的控件隐藏托管进面板 (只当状态载体), 行的可用性镜像它。</summary>
@@ -226,6 +269,7 @@ namespace StereoSplitter
 
             // 子菜单是另一个顶层窗口, 鼠标会离开本弹层 —— 挂起 AutoClose, 关掉后恢复
             if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
+            if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
             ProfileMenu menu = new ProfileMenu(cmbBuf, rowFont, idx =>
             {
                 cmbBuf.SelectedIndex = idx;              // SelectedIndexChanged → 原有落盘/引擎路径
@@ -247,6 +291,48 @@ namespace StereoSplitter
             };
 
             // 锚在行的右侧偏下 (级联菜单观感), 顶出屏幕工作区时往回收
+            Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
+            Rectangle wa = Screen.FromControl(row).WorkingArea;
+            if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
+            if (anchor.Y + menu.Height > wa.Bottom) anchor.Y = Math.Max(wa.Top, wa.Bottom - menu.Height);
+            menu.Show(anchor);
+        }
+
+        /// <summary>点「配置」行: 弹配置子菜单 (与缓冲档位子菜单同一套白底圆角/蓝条/灰垫,
+        /// 每条配置右侧一个无框 × 删除, 底部固定「保存当前配置」)。
+        /// <para>运行中行已置灰, Click 不会进来; 这里再兜一道 CanEdit。</para></summary>
+        void OpenSpecMenu(MenuRow row)
+        {
+            if (config == null || config.Entries == null) return;
+            if (config.CanEdit != null && !config.CanEdit()) return;
+
+            if (submenuTogglePendingMs > 0 && NowMs() - submenuTogglePendingMs < 400)
+            {
+                submenuTogglePendingMs = 0;
+                return;
+            }
+            submenuTogglePendingMs = 0;
+
+            if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
+            if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
+
+            var menu = new SpecMenu(config.Entries(), config.CurrentId != null ? config.CurrentId() : null,
+                rowFont, id => { if (config.Load != null) config.Load(id); },
+                id => { if (config.Delete != null) config.Delete(id); },
+                () => { if (config.Save != null) config.Save(); });
+            specMenu = menu;
+            AutoClose = false;
+            menu.Closed += (s, e) =>
+            {
+                AutoClose = true;
+                RefreshConfigValue();
+                bool picked = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
+                if (picked) return;
+                Point mp = Control.MousePosition;
+                if (Bounds.Contains(mp)) { submenuTogglePendingMs = NowMs(); return; }
+                if (Visible) Close();
+            };
+
             Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
             Rectangle wa = Screen.FromControl(row).WorkingArea;
             if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
@@ -350,6 +436,7 @@ namespace StereoSplitter
             {
                 ReturnControls();
                 if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
+                if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
                 try { tips.Dispose(); } catch { }
             }
             base.Dispose(disposing);
@@ -572,13 +659,212 @@ namespace StereoSplitter
     }
 
     /// <summary>
+    /// 「配置」子菜单: 与 <see cref="ProfileMenu"/> 同一套白底圆角 / 23 设计px 行高 /
+    /// 左留白 8 + 蓝条 / 满宽灰垫 / 圆角说明提示, 外观逐项对齐缓冲档位子菜单。
+    /// <para>区别只在内容: 每条配置占一行 —— 点名字加载, 名字后紧跟一个无框 × 删除;
+    /// 末尾固定「保存当前配置」(只保存不删除)。</para>
+    /// </summary>
+    internal sealed class SpecMenu : ToolStripDropDown
+    {
+        const int ItemHDesign = 23, PadXDesign = 8, PadYDesign = 2;
+        const int CrossGapDesign = 6, CrossWDesign = 14;
+
+        readonly RoundedTipForm itemTip = new RoundedTipForm();
+
+        /// <summary>一行配置 (或末尾保存项)。</summary>
+        internal sealed class SpecItem : ToolStripMenuItem
+        {
+            internal bool IsCurrent;
+            internal bool IsSave;
+            internal readonly string ConfigId;
+            internal readonly string Description;
+
+            internal SpecItem(string text, string id, bool isCurrent, bool isSave,
+                string desc, Font font) : base(text)
+            {
+                ConfigId = id;
+                IsCurrent = isCurrent;
+                IsSave = isSave;
+                Description = desc ?? "";
+                Font = font;
+                BackColor = Color.White;
+                Padding = new Padding(Dpi.S(PadXDesign), Dpi.S(PadYDesign),
+                    Dpi.S(PadXDesign), Dpi.S(PadYDesign));
+            }
+
+            /// <summary>× 的命中矩形 (项坐标)。紧跟文字之后, 无边框。</summary>
+            internal Rectangle CrossRect()
+            {
+                int x = Dpi.S(PadXDesign)
+                    + TextRenderer.MeasureText(Text ?? "", Font, Size.Empty,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width
+                    + Dpi.S(CrossGapDesign);
+                int w = Dpi.S(CrossWDesign);
+                return new Rectangle(x, (Height - w) / 2, w, w);
+            }
+
+            /// <summary>点是否落在 × 上 (屏幕坐标), 由 Click 回调判定: 是则删、否则加载。</summary>
+            internal bool CrossHit(Point screen)
+            {
+                if (IsSave || Owner == null) return false;
+                Rectangle sr = Owner.RectangleToScreen(Bounds);
+                Rectangle cr = CrossRect();
+                cr.Offset(sr.Location);
+                return cr.Contains(screen);
+            }
+        }
+
+        public SpecMenu(IList<Infrastructure.SpecProfileEntry> entries, string activeId, Font font,
+            Action<string> load, Action<string> delete, Action save)
+        {
+            AutoSize = false;
+            AutoClose = true;
+            DropShadowEnabled = false;
+            BackColor = Color.White;
+            GripStyle = ToolStripGripStyle.Hidden;
+            Padding = Padding.Empty;
+            Renderer = new SpecMenuRenderer();
+
+            int crossW = Dpi.S(CrossGapDesign + CrossWDesign);
+            int wMax = 0;
+            if (entries != null)
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    string text = entries[i].Name ?? "(未命名)";
+                    int tw = TextRenderer.MeasureText(text, font, Size.Empty,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                    wMax = Math.Max(wMax, tw);
+                }
+            string saveText = "保存当前配置";
+            wMax = Math.Max(wMax, TextRenderer.MeasureText(saveText, font, Size.Empty,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width);
+            wMax += Dpi.S(PadXDesign) * 2 + crossW;
+
+            if (entries != null)
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    Infrastructure.SpecProfileEntry e = entries[i];
+                    var it = new SpecItem(e.Name, e.Id, e.Id == activeId, false,
+                        "点击加载这份配置; 名字后的 × 删除该配置。", font)
+                    {
+                        AutoSize = false,
+                        Size = new Size(wMax, Dpi.S(ItemHDesign))
+                    };
+                    string id = e.Id;
+                    it.Click += (s, ev) =>
+                    {
+                        if (it.CrossHit(Control.MousePosition)) { if (delete != null) delete(id); }
+                        else if (load != null) load(id);
+                        Close();
+                    };
+                    HookTip(it);
+                    Items.Add(it);
+                }
+
+            var saveItem = new SpecItem(saveText, null, false, true,
+                "把当前输出卡片 / 捕获设备 / 音量 / 增益 / 延迟等设置保存为一份新配置。", font)
+            {
+                AutoSize = false,
+                Size = new Size(wMax, Dpi.S(ItemHDesign))
+            };
+            saveItem.Click += (s, ev) => { if (save != null) save(); Close(); };
+            HookTip(saveItem);
+            Items.Add(saveItem);
+
+            if (Items.Count > 0)
+                Size = new Size(wMax, Items.Count * Items[0].Height);
+        }
+
+        void HookTip(SpecItem it)
+        {
+            it.MouseEnter += (s, e) =>
+            {
+                if (string.IsNullOrEmpty(it.Description)) return;
+                AutoClose = false;
+                itemTip.ShowTip(it.Description, Control.MousePosition);
+            };
+            it.MouseLeave += (s, e) => { itemTip.Hide(); AutoClose = true; };
+        }
+
+        sealed class SpecMenuRenderer : ComboPopup.PopupRenderer
+        {
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) { }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                SpecItem si = e.Item as SpecItem;
+                if (si == null) return;
+                Color fore = si.Enabled ? si.ForeColor : SystemColors.GrayText;
+                int pad = Dpi.S(PadXDesign);
+                Rectangle textRect = new Rectangle(pad, 0, Math.Max(1, si.Width - pad * 2), si.Height);
+                TextRenderer.DrawText(e.Graphics, si.Text ?? "", si.Font ?? e.TextFont,
+                    textRect, fore, TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+
+                if (si.IsSave) return;
+                // 无框 ×: 细灰十字, 悬停加深 —— 不画边框/底色, 与缓冲档位子菜单的留白风格一致
+                Rectangle cr = si.CrossRect();
+                Color cross = si.Selected ? Color.FromArgb(90, 96, 104) : Color.FromArgb(158, 164, 172);
+                using (var p = new Pen(cross, 1.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    int m = Math.Max(2, cr.Width / 4);
+                    e.Graphics.DrawLine(p, cr.Left + m, cr.Top + m, cr.Right - m, cr.Bottom - m);
+                    e.Graphics.DrawLine(p, cr.Right - m, cr.Top + m, cr.Left + m, cr.Bottom - m);
+                }
+            }
+
+            internal static RectangleF HoverPadRect(ToolStripItem it)
+            {
+                float pad = Dpi.S(2);
+                return new RectangleF(pad, pad, it.Width - pad * 2, it.Height - pad * 2);
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                ToolStripItem it = e.Item;
+                if (it == null) return;
+                if (it.Selected)
+                {
+                    RectangleF r = HoverPadRect(it);
+                    float radius = Math.Min(6f * it.Height / 34f, r.Height / 2f);
+                    using (var path = UiDraw.RoundRect(r, radius))
+                    using (var brush = new SolidBrush(RoundedCombo.RowHover))
+                        e.Graphics.FillPath(brush, path);
+                }
+                SpecItem si = it as SpecItem;
+                if (si == null || !si.IsCurrent) return;
+                float bw = Dpi.F(3f), bh = Dpi.F(16f);
+                float bx = Dpi.F(2f), by = (it.Height - bh) / 2f;
+                using (var path = UiDraw.RoundRect(new RectangleF(bx, by, bw, bh), bw / 2f))
+                using (var brush = new SolidBrush(Color.FromArgb(26, 116, 192)))
+                    e.Graphics.FillPath(brush, path);
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FlyoutChrome.Apply(this); }
+        protected override void OnOpened(EventArgs e) { base.OnOpened(e); FlyoutChrome.Apply(this); }
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FlyoutChrome.RoundRegion(this); }
+        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+        {
+            itemTip.Hide();
+            AutoClose = true;
+            base.OnClosed(e);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) itemTip.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
     /// 菜单行: 图标 + 标题 + 右侧当前值 (+ 可选展开箭头), 悬停垫灰 —— 观感对齐
     /// 用户给的菜单列表截图 (安全锁定/帮助与反馈那种)。说明文字由宿主用 ToolTip 挂上来。
     /// 绘制按 Height/RowH 推缩放系数 (面板整体 Scale 过, 宽高已是真实像素)。
     /// </summary>
     internal sealed class MenuRow : Control
     {
-        internal enum IconKind { Mixer, Clock, MicSlash, Tray, Stopwatch }
+        internal enum IconKind { Mixer, Clock, MicSlash, Tray, Stopwatch, Config }
 
         // 批136: 与 SettingsFlyout.RowH 同步 28 —— 面板仍整体乘 Dpi 系数, k 仍是缩放系数,
         // 图标/开关的物理尺寸不变, 只是行距与外框收紧。
@@ -753,6 +1039,15 @@ namespace StereoSplitter
                         g.DrawLine(p, cx - 2.6f * k, cy - 7.6f * k, cx + 2.6f * k, cy - 7.6f * k);
                         g.DrawLine(p, cx, cy - 7.6f * k, cx, cy - 4.6f * k);
                         g.DrawLine(p, cx, cy + 1.2f * k, cx + 3f * k, cy - 1.4f * k);
+                        break;
+
+                    case IconKind.Config:           // 叠层磁盘: 配置快照
+                        using (var path = UiDraw.RoundRect(
+                            new RectangleF(cx - 6f * k, cy - 5.6f * k, 12f * k, 11.2f * k), 2f * k))
+                            g.DrawPath(p, path);
+                        g.DrawLine(p, cx - 3f * k, cy - 2.6f * k, cx + 3f * k, cy - 2.6f * k);
+                        g.DrawLine(p, cx - 3f * k, cy + 0.4f * k, cx + 3f * k, cy + 0.4f * k);
+                        g.DrawLine(p, cx - 3f * k, cy + 3.2f * k, cx + 1f * k, cy + 3.2f * k);
                         break;
                 }
             }

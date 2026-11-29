@@ -55,6 +55,7 @@ namespace StereoSplitter
                 CaseDelayConflict,
                 CaseValidateWarnings,
                 CaseLaneSettingsCodecBounds,
+                CaseSpecProfileStore,
                 CaseCompileUsesFreshSinkVolume,
                 CaseCommandLineParsing,
                 CaseTrimWindowWatchdog,
@@ -629,6 +630,89 @@ namespace StereoSplitter
             var nine = new List<OutputCardModel> { new OutputCardModel { DeviceId = "devA", Multi = true } };
             for (int s = 0; s < 9; s++) nine[0].Slots.Add(new ChannelSlot { ChannelKey = "FL" });
             Check("9 行校验报错", LaneSettingsCodec.Validate(nine) != null);
+        }
+
+        /// <summary>
+        /// 「配置」快照存储: 白名单抓取 / 名称去重建议 / 多份保存 / 写回 / 删除孤儿键。
+        /// 纯数据, 不碰控件, 因此在自检里用临时 ini 跑。
+        /// </summary>
+        static void CaseSpecProfileStore()
+        {
+            Begin("配置快照存取 (SpecProfileStore)");
+            string dir = Path.Combine(Path.GetTempPath(), "selftest_specprofiles");
+            try { Directory.CreateDirectory(dir); } catch { }
+            string livePath = Path.Combine(dir, "live.ini");
+            string profilePath = Path.Combine(dir, "profiles.ini");
+            try
+            {
+                var live = new SettingsStore(livePath);
+                live.Put("Spec", "4");
+                live.Put("LatencyProfile", "2");
+                live.Put("Gain", "150");
+                live.Put("DeviceDefault", "devA");
+                live.Put("VolumeMaster", "88");
+                live.Put("OutCount", "2");
+                live.Put("Out0.DeviceId", "devA");
+                live.Put("Out1.DeviceId", "devB");
+                // 不该进快照的运行期键
+                live.Put("WindowPos", "123,456");
+                Check("live 写盘", live.WriteAll());
+
+                var snap = SpecProfileStore.Capture(live);
+                Check("抓 Spec=4", snap["Spec"] == "4");
+                Check("抓 Out0.DeviceId", snap["Out0.DeviceId"] == "devA");
+                Check("抓音量/增益", snap["VolumeMaster"] == "88" && snap["Gain"] == "150");
+                Check("白名单隔离 WindowPos", !snap.ContainsKey("WindowPos"));
+
+                var store = new SpecProfileStore(profilePath);
+                store.Load();
+                string name1 = store.SuggestName(snap);
+                // Spec=4 → 5.1 (与 MainForm.SpecText 同一张表), OutCount=2 → 2路
+                Check("建议名含规格与路数", name1.Contains("5.1") && name1.Contains("2路"));
+                string id1 = store.Save(name1, snap, null);
+                Check("保存第 1 份", id1 != null && store.List().Count == 1);
+                Check("保存后为当前项", store.ActiveId == id1 && store.ActiveName == name1);
+
+                var snap2 = new Dictionary<string, string>(snap);
+                snap2["Spec"] = "1";
+                snap2.Remove("Out1.DeviceId");
+                string id2 = store.Save("第二份", snap2, null);
+                Check("保存第 2 份", id2 != null && store.List().Count == 2);
+                Check("建议名去重", store.SuggestName(snap).IndexOf(name1) == 0
+                    && store.SuggestName(snap) != name1);
+                { string werr; Check("写盘", store.Write(out werr)); }
+
+                // 重载模拟下次启动: 列表与顺序仍在
+                var reloaded = new SpecProfileStore(profilePath);
+                reloaded.Load();
+                Check("重载 2 份", reloaded.List().Count == 2);
+                Check("重载顺序", reloaded.List()[0].Id == id1 && reloaded.List()[1].Id == id2);
+                Check("重名查到 id", reloaded.FindByName("第二份") == id2);
+
+                // 回写第 2 份 (少一路): 旧 Out1.* 必须被清掉
+                live.Put("Out1.DeviceId", "devB-original");
+                Check("回写应用成功", reloaded.ApplyTo(id2, live));
+                Check("回写 Spec=1", live.GetStr("Spec") == "1");
+                Check("回写清掉 Out1 孤儿", !live.Has("Out1.DeviceId"));
+                Check("回写保留 Out0", live.GetStr("Out0.DeviceId") == "devA");
+                Check("回写不动 WindowPos", live.GetStr("WindowPos") == "123,456");
+
+                // 此时 Active 是 id2 (ApplyTo 把它设为当前); 删非当前项 id1 不应动 Active
+                Check("删除非当前项成功", reloaded.Delete(id1));
+                Check("删除后剩 1 份", reloaded.List().Count == 1);
+                Check("删非当前项保留 Active", reloaded.ActiveId == id2);
+                // 删当前项才清 Active
+                Check("删除当前项成功", reloaded.Delete(id2));
+                Check("删除当前项清 Active", reloaded.ActiveId == null);
+                Check("删空后列表为空", reloaded.List().Count == 0);
+                { string werr2; Check("删除后写盘", reloaded.Write(out werr2)); }
+            }
+            finally
+            {
+                try { foreach (string f in Directory.GetFiles(dir, "selftest_specprofiles*")) File.Delete(f); } catch { }
+                try { if (File.Exists(livePath)) File.Delete(livePath); } catch { }
+                try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
+            }
         }
 
         /// <summary>

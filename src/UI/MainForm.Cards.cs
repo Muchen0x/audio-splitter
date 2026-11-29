@@ -1086,7 +1086,7 @@ namespace StereoSplitter
             loadingSettings = true;          // 搬入阶段: 不落盘、不产生副作用
             try
             {
-                f = new SettingsFlyout(SettingsControls());
+                f = new SettingsFlyout(SettingsControls(), SpecConfigCallbacks());
                 settingsFlyout = f;
             }
             finally

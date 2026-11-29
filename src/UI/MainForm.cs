@@ -887,6 +887,7 @@ namespace StereoSplitter
             };
 
             settings = new Infrastructure.SettingsStore(IniPath);
+            InitSpecProfiles();
             LoadSettings();
             InitTray();
             RefreshSettingsTip();   // 读盘后把"缓冲档位/校正状态"写进齿轮提示
@@ -2235,6 +2236,10 @@ namespace StereoSplitter
                 cards[ci].SetShapeLock(busy || run);        // 单 ↔ 多声道形态
                 cards[ci].SetVolumeLock(busy);              // 主音量(端点) / 静音 / 行音量
             }
+
+            // 「配置」行镜像停止态 (与 cmbLatency 同规则); 弹层开着时同步刷一下
+            if (settingsFlyout != null && !settingsFlyout.IsDisposed)
+                settingsFlyout.RefreshConfigEnabled();
         }
 
         // 水位 timer 启停与间隔统一入口 (SetAppState / 间隔变更时调用)

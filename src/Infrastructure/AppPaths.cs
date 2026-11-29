@@ -71,6 +71,10 @@ namespace StereoSplitter.Infrastructure
 
         public static string IniPath { get { return Path.Combine(DataDir, IniName); } }
 
+        /// <summary>「配置」快照的独立 ini: 与主设置同目录, 分离是为了让删除配置不会
+        /// 碰主 ini 的白名单键, 也让用户能直接拷走这一份配置文件。</summary>
+        public static string ProfilesIniPath { get { return Path.Combine(DataDir, "SplitterGUI.Profiles.ini"); } }
+
         public static string LogDir { get { return Path.Combine(DataDir, "log"); } }
 
         static void EnsureResolved()

@@ -41,6 +41,164 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 批168: 「配置」管理探针 —— 第6行 / 停止态置灰 / 子菜单与缓冲档位同款外观 /
+            // 每行无框 × / 底部保存项 / 保存自定义名 / 加载即时生效 / 删除确认。
+            // 全部在临时 ini 目录里跑, 绝不碰用户真实配置。
+            if (args.Length >= 1 && args[0] == "specprofile")
+            {
+                string spDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-spec-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(spDir);
+                Type ap2 = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setAp2 = (fldName, v) =>
+                    ap2.GetField(fldName, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setAp2("dataDir", spDir); setAp2("portable", true);
+                setAp2("resolved", true); setAp2("resolveNote", null);
+
+                var mf2 = new MainForm();
+                mf2.StartPosition = FormStartPosition.Manual;
+                mf2.Location = new Point(60, 80);
+                mf2.TopMost = true;
+                mf2.Show(); mf2.Activate();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+
+                var onClick2 = typeof(Control).GetMethod("OnClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var sc2 = mf2.GetType().GetMethod("SettingsControls",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var cb2 = mf2.GetType().GetMethod("SpecConfigCallbacks",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Console.Out.WriteLine("SPEC-CB method=" + (cb2 != null ? "OK" : "FAIL<<<"));
+                object callbacks = cb2 != null ? cb2.Invoke(mf2, null) : null;
+
+                using (var fy2 = new SettingsFlyout((Control[])sc2.Invoke(mf2, null),
+                    callbacks as SettingsFlyout.ConfigCallbacks))
+                {
+                    fy2.Show(new Point(1000, 60));
+                    for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    Control content2 = fy2.Content;
+                    var rows2 = new List<MenuRow>();
+                    foreach (Control c in content2.Controls) if (c is MenuRow) rows2.Add((MenuRow)c);
+                    Console.Out.WriteLine("SPEC-ROWS count=" + rows2.Count + " expect=6 verdict="
+                        + (rows2.Count == 6 ? "OK" : "FAIL<<<"));
+                    MenuRow cfgRow = null;
+                    foreach (MenuRow r in rows2) if (r.Text == "配置") cfgRow = r;
+                    int cfgIdx = cfgRow != null ? rows2.IndexOf(cfgRow) : -1;
+                    Console.Out.WriteLine("SPEC-ROW index=" + cfgIdx + " enabled="
+                        + (cfgRow != null && cfgRow.Enabled) + " verdict="
+                        + (cfgRow != null && cfgIdx == 0 && cfgRow.Enabled ? "OK" : "FAIL<<<"));
+                    int expectH = Dpi.S(28) * 6;
+                    Console.Out.WriteLine("SPEC-HEIGHT h=" + content2.ClientSize.Height
+                        + " expect=" + expectH + " verdict="
+                        + (content2.ClientSize.Height == expectH ? "OK" : "FAIL<<<"));
+
+                    // 运行中点「配置」行应被拦下: 先置灰行, 再 OnClick, 子菜单不应弹出
+                    if (cfgRow != null)
+                    {
+                        cfgRow.Enabled = false;
+                        onClick2.Invoke(cfgRow, new object[] { EventArgs.Empty });
+                        for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        var sm0 = Field(fy2, "specMenu") as ToolStripDropDown;
+                        Console.Out.WriteLine("SPEC-LOCKED noMenu=" + (sm0 == null || !sm0.Visible)
+                            + " verdict=" + (sm0 == null || !sm0.Visible ? "OK" : "FAIL<<<"));
+                        cfgRow.Enabled = true;
+                    }
+
+                    // 先通过真实 Save 路径建两份配置 (直接调 MainForm.SaveSpecProfile 会弹对话框,
+                    // 这里改用 SpecProfileStore 纯数据接口预置, 专门验菜单/加载/删除 UI 路径)
+                    var store3 = new StereoSplitter.Infrastructure.SpecProfileStore(
+                        StereoSplitter.Infrastructure.AppPaths.ProfilesIniPath);
+                    store3.Load();
+                    var snap3 = new Dictionary<string, string>();
+                    snap3["Spec"] = "4"; snap3["LatencyProfile"] = "2";
+                    snap3["Gain"] = "177"; snap3["OutCount"] = "0";
+                    string idA = store3.Save("配置甲", snap3, null);
+                    var snap4 = new Dictionary<string, string>(snap3);
+                    snap4["Gain"] = "233";
+                    string idB = store3.Save("配置乙", snap4, null);
+                    { string werr3; store3.Write(out werr3); }
+                    // 主窗体的 specStore 在构造时读过一次 (那时还没有配置) —— 这里让它重读磁盘,
+                    // 否则 Entries 回调拿到的还是旧空列表 (这正是"另开窗口保存后本窗要刷新"的理据)。
+                    var mfStore = Field(mf2, "specStore");
+                    if (mfStore != null)
+                    {
+                        MethodInfo reloadMi = mfStore.GetType().GetMethod("Load",
+                            BindingFlags.Instance | BindingFlags.Public);
+                        if (reloadMi != null) reloadMi.Invoke(mfStore, null);
+                    }
+                    cfgRow.Invalidate();
+
+                    // 点「配置」行 → 子菜单: 两项配置 + 底部保存项, 外观与 ProfileMenu 同参数
+                    onClick2.Invoke(cfgRow, new object[] { EventArgs.Empty });
+                    for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    var sm = Field(fy2, "specMenu") as ToolStripDropDown;
+                    Console.Out.WriteLine("SPEC-MENU open=" + (sm != null && sm.Visible)
+                        + " items=" + (sm == null ? 0 : sm.Items.Count) + " expect=3 verdict="
+                        + (sm != null && sm.Visible && sm.Items.Count == 3 ? "OK" : "FAIL<<<"));
+                    if (sm != null && sm.Visible)
+                    {
+                        int padX = Dpi.S(8), padY = Dpi.S(2);
+                        bool pads = true, widths = true, h23 = true;
+                        foreach (ToolStripItem it in sm.Items)
+                        {
+                            pads &= it.Padding.Left == padX && it.Padding.Right == padX
+                                && it.Padding.Top == padY && it.Padding.Bottom == padY;
+                            widths &= it.Width == sm.Width;
+                            h23 &= it.Height == Dpi.S(23);
+                        }
+                        string lastText = sm.Items[sm.Items.Count - 1].Text;
+                        Console.Out.WriteLine("SPEC-STYLE pads=" + pads + " widths=" + widths
+                            + " h23=" + h23 + " saveText='" + lastText + "' verdict="
+                            + (pads && widths && h23 && lastText == "保存当前配置" ? "OK" : "FAIL<<<"));
+
+                        // × 命中矩形: 名字后无框, 命中区在项内且不与文字重叠
+                        var specItem0 = sm.Items[0];
+                        MethodInfo crossMi = specItem0.GetType().GetMethod("CrossRect",
+                            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        object crossObj = crossMi == null ? null : crossMi.Invoke(specItem0, null);
+                        Rectangle cross = crossObj is Rectangle ? (Rectangle)crossObj : Rectangle.Empty;
+                        int textW = TextRenderer.MeasureText(specItem0.Text, specItem0.Font, Size.Empty,
+                            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                        Console.Out.WriteLine("SPEC-CROSS rect=" + cross + " textEnd=" + (padX + textW)
+                            + " verdict=" + (cross.Width > 0 && cross.Left >= padX + textW
+                                && cross.Right <= specItem0.Width && cross.Bottom <= specItem0.Height
+                                ? "OK" : "FAIL<<<"));
+
+                        // 蓝条: 最后保存的「配置乙」是当前项, IsCurrent=true (与 ProfileMenu 同字段语义)
+                        object cur1 = Field(sm.Items[1], "IsCurrent");
+                        Console.Out.WriteLine("SPEC-CURRENT flag=" + cur1
+                            + " verdict=" + (cur1 is bool && (bool)cur1 ? "OK" : "FAIL<<<"));
+
+                        // 点配置乙 → 加载: Gain=233 应立即写回 UI (volGain) 与 ini
+                        sm.Items[1].PerformClick();
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                        Control gainCtl = Field(mf2, "volGain") as Control;
+                        PropertyInfo gainPi = gainCtl != null
+                            ? gainCtl.GetType().GetProperty("Value", BindingFlags.Instance
+                                | BindingFlags.Public | BindingFlags.NonPublic) : null;
+                        int gainNow = gainPi != null && gainPi.GetValue(gainCtl, null) is int
+                            ? (int)gainPi.GetValue(gainCtl, null) : -1;
+                        string gainIni = "<none>";
+                        string liveIni = StereoSplitter.Infrastructure.AppPaths.IniPath;
+                        if (System.IO.File.Exists(liveIni))
+                            foreach (string ln in System.IO.File.ReadAllLines(liveIni))
+                            {
+                                int eq = ln.IndexOf('=');
+                                if (eq > 0 && ln.Substring(0, eq).Trim() == "Gain")
+                                    gainIni = ln.Substring(eq + 1).Trim();
+                            }
+                        Console.Out.WriteLine("SPEC-LOAD gainUI=" + gainNow + " gainIni=" + gainIni
+                            + " verdict=" + (gainNow == 233 && gainIni == "233" ? "OK" : "FAIL<<<"));
+                    }
+
+                    fy2.ReturnControls();
+                    fy2.Close();
+                }
+                mf2.Close();
+                try { System.IO.Directory.Delete(spDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             // 批138: 四项设置"是否真的生效"的功能探针。把 ini 重定向到临时目录,
             // 走真实菜单行点击 → 原控件事件 → SyncSettingsDict/FlushSettings → 磁盘,
             // 再单独验证「关闭时收进托盘」的 FormClosing 分支。绝不碰用户真实配置。
@@ -875,6 +1033,17 @@ namespace StereoSplitter
                     Console.Out.WriteLine("FLYOUT-SHOT -> flyout-live.png (+flyout-context.png)");
 
                     Control content = fy.Content;
+
+                    // 批168: 第 6 行「配置」必须在缓冲档位下方, 无回调的探针壳里置灰
+                    var allRows = new List<MenuRow>();
+                    foreach (Control cc in content.Controls) if (cc is MenuRow) allRows.Add((MenuRow)cc);
+                    MenuRow cfgProbeRow = null;
+                    foreach (MenuRow rr in allRows) if (rr.Text == "配置") cfgProbeRow = rr;
+                    int cfgProbeIdx = cfgProbeRow != null ? allRows.IndexOf(cfgProbeRow) : -1;
+                    Console.Out.WriteLine("FLYOUT-CONFIG-ROW count=" + allRows.Count
+                        + " idx=" + cfgProbeIdx + " enabled=" + (cfgProbeRow != null && cfgProbeRow.Enabled)
+                        + " verdict=" + (allRows.Count == 6 && cfgProbeIdx == 0
+                            && cfgProbeRow != null && !cfgProbeRow.Enabled ? "OK" : "FAIL<<<"));
                     var sb2 = new StringBuilder();
                     sb2.AppendLine("SETTINGS content=" + content.ClientSize + " popup=" + fy.Size
                         + " visible=" + fy.Visible);
