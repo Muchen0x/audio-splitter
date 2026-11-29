@@ -35,7 +35,9 @@ for /f "delims=" %%L in ('git status --porcelain -- "*.cs" "*.csproj" build.cmd 
 )
 
 echo [4/4] log folder size...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$f=Get-ChildItem log\*.log -ErrorAction SilentlyContinue; $n=($f | Measure-Object -Property Length -Sum).Sum; if (-not $n) { $n=0 }; Write-Host ('  log/ ' + $f.Count + ' files, ' + [math]::Round($n/1MB,1) + ' MB')"
+rem 批176: 会话日志实际写在 exe 旁边的 bin\Release\net48\log\ (便携优先规则, AppPaths.cs);
+rem 根目录 log\ 早已不存在, 这步读它永远是 0 files。改读真实位置。
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$f=Get-ChildItem 'bin\Release\net48\log\session_*' -File -ErrorAction SilentlyContinue; $n=($f | Measure-Object -Property Length -Sum).Sum; if (-not $n) { $n=0 }; Write-Host ('  bin\Release\net48\log\ ' + $f.Count + ' session files, ' + [math]::Round($n/1MB,1) + ' MB')"
 
 echo.
 echo VERIFY OK
