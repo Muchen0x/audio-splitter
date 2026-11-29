@@ -13,20 +13,25 @@ namespace StereoSplitter
     sealed class SpecNameDialog : Form
     {
         const int TitleBarDesignHeight = 32;
+        const int BodyH = 162;                       // 标题栏以下的设计高度 (标签/输入/说明/按钮互不重叠)
         const int BtnW = 78, BtnH = 28, BtnGap = 58;
         const int M = 16;
 
         CaptionButton titleClose;
         readonly TextBox txtName = new TextBox { BorderStyle = BorderStyle.None };
         readonly RoundButton btnOk, btnCancel;
+        readonly Rectangle parentBounds;
 
         /// <summary>确认后的名称 (Trim 过); 取消为 null。</summary>
         public string ProfileName { get; private set; }
 
-        public SpecNameDialog(string suggestedName, string existingNames)
+        public SpecNameDialog(string suggestedName, string existingNames, Rectangle parent)
         {
+            parentBounds = parent;
             Text = "保存当前配置";
-            StartPosition = FormStartPosition.CenterParent;
+            // 批169: CenterParent 在本项目里会退化成屏幕居中(见 LatencyCalibrationForm 批151),
+            // 且弹层未收时会被浮窗盖住 —— 改 Manual + Load 里按主窗口 Bounds 自己算中心。
+            StartPosition = FormStartPosition.Manual;
             FormBorderStyle = FormBorderStyle.None;
             MinimizeBox = MaximizeBox = false;
             ShowInTaskbar = false;
@@ -36,7 +41,7 @@ namespace StereoSplitter
             DoubleBuffered = true;
             BackColor = SystemColors.Control;
             Padding = new Padding(0, TitleBarDesignHeight, 0, 0);
-            ClientSize = new Size(330, 132 + TitleBarDesignHeight);
+            ClientSize = new Size(330, BodyH + TitleBarDesignHeight);
             Font = new Font("Microsoft YaHei UI", 9F);
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -44,15 +49,17 @@ namespace StereoSplitter
             titleClose.Click += (s, e) => { DialogResult = DialogResult.Cancel; };
 
             int top = TitleBarDesignHeight;
+            // 批169: 原来标签 y=26 与输入框 y=22..50 重叠 (文字压在框里), 说明 y=78..96
+            // 又压到按钮 y=88..116 —— 重排为标签→输入框→说明→按钮, 各行留出空隙。
             var lbl = new Label
             {
                 Text = "配置名称:",
-                Location = new Point(M, 26 + top),
+                Location = new Point(M, 12 + top),
                 AutoSize = true
             };
             var shell = new RoundTextShell(txtName)
             {
-                Location = new Point(M, 22 + top),
+                Location = new Point(M, 34 + top),
                 Size = new Size(330 - M * 2, 28)
             };
             txtName.Text = suggestedName ?? "";
@@ -61,19 +68,19 @@ namespace StereoSplitter
             var hint = new Label
             {
                 Text = "保存输出卡片、捕获设备、音量 / 增益 / 延迟等当前设置。",
-                Location = new Point(M, 58 + top),
+                Location = new Point(M, 72 + top),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(124, 130, 138)
             };
             var exist = new Label
             {
                 Text = string.IsNullOrEmpty(existingNames) ? "尚无已保存配置。" : "已有: " + existingNames,
-                Location = new Point(M, 78 + top),
+                Location = new Point(M, 92 + top),
                 Size = new Size(330 - M * 2, 18),
                 ForeColor = Color.FromArgb(124, 130, 138)
             };
 
-            int btnY = 132 - M - BtnH;
+            int btnY = BodyH - M - BtnH;
             int btnLeft = (330 - (BtnW * 2 + BtnGap)) / 2;
             btnCancel = new RoundButton
             {
@@ -105,8 +112,21 @@ namespace StereoSplitter
             {
                 Dpi.ScaleForm(this);
                 titleClose.SetBounds(ClientSize.Width - Dpi.S(46), 0, Dpi.S(46), Padding.Top);
+                CenterOverParent();
                 ApplyWindowFrame();
             };
+        }
+
+        /// <summary>批169: 与校准窗同一手法 —— 摆到主窗口正中央, 夹到所在显示器工作区。</summary>
+        void CenterOverParent()
+        {
+            Rectangle anchor = parentBounds.IsEmpty
+                ? Screen.PrimaryScreen.WorkingArea : parentBounds;
+            Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+            int x = anchor.Left + (anchor.Width - Width) / 2;
+            int y = anchor.Top + (anchor.Height - Height) / 2;
+            Location = new Point(Math.Max(work.Left, Math.Min(x, work.Right - Width)),
+                                 Math.Max(work.Top, Math.Min(y, work.Bottom - Height)));
         }
 
         /// <summary>圆角文本壳: 与卡片/下拉同一支浅灰描边, 原生 TextBox 去边框嵌在里面。</summary>

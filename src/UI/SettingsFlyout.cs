@@ -316,10 +316,17 @@ namespace StereoSplitter
             if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
             if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
 
+            // 批169: 三个动作都会弹模态框(名称/删除确认/失败提示)。浮层与子菜单是顶层
+            // ToolStripDropDown, 不先收掉就会盖在模态框上面 —— 与"打开校准窗先收弹层"同处理。
+            Action dismiss = () =>
+            {
+                if (specMenu != null && !specMenu.IsDisposed) { try { specMenu.Close(); } catch { } }
+                if (!IsDisposed && Visible) Close();
+            };
             var menu = new SpecMenu(config.Entries(), config.CurrentId != null ? config.CurrentId() : null,
-                rowFont, id => { if (config.Load != null) config.Load(id); },
-                id => { if (config.Delete != null) config.Delete(id); },
-                () => { if (config.Save != null) config.Save(); });
+                rowFont, id => { dismiss(); if (config.Load != null) config.Load(id); },
+                id => { dismiss(); if (config.Delete != null) config.Delete(id); },
+                () => { dismiss(); if (config.Save != null) config.Save(); });
             specMenu = menu;
             AutoClose = false;
             menu.Closed += (s, e) =>
@@ -938,12 +945,16 @@ namespace StereoSplitter
                 if (!string.IsNullOrEmpty(v))
                 {
                     int rightEdge = Width - (int)((hasArrow ? 16 : 8) * k);
-                    var vr = new Rectangle(0, 0, rightEdge, Height);
-                    Size vs = TextRenderer.MeasureText(g, v, Font, vr.Size, TextFormatFlags.Default);
-                    TextRenderer.DrawText(g, v, Font,
-                        new Rectangle(rightEdge - vs.Width, 0, vs.Width + 2, Height),
+                    // 批169: 旧代码按文字宽度反推左缘, 长配置名会一路左移压住标题/图标,
+                    // 首字被覆盖看着像"文字被截断"。改成从标题右侧起排, 放不下就省略号。
+                    int titleRight = (int)(24 * k) + TextRenderer.MeasureText(g, Text, Font,
+                        Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                    int left = Math.Min(titleRight + Dpi.S(6), rightEdge - Dpi.S(16));
+                    var vr = new Rectangle(left, 0, Math.Max(1, rightEdge - left), Height);
+                    TextRenderer.DrawText(g, v, Font, vr,
                         en ? ValueC : InkDisabled,
-                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter
+                        | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
                 }
             }
 

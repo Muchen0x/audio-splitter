@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Windows.Forms;
 using StereoSplitter.Infrastructure;
 using StereoSplitter.Model;
@@ -17,6 +18,31 @@ namespace StereoSplitter
             specStore.Load();
             if (specStore.LastError != null)
                 Log("[警告] 配置列表读取失败(" + specStore.LastError + "): " + specStore.FilePath);
+        }
+
+        /// <summary>
+        /// 批169: 配置相关的确认/提示框统一落在主窗口正中央。原生 MessageBox 只认 owner 的
+        /// 窗口矩形, 而弹层/子菜单尚未收起时 owner 会被抢焦点, 屏幕上看着像落在左上 ——
+        /// 用一个 1px 锚点窗放在主窗口中心当 owner, 保留原生外观但位置确定。
+        /// </summary>
+        DialogResult ShowConfigMessageBox(string text, string caption,
+            MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            Rectangle anchor = Bounds.IsEmpty ? Screen.PrimaryScreen.WorkingArea : Bounds;
+            Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+            using (var anchorForm = new Form())
+            {
+                anchorForm.StartPosition = FormStartPosition.Manual;
+                anchorForm.FormBorderStyle = FormBorderStyle.None;
+                anchorForm.ShowInTaskbar = false;
+                anchorForm.Size = new Size(1, 1);
+                anchorForm.Location = new Point(
+                    Math.Max(work.Left, Math.Min(anchor.Left + anchor.Width / 2, work.Right - 1)),
+                    Math.Max(work.Top, Math.Min(anchor.Top + anchor.Height / 2, work.Bottom - 1)));
+                anchorForm.Show();
+                try { return MessageBox.Show(anchorForm, text, caption, buttons, icon); }
+                finally { try { Activate(); } catch { } }
+            }
         }
 
         /// <summary>只在停止态可加载/删除: 运行中切设备/规格会撞上正在跑的引擎。</summary>
@@ -48,7 +74,7 @@ namespace StereoSplitter
             if (specStore == null) return;
             if (!SyncSettingsDict())
             {
-                MessageBox.Show(this, "读取当前设置失败，本次未保存配置。", Text,
+                ShowConfigMessageBox("读取当前设置失败，本次未保存配置。", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -57,7 +83,7 @@ namespace StereoSplitter
             var entries = specStore.List();
             if (entries.Count >= SpecProfileStore.MaxProfiles)
             {
-                MessageBox.Show(this, "最多保存 " + SpecProfileStore.MaxProfiles +
+                ShowConfigMessageBox("最多保存 " + SpecProfileStore.MaxProfiles +
                     " 份配置，请先删除不用的配置。", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
@@ -65,7 +91,8 @@ namespace StereoSplitter
 
             var names = new List<string>();
             foreach (var e in entries) names.Add(e.Name);
-            using (var dlg = new SpecNameDialog(specStore.SuggestName(snap), string.Join("、", names.ToArray())))
+            using (var dlg = new SpecNameDialog(specStore.SuggestName(snap),
+                string.Join("、", names.ToArray()), Bounds))
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 string name = dlg.ProfileName;
@@ -73,7 +100,7 @@ namespace StereoSplitter
                 if (overwriteId != null)
                 {
                     string oldName = specStore.NameOf(overwriteId);
-                    if (MessageBox.Show(this,
+                    if (ShowConfigMessageBox(
                             "已存在同名配置「" + oldName + "」，是否覆盖？", Text,
                             MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                         return;
@@ -82,7 +109,7 @@ namespace StereoSplitter
                 string id = specStore.Save(name, snap, overwriteId);
                 if (id == null)
                 {
-                    MessageBox.Show(this, "保存配置失败（数量已达上限或配置已损坏）。", Text,
+                    ShowConfigMessageBox("保存配置失败（数量已达上限或配置已损坏）。", Text,
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -90,7 +117,7 @@ namespace StereoSplitter
                 if (!specStore.Write(out err))
                 {
                     Log("[警告] 配置列表写入失败: " + err);
-                    MessageBox.Show(this, "配置列表写入失败: " + err, Text,
+                    ShowConfigMessageBox("配置列表写入失败: " + err, Text,
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -112,7 +139,7 @@ namespace StereoSplitter
             // 内存镜像先改, 再写盘; 写盘失败时回滚不了, 但至少不让下一轮 SyncSettingsDict 把旧值写回去。
             if (!specStore.ApplyTo(id, settings))
             {
-                MessageBox.Show(this, "加载配置失败（配置已损坏）。", Text,
+                ShowConfigMessageBox("加载配置失败（配置已损坏）。", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -120,7 +147,7 @@ namespace StereoSplitter
             if (!settings.WriteAll(out err))
             {
                 WarnSettingsWrite(err);
-                MessageBox.Show(this, "配置写入失败: " + err, Text,
+                ShowConfigMessageBox("配置写入失败: " + err, Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -150,7 +177,7 @@ namespace StereoSplitter
             if (!CanEditSpecProfiles()) return;
             string name = specStore.NameOf(id);
             if (name == null) return;
-            if (MessageBox.Show(this, "确定删除配置「" + name + "」？此操作不可撤销。", Text,
+            if (ShowConfigMessageBox("确定删除配置「" + name + "」？此操作不可撤销。", Text,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return;
             if (!specStore.Delete(id)) return;
@@ -158,7 +185,7 @@ namespace StereoSplitter
             if (!specStore.Write(out err))
             {
                 WarnSettingsWrite(err);
-                MessageBox.Show(this, "配置删除写入失败: " + err, Text,
+                ShowConfigMessageBox("配置删除写入失败: " + err, Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
