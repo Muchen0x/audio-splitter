@@ -87,6 +87,12 @@ namespace StereoSplitter
         /// 自己送到各路; 空 = 分流没跑/拿不到源设备, 该模式不可用。
         /// </summary>
         readonly string captureDeviceId;
+        /// <summary>
+        /// 批167: 运行期回环源查询回调 (主窗口给)。校准窗是非模态的 —— 先开窗口再启动分流
+        /// 是正常用法, 打开时快照到的 captureDeviceId 不能当真。每次按下「分流延迟测量」
+        /// 都现查一次; 返回 null/空 = 分流当前没在跑。回调优先于构造时快照 (探针仍可只传快照)。
+        /// </summary>
+        readonly Func<string> currentCaptureId;
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
@@ -114,6 +120,11 @@ namespace StereoSplitter
         Thread worker;
         volatile bool cancel;
         bool measuring;
+        /// <summary>
+        /// 批167: 每轮测量一个生成号。快速「开始→停止→再开始」时, 旧线程的 UI 回投会
+        /// 晚到并覆盖新一轮的状态 (卡在"测量中…")。所有回投带号, 过时的直接丢弃。
+        /// </summary>
+        int runGen;
         bool applied;
         /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 测量中不会被改动。</summary>
         bool measuredThroughSplitter;
@@ -127,10 +138,11 @@ namespace StereoSplitter
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
         int chainRow = -1;
         /// <summary>
-        /// 批166: 用户拖分隔条后表格占主体高度的比 (0~1); -1 = 还没拖过, 用默认 2/5。
-        /// 存比例而非像素, 窗口缩放时两块面板能保持用户调好的相对大小。
+        /// 批167: 用户拖分隔条后表格的**像素高度**; -1 = 还没拖过, 用默认 2/5 分配。
+        /// 存像素而非比例 —— 窗口缩放时上版高度不动, 增减的高度全由日志面板吸收
+        /// (用户明确要求"缩放窗口时不动上面版")。
         /// </summary>
-        double listRatio = -1;
+        int listHeight = -1;
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
         bool closeAfterStop;
 
@@ -142,14 +154,24 @@ namespace StereoSplitter
         /// </summary>
         internal bool ThroughModeAvailable
         {
-            get { return hostRunning && !string.IsNullOrEmpty(captureDeviceId); }
+            get { return !string.IsNullOrEmpty(CaptureIdNow()); }
+        }
+
+        /// <summary>现取当前的回环源设备 ID: 有运行期回调以它为准, 否则退回构造快照。</summary>
+        string CaptureIdNow()
+        {
+            if (currentCaptureId != null)
+            {
+                try { return currentCaptureId() ?? ""; } catch { return ""; }
+            }
+            return captureDeviceId ?? "";
         }
         /// <summary>本轮测量是否走了分流链路 (探针读)。</summary>
         internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
 
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
-            Func<IList<CalibLane>> rescanLanes = null)
+            Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
@@ -159,6 +181,7 @@ namespace StereoSplitter
             this.hostRunning = hostRunning;
             this.parentBounds = parentBounds;
             this.captureDeviceId = captureDeviceId;
+            this.currentCaptureId = currentCaptureId;
 
             Text = "延迟校准";
             // 批128: 窗口不再挂在 MainForm 之下 —— 主窗口获得焦点时可以盖住校准窗,
@@ -358,16 +381,16 @@ namespace StereoSplitter
                 b.TextColor = Color.FromArgb(64, 64, 64);
             }
 
-            // 批166: 分隔条可拖动 —— 拖到新位置后按新 Top 反算表格占比, 再走 LayoutBody
-            // 重排 (比例存字段, 窗口缩放时保留用户调好的大小, 与主窗口 SplitContainer 一致)。
+            // 批166/167: 分隔条可拖动 —— 拖到新位置后按新 Top 反算表格高度, 再走 LayoutBody
+            // 重排。存**像素高度**: 之后窗口缩放时上版保持这个高度, 多出来的高度全给日志。
             seamBar.SplitMoved = delegate(int newTop)
             {
                 int bodyTop = listShell.Top, bodyH = ClientSize.Height - bodyTop - Padding.Bottom;
                 int seamZone = SeamBar.DesignHeight + 2 * Dpi.S(SeamGapDesign);
-                int usable = bodyH - seamZone;
-                if (usable <= 0) return;
-                double r = (double)(newTop - bodyTop - Dpi.S(SeamGapDesign)) / usable;
-                listRatio = Math.Max(0.15, Math.Min(0.85, r));
+                int want = newTop - bodyTop - Dpi.S(SeamGapDesign);
+                int max = bodyH - seamZone - Dpi.S(70);
+                if (max < Dpi.S(90)) return;
+                listHeight = Math.Max(Dpi.S(90), Math.Min(want, max));
                 LayoutBody();
             };
 
@@ -462,10 +485,10 @@ namespace StereoSplitter
             int baseH = Dpi.S(399);   // 批129: 451 - 批130 撤掉提示区的 52
             int extraH = h - baseH;
             int listH = Dpi.S(140) + (extraH > 0 ? extraH * 2 / 5 : extraH);
-            // 批166: 拖过分隔条就用用户保存的比例 (相对主体高度), 窗口缩放时跟着保持;
-            // 没拖过仍按原来的默认分配 (表格 140 设计px + 增量的 2/5)。
-            if (listRatio >= 0)
-                listH = (int)Math.Round((bodyH - seamZone) * listRatio);
+            // 批167: 拖过分隔条就用用户保存的像素高度 —— 缩放窗口时上版不动,
+            // 窗口增减的高度全部由日志吸收; 没拖过仍按原来的默认分配 (140 设计px + 增量 2/5)。
+            if (listHeight >= 0)
+                listH = listHeight;
             // 夹取: 表格至少 90 设计px, 日志至少 70 (再少就只看得见一两行), 中间扣掉分隔条与留白。
             listH = Math.Max(Dpi.S(90), Math.Min(listH, bodyH - seamZone - Dpi.S(70)));
             int logH = Math.Max(Dpi.S(24), bodyH - seamZone - listH);
@@ -908,12 +931,24 @@ namespace StereoSplitter
         {
             cancel = true;       // 测量线程是后台线程, 让它自己发现取消并退出
             // 测量中直接销毁窗口会把还在响的播放流丢在半空: 转成"停止", 线程收尾后自己关。
+            // 批167: 停止会把 measuring 立刻清掉, 但采集线程可能还在收尾 —— 用线程存活
+            // 一起判断, 否则"点了停止马上关窗"会正好撞上播放流还没释放。
             // 只拦用户关闭 (Alt+F4 / 关闭按钮); 系统关机等其它原因照常放行, 免得拖住系统。
-            if (measuring && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.None))
+            bool busy = measuring || (worker != null && worker.IsAlive);
+            if (busy && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.None))
             {
                 closeAfterStop = true;
                 e.Cancel = true;
-                StopMeasure();
+                if (measuring) StopMeasure();
+                // 兜底: 线程已经退出 (或下一轮消息循环里退出) 时由这里关窗; 与线程 finally
+                // 里的关闭共用 closeAfterStop 标志, 只会关一次。
+                BeginInvoke((Action)(() =>
+                {
+                    if (!closeAfterStop || IsDisposed) return;
+                    if (worker != null && worker.IsAlive) return;
+                    closeAfterStop = false;
+                    Close();
+                }));
                 return;
             }
             base.OnFormClosing(e);
@@ -1220,17 +1255,26 @@ namespace StereoSplitter
         {
             if (!measuring) return;
             cancel = true;
-            if (measuredThroughSplitter)
+            // 立刻收尾 UI, 不等采集线程跑完 (它可能还卡在一段扫频里好几秒)。
+            // 生成号 +1 让旧线程后面投递的所有"测量中…"变成废票, 不会再盖回来。
+            runGen++;
+            measuring = false;
+            SetMeasuringUi(false);
+            for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
             {
-                btnSplit.Text = "正在停止…";
-                btnSplit.Enabled = false;
+                CalibLane l = lanes[i];
+                lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
+                    ? (l.NoSignal ? "未收到音" : "已停止") : RowStateText(l);
             }
-            else
-            {
-                btnStart.Text = "正在停止…";
-                btnStart.Enabled = false;
-            }
-            lblState.Text = "正在停止…（当前这段放完就停）";
+            if (measuredThroughSplitter) UpdateChainRow(null);
+            lblState.Text = "已停止测量，未应用任何改动。";
+            Append("[已停止] 校准被手动停止。");
+        }
+
+        /// <summary>只投递属于当前这一轮的 UI 回投 (批167: 快速重启时旧轮的回投必须作废)。</summary>
+        void PostRun(int gen, Action a)
+        {
+            Post(delegate { if (gen == runGen) a(); });
         }
 
         /// <summary>
@@ -1251,18 +1295,17 @@ namespace StereoSplitter
 
         void StartMeasure(bool split)
         {
-            if (measuring) return;
+            if (measuring) StopMeasure();
             int idx = cmbMic.SelectedIndex;
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
 
-            // 批163: 模式由按下的按钮决定 (「开始校准」=直连, 「分流延迟测量」=合测)。
-            // 条件不具备时明确提示并放弃这一轮 —— 不能静默退回直连: 用户以为测的是分流链路,
-            // 得到的却是直连读数, 那是错的。
-            if (split && !ThroughModeAvailable)
+            // 批163/167: 模式由按下的按钮决定 (「开始校准」=直连, 「分流延迟测量」=合测)。
+            // 回环源现查现用 —— 先开校准窗、后启动分流是正常用法, 打开时的快照不作数。
+            string capId = split ? CaptureIdNow() : "";
+            if (split && string.IsNullOrEmpty(capId))
             {
-                Append(hostRunning
-                    ? "[跳过] 分流延迟测量暂不可用: 拿不到回环源设备。请停止分流后重开校准窗。"
-                    : "[跳过] 分流延迟测量需要分流正在运行。请先启动分流再开校准窗。");
+                Append("[跳过] 分流延迟测量需要分流正在运行，且要能拿到回环源。" +
+                    "请先启动分流，再点此按钮（不必重开校准窗）。");
                 return;
             }
             measuredThroughSplitter = split;
@@ -1282,6 +1325,8 @@ namespace StereoSplitter
             applied = false;
             FillLanes();
 
+            runGen++;
+            int gen = runGen;
             measuring = true;
             cancel = false;
             closeAfterStop = false;
@@ -1291,25 +1336,25 @@ namespace StereoSplitter
 
             string micId = mics[idx].Id;
             string micName = mics[idx].Name;
-            worker = new Thread(delegate () { Worker(micId, micName); });
+            worker = new Thread(delegate () { Worker(micId, micName, capId, gen); });
             worker.IsBackground = true;
             worker.Name = "LatencyCalibration";
             worker.Start();
         }
 
-        void Worker(string micId, string micName)
+        void Worker(string micId, string micName, string capId, int gen)
         {
             MicLatencyProbe probe = null;
             // 已有结果的路数: 中途停止时用它告诉用户"停在哪", 也是"这半套数据不能用"的依据。
             int measured = 0;
             try
             {
-                Post(delegate { lblState.Text = "正在打开麦克风…"; Append("麦克风: " + micName); });
+                PostRun(gen, delegate { lblState.Text = "正在打开麦克风…"; Append("麦克风: " + micName); });
                 probe = new MicLatencyProbe();
                 probe.OutLatencyMs = outLatencyMs;
                 probe.ShouldCancel = delegate { return cancel; };
                 probe.Start(micId);
-                Post(delegate
+                PostRun(gen, delegate
                 {
                     Append("采集采样率 " + probe.CaptureRate + " Hz；按 " + outLatencyMs + "ms 缓冲测量 (" +
                         Takes + " 段/路, 预热 2 段)。");
@@ -1335,7 +1380,7 @@ namespace StereoSplitter
                     lane.Samples.Clear();
                     lane.Samples.AddRange(m.Samples);
                     measured++;
-                    Post(delegate
+                    PostRun(gen, delegate
                     {
                         UpdateRow(row);
                         Append(string.Format("{0}: {1:0.0} ms  (r={2:0.00}, PSR {3:0.0}, 极差 {4:0.0}ms, {5} 段)",
@@ -1349,7 +1394,7 @@ namespace StereoSplitter
                 {
                     // 批163: 一次合测 —— 扫频送进回环源后分流会把同一段送到所有路, 麦克风听到的是
                     // 整条链路的声音。不静音任何路 (用户明确要求), 因此也分不出单路, 只报总延迟。
-                    Post(delegate
+                    PostRun(gen, delegate
                     {
                         lblState.Text = "分流延迟测量中…（所有路一起发声，" + Takes + " 段，约 " +
                             (Takes + 2) + " 秒）";
@@ -1357,14 +1402,14 @@ namespace StereoSplitter
                             lv.Items[i].SubItems[4].Text = "测量中…";
                         UpdateChainRow("测量中…");
                     });
-                    LaneMeasurement m = probe.MeasureLane(captureDeviceId, Takes);
+                    LaneMeasurement m = probe.MeasureLane(capId, Takes);
                     if (!cancel && m != null)
                     {
                         chainMeasuredMs = m.LatencyMs;
                         chainConfidence = m.Confidence;
                         chainSpreadMs = m.SpreadMs;
                         measured = 1;
-                        Post(delegate
+                        PostRun(gen, delegate
                         {
                             Append(string.Format("分流链路总延迟: {0:0.0} ms  (r={1:0.00}, PSR {2:0.0}, 极差 {3:0.0}ms, {4} 段)",
                                 m.LatencyMs, m.Confidence, m.Psr, m.SpreadMs, m.Takes));
@@ -1374,7 +1419,7 @@ namespace StereoSplitter
                     else if (!cancel)
                     {
                         // 批166: 合测没收到音 (MeasureLane 返回空) —— 不能让状态行停在"测量中…"。
-                        Post(delegate
+                        PostRun(gen, delegate
                         {
                             Append("[未收到音] 分流链路测量没有取到有效样本，未生成任何读数。");
                             UpdateChainRow("未收到音");
@@ -1389,7 +1434,7 @@ namespace StereoSplitter
                         if (cancel) return;
                         CalibLane lane = lanes[i];
                         int row = i;
-                        Post(delegate
+                        PostRun(gen, delegate
                         {
                             lblState.Text = "测量中… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
                                 lane.Display + "（预热 2s + 测 " + Takes + " 次）";
@@ -1407,7 +1452,7 @@ namespace StereoSplitter
                             // 批166: 没收到音要给明确状态 —— 只写日志的话, 行停在"测量中…"、
                             // 状态行回到默认介绍, 用户看不出这一路到底测没测到。
                             lane.NoSignal = true;
-                            Post(delegate
+                            PostRun(gen, delegate
                             {
                                 Append(lane.Display + ": 未收到音 — " + ex.Message);
                                 if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "未收到音";
@@ -1421,7 +1466,7 @@ namespace StereoSplitter
                 // 批162: 分流延迟测量 = 纯测量 —— 只报各路到达延迟, 不算建议值、不写任何设置。
                 if (!measuredThroughSplitter) ComputeSuggestions();
 
-                Post(delegate
+                PostRun(gen, delegate
                 {
                     for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
                     if (measuredThroughSplitter)
@@ -1443,7 +1488,7 @@ namespace StereoSplitter
                     : (hostRunning
                         ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
                         : "");
-                Post(delegate { Append("[失败] " + msg + hint); lblState.Text = "校准失败: " + msg; });
+                PostRun(gen, delegate { Append("[失败] " + msg + hint); lblState.Text = "校准失败: " + msg; });
             }
             finally
             {
@@ -1452,6 +1497,16 @@ namespace StereoSplitter
                 int done = measured;
                 Post(delegate
                 {
+                    // 测量中点了关闭: 停稳了才真正关窗 (此时播放流已释放, 不会有残响)。
+                    // 这条不受生成号约束 —— StopMeasure 已经让本轮换代, 但关窗请求仍有效。
+                    if (closeAfterStop)
+                    {
+                        closeAfterStop = false;
+                        Close();
+                        return;
+                    }
+                    // 快速「停止→再开始」时旧线程的收尾回投已经过期, 绝不能把新的一轮复位掉。
+                    if (gen != runGen) return;
                     measuring = false;
                     SetMeasuringUi(false);
                     if (stopped)
@@ -1480,13 +1535,6 @@ namespace StereoSplitter
                         }
                     }
                     else if (!applied) RefreshState();
-
-                    // 测量中点了关闭: 停稳了才真正关窗 (此时播放流已释放, 不会有残响)
-                    if (closeAfterStop)
-                    {
-                        closeAfterStop = false;
-                        Close();
-                    }
                 });
             }
         }
@@ -1563,7 +1611,8 @@ namespace StereoSplitter
             }
             Append(string.Format("链路总延迟: {0:0.0} ms（r={1:0.00}, 极差 {2:0.0}ms；所有路一起发声合测，不分单路）。",
                 chainMeasuredMs, chainConfidence, chainSpreadMs));
-            Append("该数值已写入表格末尾「" + ChainRowName + "」一行的「实测」列。");
+            Append("分流总延迟 " + chainMeasuredMs.ToString("0.0") + " ms，已写入表格末尾「" +
+                ChainRowName + "」一行的「实测」列。");
             Append("本模式为纯测量，不生成建议值、不改动任何卡片设置，也不会临时静音任何一路。" +
                 "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
         }

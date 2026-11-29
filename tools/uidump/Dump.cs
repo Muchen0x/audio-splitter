@@ -1936,15 +1936,18 @@ namespace StereoSplitter
                     Console.Out.WriteLine("CALIB-ARCALIGN src=" + arcAligned
                         + " verdict=" + (arcAligned ? "OK" : "FAIL<<<"));
 
-                    // 批166: 分隔条可拖动 —— 真实鼠标按住缝条中段往下拖, 表格变高/日志变矮;
-                    // 拖后改窗口高度, 比例要保持 (与主窗口 SplitContainer 行为一致)。
+                    // 批166/167: 分隔条可拖动 —— 真实鼠标按住缝条中段往下拖, 表格变高/日志变矮。
+                    // 批167: 逐帧核对缝条跟手 (不抖/不跳); 拖后改窗口高度, 上版高度必须不变。
                     Control dragSeam = Field(cf, "seamBar") as Control;
                     Control dragList = Field(cf, "listShell") as Control;
                     Control dragLog = Field(cf, "logShell") as Control;
                     int listH0 = dragList != null ? dragList.Height : -1;
                     int logH0 = dragLog != null ? dragLog.Height : -1;
                     int seamY0 = dragSeam != null ? dragSeam.Top : -1;
-                    bool movedOk = false, ratioOk = false;
+                    bool movedOk = false, fixTopOk = false, trackOk = true;
+                    string trackDetail = "";
+                    int listH1 = -1, logH1 = -1, seamY1 = -1;
+                    int listHBig = -1, logHBig = -1;
                     if (dragSeam != null && listH0 > 0 && logH0 > 0)
                     {
                         Point grab = cf.PointToScreen(new Point(dragSeam.Left + dragSeam.Width / 2,
@@ -1952,26 +1955,42 @@ namespace StereoSplitter
                         SetCursorPos(grab.X, grab.Y);
                         Application.DoEvents(); System.Threading.Thread.Sleep(40);
                         mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);       // LEFTDOWN
+                        // 日志最小高 70 设计px, 初始 94 → 缝条实际只有 ~24px 可下移;
+                        // 分 3 步走完这段可拖范围, 逐步核对单调不回跳 (旧代码会来回弹),
+                        // 再看终点是否跟到鼠标 (不跟手会停在原地)。
                         int step = Dpi.S(8);
-                        for (int i = 1; i <= 6; i++)
+                        int prevY = seamY0;
+                        for (int i = 1; i <= 3; i++)
                         {
                             SetCursorPos(grab.X, grab.Y + i * step);
-                            Application.DoEvents(); System.Threading.Thread.Sleep(30);
+                            Application.DoEvents(); System.Threading.Thread.Sleep(50);
+                            Application.DoEvents();
+                            int curY = dragSeam.Top;
+                            if (curY < prevY)
+                            {
+                                trackOk = false;
+                                trackDetail += "[" + i + "=" + curY + "<" + prevY + "]";
+                            }
+                            prevY = curY;
                         }
                         mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);       // LEFTUP
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        int listH1 = dragList.Height, logH1 = dragLog.Height;
-                        int seamY1 = dragSeam.Top;
+                        listH1 = dragList.Height; logH1 = dragLog.Height;
+                        seamY1 = dragSeam.Top;
+                        trackOk = trackOk && Math.Abs(seamY1 - (seamY0 + 3 * step)) <= Dpi.S(4);
+                        trackDetail += " end=" + seamY1 + "/" + (seamY0 + 3 * step);
                         movedOk = seamY1 > seamY0 + Dpi.S(20)
                             && listH1 > listH0 + Dpi.S(20) && logH1 < logH0 - Dpi.S(20)
                             && Math.Abs((listH1 + logH1) - (listH0 + logH0)) <= Dpi.S(4);
-                        // 缩放后比例保持: 表格/日志的相对大小应大致不变
-                        double ratioBefore = (double)listH1 / (listH1 + logH1);
+                        // 批167: 缩放后上版高度/缝条位置不动, 增量全给日志。
+                        int dh = Dpi.S(80);
                         Size szKeep = cf.ClientSize;
-                        cf.ClientSize = new Size(szKeep.Width, szKeep.Height + Dpi.S(80));
+                        cf.ClientSize = new Size(szKeep.Width, szKeep.Height + dh);
                         for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        double ratioAfter = (double)dragList.Height / (dragList.Height + dragLog.Height);
-                        ratioOk = Math.Abs(ratioAfter - ratioBefore) < 0.05;
+                        listHBig = dragList.Height; logHBig = dragLog.Height;
+                        fixTopOk = Math.Abs(listHBig - listH1) <= 2
+                            && Math.Abs(dragSeam.Top - seamY1) <= 2
+                            && Math.Abs(logHBig - (logH1 + dh)) <= 4;
                         cf.ClientSize = szKeep;
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                     }
@@ -1980,8 +1999,12 @@ namespace StereoSplitter
                         + " list=" + listH0 + "->" + (dragList != null ? dragList.Height : -1)
                         + " log=" + logH0 + "->" + (dragLog != null ? dragLog.Height : -1)
                         + " verdict=" + (movedOk ? "OK" : "FAIL<<<"));
-                    Console.Out.WriteLine("CALIB-SPLITRATIO keep=" + ratioOk
-                        + " verdict=" + (ratioOk ? "OK" : "FAIL<<<"));
+                    Console.Out.WriteLine("CALIB-DRAG-TRACK steps=" + trackDetail
+                        + " verdict=" + (trackOk ? "OK" : "FAIL<<<"));
+                    Console.Out.WriteLine("CALIB-FIXTOP dh=" + Dpi.S(80)
+                        + " list=" + listH1 + "->" + listHBig
+                        + " log=" + logH1 + "->" + logHBig
+                        + " verdict=" + (fixTopOk ? "OK" : "FAIL<<<"));
 
                     // 批166: 未收到音/停止要有对应状态 —— RowStateText 对 NoSignal 的路写
                     // "未收到音", 未测的写"待测"; 源码守卫停止分支要把"测量中…"恢复掉。
@@ -2136,6 +2159,77 @@ namespace StereoSplitter
                             && !calibSrcText2.Contains("btnRescan.Click += (s, e) => ReloadMics();"));
                     Console.Out.WriteLine("CALIB-RESCAN-SRC src=" + rescanSrc
                         + " verdict=" + (rescanSrc ? "OK" : "FAIL<<<"));
+
+                    // 批167: 先开校准窗、后启动分流 —— 回环源必须现查, 不能用打开时的快照。
+                    string liveCapId = "live-cap";
+                    bool liveAvail = false, stoppedAvail = true, againAvail = false, staleIgnored = true;
+                    using (var cfLive = new LatencyCalibrationForm(lanes, 5, delegate { },
+                        false, default(Rectangle), null, null, delegate { return liveCapId; }))
+                    {
+                        liveAvail = (bool)Property(cfLive, "ThroughModeAvailable");
+                        liveCapId = null;                 // 用户在主窗口停了分流
+                        stoppedAvail = (bool)Property(cfLive, "ThroughModeAvailable");
+                        liveCapId = "live-cap-2";         // 又启动了分流 (不必重开校准窗)
+                        againAvail = (bool)Property(cfLive, "ThroughModeAvailable");
+                    }
+                    using (var cfStale = new LatencyCalibrationForm(lanes, 5, delegate { },
+                        false, default(Rectangle), "stale-cap", null, delegate { return (string)null; }))
+                        staleIgnored = !(bool)Property(cfStale, "ThroughModeAvailable");
+                    string cardsSrcText2 = System.IO.File.Exists(cardsSrcPath)
+                        ? System.IO.File.ReadAllText(cardsSrcPath) : "";
+                    bool liveCapSrc = cardsSrcText2.Contains("(state == AppState.Running && engine != null) ? runCaptureId : null")
+                        && calibSrcText2.Contains("currentCaptureId")
+                        && !calibSrcText2.Contains("请先启动分流再开校准窗");
+                    bool liveCapOk = liveAvail && !stoppedAvail && againAvail && staleIgnored && liveCapSrc;
+                    Console.Out.WriteLine("CALIB-LIVECAP live=" + liveAvail + " stopped=" + stoppedAvail
+                        + " again=" + againAvail + " staleIgnored=" + staleIgnored + " src=" + liveCapSrc
+                        + " verdict=" + (liveCapOk ? "OK" : "FAIL<<<"));
+
+                    // 批167: 合测报告那句话本身要带数值, 不再只说"已写入表格"。
+                    bool chainLogOk = false;
+                    using (var cfLog = new LatencyCalibrationForm(lanes, 5, delegate { }))
+                    {
+                        SetField(cfLog, "chainMeasuredMs", 246.3);
+                        SetField(cfLog, "chainConfidence", 0.93);
+                        SetField(cfLog, "chainSpreadMs", 2.1);
+                        MethodInfo repM = typeof(LatencyCalibrationForm).GetMethod("ReportThroughMeasurement",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (repM != null) repM.Invoke(cfLog, null);
+                        Control logCtlL = Field(cfLog, "txtLog") as Control;
+                        string logTextL = logCtlL != null ? logCtlL.Text : "";
+                        chainLogOk = repM != null && logTextL.Contains("分流总延迟 246.3 ms")
+                            && !logTextL.Contains("该数值已写入");
+                        Console.Out.WriteLine("CALIB-CHAINLOG text=" + logTextL.Replace("\r", " ").Replace("\n", " | ")
+                            + " verdict=" + (chainLogOk ? "OK" : "FAIL<<<"));
+                    }
+
+                    // 批167: 快速 开始→停止→再开始 —— 停止立即复位, 旧线程的回投作废。
+                    bool rapidStopOk = false;
+                    using (var cfQ = new LatencyCalibrationForm(lanes, 5, delegate { }))
+                    {
+                        Control startQ = Field(cfQ, "btnStart") as Control;
+                        Control splitQ = Field(cfQ, "btnSplit") as Control;
+                        Control stateQ = Field(cfQ, "lblState") as Control;
+                        SetField(cfQ, "measuring", true);
+                        SetField(cfQ, "runGen", 7);
+                        MethodInfo stopMq = typeof(LatencyCalibrationForm).GetMethod("StopMeasure",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (stopMq != null) stopMq.Invoke(cfQ, null);
+                        for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                        bool measuringAfter = (bool)Field(cfQ, "measuring");
+                        bool stateReset = stateQ != null && stateQ.Text.Contains("已停止");
+                        bool buttonsOk = startQ != null && splitQ != null && startQ.Enabled && splitQ.Enabled;
+                        MethodInfo postRunM = typeof(LatencyCalibrationForm).GetMethod("PostRun",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (postRunM != null && stateQ != null)
+                            postRunM.Invoke(cfQ, new object[] { 6, new Action(delegate { stateQ.Text = "STALE"; }) });
+                        for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                        bool staleDiscarded = stateQ != null && stateQ.Text != "STALE";
+                        rapidStopOk = stopMq != null && !measuringAfter && stateReset && buttonsOk && staleDiscarded;
+                        Console.Out.WriteLine("CALIB-RAPIDSTOP measuring=" + measuringAfter + " state=" + stateReset
+                            + " buttons=" + buttonsOk + " staleDiscarded=" + staleDiscarded
+                            + " verdict=" + (rapidStopOk ? "OK" : "FAIL<<<"));
+                    }
 
                     // 批120: 列表也对齐圆角壳 + 列宽动态分配 (数值列不截断, 尾部无空白列)。
                     // 批121: lv 换 ScrollListView, 原生滚动条被壳 Region 裁掉, 滑条由壳自绘

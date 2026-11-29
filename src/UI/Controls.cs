@@ -3413,7 +3413,10 @@ namespace StereoSplitter
         internal Action<int> SplitMoved;
 
         bool dragging;
-        int dragStartY, dragStartTop;
+        // 批167: 拖拽位移必须按**屏幕坐标**算。此前用 e.Y (相对缝条自身) —— 缝条每被
+        // 拖动一次, 同一个鼠标点算出的 e.Y 就跟着变, 下一帧又据此重算位置, 形成正反馈:
+        // 缝条来回跳、追不上鼠标。屏幕位移与缝条当前位置无关, 才能保证"跟手"。
+        int dragStartScreenY, dragStartTop, dragLastTop;
 
         public SeamBar()
         {
@@ -3431,8 +3434,9 @@ namespace StereoSplitter
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left || SplitMoved == null) return;
             dragging = true;
-            dragStartY = e.Y;
+            dragStartScreenY = PointToScreen(e.Location).Y;
             dragStartTop = Top;
+            dragLastTop = Top;
             Capture = true;
         }
 
@@ -3440,14 +3444,25 @@ namespace StereoSplitter
         {
             base.OnMouseMove(e);
             if (!dragging) return;
-            int top = dragStartTop + (e.Y - dragStartY);
-            if (top != Top) SplitMoved(top);
+            // 用鼠标的屏幕 Y 位移推算目标 Top: 缝条移动后不会反过来改变位移量。
+            // dragLastTop 只在"目标位置真的变了"时回调, 避免宿主夹取后每帧重复布局。
+            int top = dragStartTop + (PointToScreen(e.Location).Y - dragStartScreenY);
+            if (top == dragLastTop) return;
+            dragLastTop = top;
+            SplitMoved(top);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             if (dragging) { dragging = false; Capture = false; }
             base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            // 捕获被系统收走 (Alt+Tab 等) 时不能继续把移动当拖拽, 否则回到窗口后缝条乱跳
+            if (dragging && !Capture) dragging = false;
+            base.OnMouseCaptureChanged(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
