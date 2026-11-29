@@ -3454,7 +3454,14 @@ namespace StereoSplitter
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (dragging) { dragging = false; Capture = false; }
+            if (dragging)
+            {
+                dragging = false;
+                Capture = false;
+                // 批174: 松手后整窗补一帧 —— 拖动时逐帧只失效缝带那一条, 边缘偶有一两个像素
+                // 没跟上就留在原处成了"残影"; 一次整窗重画最稳妥 (只在松手时做, 不影响跟手)。
+                if (Parent != null) Parent.Invalidate(true);
+            }
             base.OnMouseUp(e);
         }
 

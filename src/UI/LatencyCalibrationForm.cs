@@ -138,9 +138,9 @@ namespace StereoSplitter
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
         int chainRow = -1;
         /// <summary>
-        /// 批167: 用户拖分隔条后表格的**像素高度**; -1 = 还没拖过, 用默认 2/5 分配。
+        /// 批167: 用户拖分隔条后表格的**像素高度**; -1 = 还没拖过, 用默认 140 设计px。
         /// 存像素而非比例 —— 窗口缩放时上版高度不动, 增减的高度全由日志面板吸收
-        /// (用户明确要求"缩放窗口时不动上面版")。
+        /// (用户明确要求"缩放窗口时不动上面版"; 批174 起没拖过也按这个规矩走)。
         /// </summary>
         int listHeight = -1;
         /// <summary>测量中点了关闭: 先停止, 等线程收尾后再真正关窗 (不让声音留在半空)。</summary>
@@ -482,19 +482,37 @@ namespace StereoSplitter
             // 上下留白与面板底色连成一体, 看着更松弛, 也和主窗口缝带两侧的留白一致。
             int seamGap = Dpi.S(SeamGapDesign);
             int seamZone = seamH + 2 * seamGap;
-            int baseH = Dpi.S(399);   // 批129: 451 - 批130 撤掉提示区的 52
-            int extraH = h - baseH;
-            int listH = Dpi.S(140) + (extraH > 0 ? extraH * 2 / 5 : extraH);
-            // 批167: 拖过分隔条就用用户保存的像素高度 —— 缩放窗口时上版不动,
-            // 窗口增减的高度全部由日志吸收; 没拖过仍按原来的默认分配 (140 设计px + 增量 2/5)。
+            // 批174: 上版默认高度固定 140 设计px —— **没拖过分隔条之前**缩放窗口也不再按
+            // 2:5 比例把增量分给表格 (用户: "未拖动分隔条前窗口缩放上下面板还是比例缩放,
+            // 而不是只缩放下面板")。窗口增减的高度全部由日志面板吸收, 与拖过之后的行为一致。
+            int listH = Dpi.S(140);
+            // 批167: 拖过分隔条就用用户当前那一步确定的像素高度 —— 缩放窗口时上版不动。
             if (listHeight >= 0)
                 listH = listHeight;
             // 夹取: 表格至少 90 设计px, 日志至少 70 (再少就只看得见一两行), 中间扣掉分隔条与留白。
             listH = Math.Max(Dpi.S(90), Math.Min(listH, bodyH - seamZone - Dpi.S(70)));
             int logH = Math.Max(Dpi.S(24), bodyH - seamZone - listH);
+            int oldSeamTop = seamBar.Top;
             listShell.SetBounds(grip, bodyTop, bodyW, listH);
             seamBar.SetBounds(grip, listShell.Bottom + seamGap, bodyW, seamH);
             logShell.SetBounds(grip, seamBar.Bottom + seamGap, bodyW, logH);
+            // 批174: 缝条挪位后, **旧位置**那一段也要失效 —— 之前只失效新位置的喇叭口弧
+            // (InvalidateSeamBleed), 旧位置留在左右让边里的弧、以及缝条自身画过的细线/把手
+            // 都没人擦, 拖动时就留下一道道"残影"。这里按旧/新两段的并集整条失效 (含让边),
+            // 一块重画。子控件区域由各自的 SetBounds 自行重绘, 窗体的 WS_CLIPCHILDREN 会裁掉。
+            if (seamBar.Top != oldSeamTop)
+            {
+                int arcPad = (int)NoFocusSplitContainer.SeamRadiusPx + 2;
+                int bandTop = Math.Min(oldSeamTop, seamBar.Top) - arcPad;
+                int bandBottom = Math.Max(oldSeamTop, seamBar.Top) + seamH + arcPad;
+                Invalidate(new Rectangle(0, bandTop, ClientSize.Width, bandBottom - bandTop));
+                // 批174: 两块壳每步都在改高度, 里面的 ListView / RichTextBox 是新露一行就要补
+                // 一行的原生控件 —— 只靠父窗体失效不够, 新露出来的那几行/壳的圆角常留着上一帧
+                // 的像素 (用户看到的"边缘圆角残影")。拖动时连子控件一起标脏, 这一帧整块重画。
+                // 只在缝条真的挪了才做: 单纯改窗口大小时两块壳自己会因 ResizeRedraw 重画。
+                listShell.Invalidate(true);
+                logShell.Invalidate(true);
+            }
             // 分隔条挪动后, 让边里的喇叭口弧要跟着重画 (缩放已触发整窗重画, 这里兜底其余路径)
             InvalidateSeamBleed();
 

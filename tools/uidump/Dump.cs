@@ -1864,9 +1864,12 @@ namespace StereoSplitter
                         // 不再是旧的 Dpi.S(12)。壳宽断言必须读实际让边, 不能写死 12。
                         int mZ = cfZ.Padding.Left, cwZ = cfZ.ClientSize.Width;
                         // 批129: 底部关闭键已移除 —— 缩放跟随断言不再依赖它, 标题栏 × 仍贴右。
+                        // 批174: 没拖过分隔条时拉大窗口, 增量全给日志 —— 表格高度必须不动
+                        // (旧行为按 baseH 的 2:5 比例分, 表格也会长; 用户明确要求只放大下面版)。
                         bool growOk = lsZ != null && lgZ != null && micZ != null && tcZ != null
                             && lsZ.Width == cwZ - 2 * mZ && lgZ.Width == cwZ - 2 * mZ
-                            && lsZ.Height > lsH0 && lgZ.Height > lgH0
+                            && Math.Abs(lsZ.Height - lsH0) <= 2
+                            && Math.Abs(lgZ.Height - (lgH0 + Dpi.S(100))) <= 4
                             && tcZ.Right == cwZ
                             && micZ.Width > micW0;
                         Rectangle scrZ = cfZ.RectangleToScreen(cfZ.ClientRectangle);
@@ -2345,6 +2348,17 @@ namespace StereoSplitter
                     Console.Out.WriteLine("CALIB-ARCALIGN src=" + arcAligned
                         + " verdict=" + (arcAligned ? "OK" : "FAIL<<<"));
 
+                    // 批174: 拖完不能留"边缘圆角残影" —— 三处必须都在:
+                    // ① 缝条挪位时旧/新两段一起失效 (只失效新位置, 旧位置的喇叭口弧留在让边里);
+                    // ② 两块壳连子控件一起标脏 (壳长高/变矮后新露出的行与圆角才不会留着上一帧);
+                    // ③ 松手后整窗补一帧兜底。
+                    bool seamEraseSrc = calibSrc2.Contains("if (seamBar.Top != oldSeamTop)")
+                        && calibSrc2.Contains("listShell.Invalidate(true)")
+                        && calibSrc2.Contains("logShell.Invalidate(true)")
+                        && seamCtrlSrc.Contains("if (Parent != null) Parent.Invalidate(true)");
+                    Console.Out.WriteLine("CALIB-SEAMERASE src=" + seamEraseSrc
+                        + " verdict=" + (seamEraseSrc ? "OK" : "FAIL<<<"));
+
                     // 批166/167: 分隔条可拖动 —— 真实鼠标按住缝条中段往下拖, 表格变高/日志变矮。
                     // 批167: 逐帧核对缝条跟手 (不抖/不跳); 拖后改窗口高度, 上版高度必须不变。
                     Control dragSeam = Field(cf, "seamBar") as Control;
@@ -2357,6 +2371,26 @@ namespace StereoSplitter
                     string trackDetail = "";
                     int listH1 = -1, logH1 = -1, seamY1 = -1;
                     int listHBig = -1, logHBig = -1;
+                    // 批174: **没拖过分隔条之前**缩放窗口, 上版高度必须不动, 增量全进日志。
+                    // 之前走 baseH 的 2:5 比例分配 —— 用户看到的是"上下面板一起按比例放大"。
+                    bool defFixOk = false;
+                    string defFixDetail = "";
+                    if (dragList != null && dragLog != null && logH0 > 0)
+                    {
+                        int dhD = Dpi.S(80);
+                        int bList = dragList.Height, bLog = dragLog.Height;
+                        Size szD = cf.ClientSize;
+                        cf.ClientSize = new Size(szD.Width, szD.Height + dhD);
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                        int aList = dragList.Height, aLog = dragLog.Height;
+                        cf.ClientSize = szD;
+                        for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(25); }
+                        defFixOk = Math.Abs(aList - bList) <= 2 && Math.Abs(aLog - (bLog + dhD)) <= 4;
+                        defFixDetail = " dh=" + dhD + " list=" + bList + "->" + aList
+                            + " log=" + bLog + "->" + aLog;
+                    }
+                    Console.Out.WriteLine("CALIB-DEFRESIZE" + defFixDetail
+                        + " verdict=" + (defFixOk ? "OK" : "FAIL<<<"));
                     if (dragSeam != null && listH0 > 0 && logH0 > 0)
                     {
                         Point grab = cf.PointToScreen(new Point(dragSeam.Left + dragSeam.Width / 2,
@@ -2382,6 +2416,13 @@ namespace StereoSplitter
                             }
                             prevY = curY;
                         }
+                        // 批174: 拖到终点、**松手之前**先查残影 —— 旧缝带那一段若还留着缝线色/
+                        // 把手灰/旧喇叭口弧, 就是没擦干净。截图留档 calib-seamdrag.png。
+                        bool ghostOk;
+                        string ghostDetail = SeamGhostScan(cf, seamY0, dragSeam.Height,
+                            "calib-seamdrag.png", out ghostOk);
+                        Console.Out.WriteLine("CALIB-SEAMGHOST old=" + seamY0 + ghostDetail
+                            + " verdict=" + (ghostOk ? "OK" : "FAIL<<<"));
                         mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);       // LEFTUP
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                         listH1 = dragList.Height; logH1 = dragLog.Height;
@@ -2414,6 +2455,30 @@ namespace StereoSplitter
                         + " list=" + listH1 + "->" + listHBig
                         + " log=" + logH1 + "->" + logHBig
                         + " verdict=" + (fixTopOk ? "OK" : "FAIL<<<"));
+
+                    // 批174: 反方向 (往上拖, 表格变矮) 同样不能留残影 —— 两个方向都查。
+                    if (dragSeam != null)
+                    {
+                        int seamUpBefore = dragSeam.Top;
+                        int stepU = Dpi.S(8);
+                        Point grabU = cf.PointToScreen(new Point(dragSeam.Left + dragSeam.Width / 2,
+                            dragSeam.Top + dragSeam.Height / 2));
+                        SetCursorPos(grabU.X, grabU.Y);
+                        Application.DoEvents(); System.Threading.Thread.Sleep(40);
+                        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+                        for (int i = 1; i <= 3; i++)
+                        {
+                            SetCursorPos(grabU.X, grabU.Y - i * stepU);
+                            Application.DoEvents(); System.Threading.Thread.Sleep(50);
+                        }
+                        bool ghostUpOk;
+                        string ghostUpDetail = SeamGhostScan(cf, seamUpBefore, dragSeam.Height, "calib-seamup.png", out ghostUpOk);
+                        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        Console.Out.WriteLine("CALIB-SEAMGHOST-UP old=" + seamUpBefore
+                            + " now=" + dragSeam.Top + " list=" + dragList.Bounds + " log=" + dragLog.Bounds + ghostUpDetail
+                            + " verdict=" + (ghostUpOk ? "OK" : "FAIL<<<"));
+                    }
 
                     // 批166: 未收到音/停止要有对应状态 —— RowStateText 对 NoSignal 的路写
                     // "未收到音", 未测的写"待测"; 源码守卫停止分支要把"测量中…"恢复掉。
@@ -7755,6 +7820,53 @@ namespace StereoSplitter
             GetClassName(h, sb, sb.Capacity);
             Control c = Control.FromChildHandle(h);
             return sb + " / " + (c == null ? "(no control)" : c.GetType().Name);
+        }
+
+        /// <summary>
+        /// 批174: 缝条拖动后的"边缘圆角残影"检查 —— 用户报的是窗口左右边缘那道喇叭口弧。
+        /// 缝条挪走后, 旧高度那一段的让边必须只剩窗体底色; 若还留着缝线色 (BorderColor)
+        /// 的像素, 就是上一帧的圆弧没擦掉。只扫两侧让边 (x=1..Padding-1, 跳过 x=0 的
+        /// 窗口边框线), 不受面板文字/滚动条重绘时序影响, 判据稳定。
+        /// </summary>
+        static string SeamGhostScan(Form f, int oldTop, int seamH, string shotName, out bool ok)
+        {
+            ok = true;
+            if (f == null || !f.IsHandleCreated) return " noform";
+            var bad = new StringBuilder();
+            Rectangle cr = f.RectangleToScreen(f.ClientRectangle);
+            int gw = f.Padding.Left;
+            if (gw < 2) return " nogutter";
+            int y0 = Math.Max(0, oldTop - Dpi.S(8));
+            int y1 = Math.Min(cr.Height - 1, oldTop + seamH + Dpi.S(8));
+            Color lineC = StereoSplitter.OutputCardControl.BorderColor;
+            using (var shot = new Bitmap(cr.Width, cr.Height))
+            {
+                using (var g = Graphics.FromImage(shot))
+                    g.CopyFromScreen(cr.Location, Point.Empty, cr.Size);
+                if (shotName != null) shot.Save(shotName, System.Drawing.Imaging.ImageFormat.Png);
+                for (int y = y0; y <= y1; y++)
+                {
+                    int left = 0, right = 0;
+                    for (int x = 1; x < gw; x++)
+                    {
+                        Color c = shot.GetPixel(x, y);
+                        if (Math.Abs(c.R - lineC.R) < 14 && Math.Abs(c.G - lineC.G) < 14
+                            && Math.Abs(c.B - lineC.B) < 14) left++;
+                    }
+                    for (int x = cr.Width - gw + 1; x < cr.Width - 1; x++)
+                    {
+                        Color c = shot.GetPixel(x, y);
+                        if (Math.Abs(c.R - lineC.R) < 14 && Math.Abs(c.G - lineC.G) < 14
+                            && Math.Abs(c.B - lineC.B) < 14) right++;
+                    }
+                    if (left > 2 || right > 2)
+                    {
+                        ok = false;
+                        bad.Append(" y" + y + "(L" + left + "/R" + right + ")");
+                    }
+                }
+            }
+            return bad.ToString();
         }
 
         static object Field(object o, string name)
