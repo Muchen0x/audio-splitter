@@ -20,7 +20,7 @@ namespace StereoSplitter
     ///     多声道各行音量是矩阵增益。端点音量是设备级单值，所以只有卡片主音量能写它。
     ///  5. **时钟组**: 立体声/单声道规格下所有设备共享一个校正比例（送的是同一对相关声，
     ///     各自独立算 ratio 会偏音）；多声道规格下每台设备独立成组，否则个体水位发散会让
-    ///     设备间对齐随时间漂移（见 docs/多设备声道路由设计.md §5.5）。
+    ///     设备间对齐随时间漂移（见 docs/多路内核移植.md「时钟组」）。
     /// </summary>
     static class LaneRouting
     {
@@ -274,7 +274,7 @@ namespace StereoSplitter
             // 共享 ratio 的时机: 所有设备送的都是**同一对相关声** (立体声/单声道规格, 哪怕接了 3 台)
             // → 必须同组, 否则各自算 ratio 会让插值方向不一致、长期平均增益有差 → 偏音。
             // 多声道规格 (2.1/四声道/5.1) 每台设备各持**不同**声道 → 必须独立组, 否则个体水位发散
-            // 会让设备间对齐随时间漂移 (docs/多设备声道路由设计.md §5.5)。
+            // 会让设备间对齐随时间漂移 (docs/多路内核移植.md「时钟组」)。
             bool shareClock = specIndex <= 1;
 
             var sinkOfDevice = new Dictionary<string, SinkSpec>(StringComparer.Ordinal);
