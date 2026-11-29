@@ -89,10 +89,7 @@ namespace StereoSplitter
                 return;
             }
 
-            var names = new List<string>();
-            foreach (var e in entries) names.Add(e.Name);
-            using (var dlg = new SpecNameDialog(specStore.SuggestName(snap),
-                string.Join("、", names.ToArray()), Bounds))
+            using (var dlg = new SpecNameDialog(specStore.SuggestName(snap), Bounds))
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 string name = dlg.ProfileName;

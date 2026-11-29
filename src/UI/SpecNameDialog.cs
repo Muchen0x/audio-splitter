@@ -25,7 +25,7 @@ namespace StereoSplitter
         /// <summary>确认后的名称 (Trim 过); 取消为 null。</summary>
         public string ProfileName { get; private set; }
 
-        public SpecNameDialog(string suggestedName, string existingNames, Rectangle parent)
+        public SpecNameDialog(string suggestedName, Rectangle parent)
         {
             parentBounds = parent;
             Text = "保存当前配置";
@@ -62,6 +62,7 @@ namespace StereoSplitter
                 Location = new Point(M, 34 + top),
                 Size = new Size(330 - M * 2, 28)
             };
+            shell.LayoutInner();
             txtName.Text = suggestedName ?? "";
             txtName.SelectAll();
 
@@ -72,14 +73,6 @@ namespace StereoSplitter
                 AutoSize = true,
                 ForeColor = Color.FromArgb(124, 130, 138)
             };
-            var exist = new Label
-            {
-                Text = string.IsNullOrEmpty(existingNames) ? "尚无已保存配置。" : "已有: " + existingNames,
-                Location = new Point(M, 92 + top),
-                Size = new Size(330 - M * 2, 18),
-                ForeColor = Color.FromArgb(124, 130, 138)
-            };
-
             int btnY = BodyH - M - BtnH;
             int btnLeft = (330 - (BtnW * 2 + BtnGap)) / 2;
             btnCancel = new RoundButton
@@ -105,7 +98,7 @@ namespace StereoSplitter
             };
             btnOk.Click += (s, e) => Confirm();
 
-            Controls.AddRange(new Control[] { lbl, shell, hint, exist, btnOk, btnCancel, titleClose });
+            Controls.AddRange(new Control[] { lbl, shell, hint, btnOk, btnCancel, titleClose });
             AcceptButton = btnOk;
             CancelButton = btnCancel;
             Load += (s2, e2) =>
@@ -139,8 +132,18 @@ namespace StereoSplitter
                 SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
                 inner.BorderStyle = BorderStyle.None;
                 inner.BackColor = Color.White;
-                inner.Dock = DockStyle.Fill;
+                // 批170: 原来 Dock=Fill 让文字紧贴圆角边框, 看着像输入框没画好。
+                // 改设计像素内缩, Dpi.ScaleForm 会跟着整体缩放。
+                inner.Dock = DockStyle.None;
                 Controls.Add(inner);
+            }
+
+            /// <summary>文字区相对圆角边框内缩 (设计像素)。</summary>
+            public void LayoutInner()
+            {
+                const int padX = 9, padY = 5;
+                inner.Location = new Point(padX, padY);
+                inner.Size = new Size(Math.Max(1, Width - padX * 2), Math.Max(1, Height - padY * 2));
             }
 
             protected override void OnPaint(PaintEventArgs e)

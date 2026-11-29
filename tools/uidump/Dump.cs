@@ -194,11 +194,12 @@ namespace StereoSplitter
                     // 批169: 三个显示问题的回归 —— ①名称框各行不重叠 + 落在主窗口正中央
                     // ②动作前先收浮层/子菜单 ③配置确认框锚主窗口 ④长名字不压标题(省略号)
                     Rectangle dlgParent = new Rectangle(60, 80, 900, 600);
-                    using (var nd = new SpecNameDialog("立体声-3路-20261129-1914", "", dlgParent))
+                    using (var nd = new SpecNameDialog("立体声-3路-20261129-1914", dlgParent))
                     {
                         nd.Show();   // 非模态: 触发 Load 里的 DPI 缩放与 CenterOverParent
                         for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                        Control ndLbl = null, ndShell = null, ndHint = null, ndExist = null, ndOk = null;
+                        Control ndLbl = null, ndShell = null, ndHint = null, ndOk = null;
+                        bool hasExist = false;
                         foreach (Control nc in nd.Controls)
                         {
                             if (nc.GetType().Name == "RoundTextShell") ndShell = nc;
@@ -208,13 +209,21 @@ namespace StereoSplitter
                                 string lt = ((Label)nc).Text ?? "";
                                 if (lt == "配置名称:") ndLbl = nc;
                                 else if (lt.StartsWith("保存输出卡片")) ndHint = nc;
-                                else if (lt.Contains("尚无已保存")) ndExist = nc;
+                                else if (lt.Contains("已有") && lt.Contains("配置")) hasExist = true;
                             }
                         }
-                        bool stacked = ndLbl != null && ndShell != null && ndHint != null
-                            && ndExist != null && ndOk != null
+                        // 批170: 去掉「已有: xxx」行; 文字不贴边框 (内缩 9/5 设计px)。
+                        bool innerPadded = false;
+                        if (ndShell != null && ndShell.Controls.Count > 0)
+                        {
+                            Control inner = ndShell.Controls[0];
+                            innerPadded = inner.Left > 0 && inner.Top > 0
+                                && inner.Right <= ndShell.ClientSize.Width && inner.Bottom <= ndShell.ClientSize.Height;
+                        }
+                        bool stacked = ndLbl != null && ndShell != null && ndHint != null && ndOk != null
+                            && !hasExist && innerPadded
                             && ndLbl.Bottom <= ndShell.Top && ndShell.Bottom <= ndHint.Top
-                            && ndHint.Bottom <= ndExist.Top && ndExist.Bottom <= ndOk.Top;
+                            && ndHint.Bottom <= ndOk.Top;
                         int dx = nd.Left + nd.Width / 2, dy = nd.Top + nd.Height / 2;
                         int ex = dlgParent.Left + dlgParent.Width / 2, ey = dlgParent.Top + dlgParent.Height / 2;
                         Console.Out.WriteLine("SPEC-DIALOG stacked=" + stacked + " center=" + dx + "," + dy
