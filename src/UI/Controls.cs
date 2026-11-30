@@ -1348,6 +1348,23 @@ namespace StereoSplitter
         /// 批155: 按行首方括号标签判定语义分组。与 SessionLog.Classify 同一套剥前缀逻辑
         /// (多路 provider 的行是 "[左] [警告] …", 要先剥到真正的类型标签)。
         /// </summary>
+        // 批181: 与 SessionLog.CloseOfTag 同一套逻辑 —— 括号深度找外层闭合, 支持嵌套
+        // "[[0]]" (provider 路标记 "[0]" 被 Report 再包一层)。IndexOf(']') 会在内层截断。
+        static int CloseOfTag(string s)
+        {
+            int depth = 0;
+            for (int i = 0; i < s.Length && i <= 24; i++)
+            {
+                if (s[i] == '[') depth++;
+                else if (s[i] == ']')
+                {
+                    if (--depth == 0) return i;
+                    if (depth < 0) return -1;
+                }
+            }
+            return -1;
+        }
+
         internal static LogKind KindFor(string msg)
         {
             if (msg == null) return LogKind.Other;
@@ -1355,7 +1372,7 @@ namespace StereoSplitter
             for (int guard = 0; guard < 4; guard++)
             {
                 if (s.Length < 3 || s[0] != '[') break;
-                int close = s.IndexOf(']');
+                int close = CloseOfTag(s);
                 if (close <= 1 || close > 24) break;
                 string tag = s.Substring(1, close - 1).Trim();
                 if (tag == "错误" || tag == "ERROR" || tag == "ERR") return LogKind.Error;

@@ -1477,9 +1477,32 @@ namespace StereoSplitter
                 Infrastructure.SessionLog.Classify("[左] [警告] 缓冲水位偏低: 调节水位 12ms") == Infrastructure.LogLevel.Warning);
             Check("[右] [错误] → ERROR",
                 Infrastructure.SessionLog.Classify("[右] [错误] 校正触顶") == Infrastructure.LogLevel.Error);
+            // 批181: provider 的路标记本身带方括号 ("[0]"), Report 再包一层 → "[[0]] [警告] …"。
+            // 旧实现用 IndexOf(']') 在内层截断, 把这类关键告警判成 INFO (写盘前缀错误 + UI 不染色
+            // + 警告徽章漏计)。深度匹配必须跳过内层 "[0]" 落到外层, 认出真正的级别标签。
+            Check("[[0]] [警告] → WARNING (嵌套路标记)",
+                Infrastructure.SessionLog.Classify("[[0]] [警告] 输出线程取数据迟到 122ms") == Infrastructure.LogLevel.Warning);
+            Check("[[1]] [错误] → ERROR (嵌套路标记)",
+                Infrastructure.SessionLog.Classify("[[1]] [错误] 共享组水位失衡") == Infrastructure.LogLevel.Error);
+            Check("[[0]] [状态] → INFO (嵌套路标记)",
+                Infrastructure.SessionLog.Classify("[[0]] [状态] 缓冲水位已恢复") == Infrastructure.LogLevel.Info);
+            Check("[[0]] 普通行 → INFO (嵌套路标记非级别)",
+                Infrastructure.SessionLog.Classify("[[0]] 缓冲水位 62ms") == Infrastructure.LogLevel.Info);
             Check("[提示] → INFO", Infrastructure.SessionLog.Classify("[提示] 缓冲堆积到 230ms") == Infrastructure.LogLevel.Info);
             Check("普通行 → INFO", Infrastructure.SessionLog.Classify("分流已启动 2 路") == Infrastructure.LogLevel.Info);
             Check("null → INFO", Infrastructure.SessionLog.Classify(null) == Infrastructure.LogLevel.Info);
+
+            // UI 染色/徽章走 LogTextBox.KindFor (另一套独立实现, 必须与 Classify 同步修复)
+            Check("UI [[0]] [警告] → Warning",
+                LogTextBox.KindFor("[[0]] [警告] 输出线程取数据迟到 122ms") == LogTextBox.LogKind.Warning);
+            Check("UI [[0]] [错误] → Error",
+                LogTextBox.KindFor("[[0]] [错误] 共享组水位失衡") == LogTextBox.LogKind.Error);
+            Check("UI [[0]] [提示] → Hint",
+                LogTextBox.KindFor("[[0]] [提示] 缓冲堆积到 230ms") == LogTextBox.LogKind.Hint);
+            Check("UI [[0]] [状态] → State",
+                LogTextBox.KindFor("[[0]] [状态] 缓冲水位已恢复") == LogTextBox.LogKind.State);
+            Check("UI 单层 [左] [警告] 仍 → Warning (旧行为不回退)",
+                LogTextBox.KindFor("[左] [警告] 缓冲水位偏低") == LogTextBox.LogKind.Warning);
         }
 
         /// <summary>

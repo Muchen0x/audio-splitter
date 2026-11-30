@@ -5821,6 +5821,24 @@ namespace StereoSplitter
                     + " frameNeutral=" + frameNeutral + " vectorIcons=" + vectorIcons
                     + " verdict=" + ((frameNeutral && vectorIcons) ? "OK" : "FAIL<<<"));
 
+                // (b2b) LOGCAT 批181: provider 路标记自带方括号 ("[0]"), Report 再包一层 →
+                // "[[0]] [警告] …"。旧分类用 IndexOf(']') 在内层截断 → 判成 INFO, 徽章漏计、
+                // 日志染灰、写盘前缀错。放在 LOG-FILTER 之后 (那里依赖 badge 段的 5 条日志)。
+                clearBtn156.PerformClick();
+                logMi156.Invoke(mf, new object[] { "[[0]] [警告] 输出线程取数据迟到 122ms" });
+                Application.DoEvents();
+                bool nestedWarn = bWarn != null && bWarn.Count == 1;
+                bool nestedErrZero = bErr != null && bErr.Count == 0;
+                // 分类器: Classify 返回 Warning (写盘前缀才是 WARNING 不是 INFO),
+                // KindFor 返回 Warning (日志染琥珀色、徽章计到), 两者必须一致。
+                var lvl181 = Infrastructure.SessionLog.Classify("[[0]] [警告] 输出线程取数据迟到 122ms");
+                var kind181 = LogTextBox.KindFor("[[0]] [警告] 输出线程取数据迟到 122ms");
+                bool clsOk = lvl181 == Infrastructure.LogLevel.Warning && kind181 == LogTextBox.LogKind.Warning;
+                Console.Out.WriteLine("LOGCAT nestedWarn=" + nestedWarn + " errZero=" + nestedErrZero
+                    + " classify=" + lvl181 + "/" + kind181 + " verdict="
+                    + ((nestedWarn && nestedErrZero && clsOk) ? "OK" : "FAIL<<<"));
+                clearBtn156.PerformClick();
+
                 // (b3) RUNWATER 批156g/156j: 规格行状态字两拍交替 (有水位: 数值↔判定词,
                 // 不显示「运行中」拍) —— 判定阈值/逐路条目文案 (静态函数, 不依赖引擎) +
                 // 交替计时器 (存在/5s/Ready 不跑) + RunStateTipText 讲交替与「运行中」兜底。

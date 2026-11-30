@@ -117,6 +117,26 @@ namespace StereoSplitter.Infrastructure
             catch (Exception ex) { NoteWriteError("Clear", ex); }
         }
 
+        /// <summary>
+        /// 找行首方括号标签的外层闭合 ']' 下标 (支持嵌套, 如 "[[0]]" → 4)。
+        /// 用括号深度而非 IndexOf(']'), 否则嵌套标签会在内层 ']' 处被截断。
+        /// 无匹配返回 -1。长度上限 24 由调用方判定。
+        /// </summary>
+        static int CloseOfTag(string s)
+        {
+            int depth = 0;
+            for (int i = 0; i < s.Length && i <= 24; i++)
+            {
+                if (s[i] == '[') depth++;
+                else if (s[i] == ']')
+                {
+                    if (--depth == 0) return i;
+                    if (depth < 0) return -1;
+                }
+            }
+            return -1;
+        }
+
         public static LogLevel Classify(string message)
         {
             if (message == null) return LogLevel.Info;
@@ -126,7 +146,12 @@ namespace StereoSplitter.Infrastructure
             for (int guard = 0; guard < 4; guard++)
             {
                 if (s.Length < 3 || s[0] != '[') break;
-                int close = s.IndexOf(']');
+                // 批181: 用括号深度找**外层**闭合, 不能用 IndexOf(']') 取第一个 ——
+                // provider 的路标记本身带方括号 ("[0]"), Report 再包一层就是 "[[0]]",
+                // IndexOf 会在内层 ']' 处截断得到 tag="[0", 剥完剩 "] [警告] …", 下一轮
+                // 首字符是 ']' 直接 break → 关键告警被判成 INFO (批量刷盘会丢证据)。
+                // 深度匹配跳过内层 "[0]", 正确落到外层 ']', 剥出 " [警告] …" 继续判。
+                int close = CloseOfTag(s);
                 if (close <= 1 || close > 24) break;
                 string tag = s.Substring(1, close - 1).Trim();
                 // F-36: Tag() 生成的是 "WARNING"/"ERROR", 用 OrdinalIgnoreCase 覆盖完整形式
