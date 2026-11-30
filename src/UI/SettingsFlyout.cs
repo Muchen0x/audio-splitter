@@ -34,6 +34,7 @@ namespace StereoSplitter
             public Action<string> Load;                       // 加载 (id)
             public Action Save;                               // 保存当前配置 (弹名称框)
             public Action<string> Delete;                     // 删除 (id, 含确认)
+            public Action<string> Overwrite;                  // 批188: 右键把当前设置覆盖保存到 (id, 含确认)
         }
 
         /// <summary>借来的一个控件 + 它的状态快照 (跟随用户改动刷新, 见 ReturnControls)。</summary>
@@ -201,7 +202,7 @@ namespace StereoSplitter
             configRow = NewRow(MenuRow.IconKind.Config, "配置",
                 () => config != null && config.CurrentName != null ? config.CurrentName() : "",
                 null, true, null,
-                "保存当前输出卡片 / 捕获设备 / 音量 / 增益 / 延迟等设置; 停止分流后可加载或删除已存配置。",
+                "保存当前输出卡片 / 捕获设备 / 音量 / 增益 / 延迟等设置; 停止分流后可加载/删除/右键覆盖保存已存配置。",
                 () => OpenSpecMenu(configRow));
             RefreshConfigEnabled();
             MenuRow rowBuf = null;
@@ -369,7 +370,8 @@ namespace StereoSplitter
             var menu = new SpecMenu(config.Entries(), config.CurrentId != null ? config.CurrentId() : null,
                 rowFont, id => { if (config.Load != null) config.Load(id); },
                 id => { if (config.Delete != null) config.Delete(id); },
-                () => { if (config.Save != null) config.Save(); });
+                () => { if (config.Save != null) config.Save(); },
+                id => { if (config.Overwrite != null) config.Overwrite(id); });
             specMenu = menu;
             AutoClose = false;
             menu.Closed += (s, e) =>
@@ -726,8 +728,8 @@ namespace StereoSplitter
     /// <summary>
     /// 「配置」子菜单: 与 <see cref="ProfileMenu"/> 同一套白底圆角 / 23 设计px 行高 /
     /// 左留白 8 + 蓝条 / 满宽灰垫 / 圆角说明提示, 外观逐项对齐缓冲档位子菜单。
-    /// <para>区别只在内容: 每条配置占一行 —— 点名字加载, 行末右侧对齐一个无框 × 删除;
-    /// 末尾固定「保存当前配置」(只保存不删除)。</para>
+    /// <para>区别只在内容: 每条配置占一行 —— 点名字加载, 右键把当前设置覆盖保存到该项,
+    /// 行末右侧对齐一个无框 × 删除; 末尾固定「保存当前配置」(只保存不删除)。</para>
     /// </summary>
     internal sealed class SpecMenu : ToolStripDropDown
     {
@@ -738,6 +740,8 @@ namespace StereoSplitter
 
         /// <summary>批186: 正在点选项关闭自己 —— 父浮层的 Closed 处理据此只收子菜单、保留浮层。</summary>
         internal bool IsPicking { get; private set; }
+        /// <summary>批188: 右键把当前设置覆盖保存到该项 (id)。</summary>
+        readonly Action<string> overwrite;
 
         /// <summary>一行配置 (或末尾保存项)。</summary>
         internal sealed class SpecItem : ToolStripMenuItem
@@ -780,8 +784,9 @@ namespace StereoSplitter
         }
 
         public SpecMenu(IList<Infrastructure.SpecProfileEntry> entries, string activeId, Font font,
-            Action<string> load, Action<string> delete, Action save)
+            Action<string> load, Action<string> delete, Action save, Action<string> overwrite)
         {
+            this.overwrite = overwrite;
             AutoSize = false;
             AutoClose = true;
             DropShadowEnabled = false;
@@ -810,7 +815,7 @@ namespace StereoSplitter
                 {
                     Infrastructure.SpecProfileEntry e = entries[i];
                     var it = new SpecItem(e.Name, e.Id, e.Id == activeId, false,
-                        "点击加载这份配置; 行末右侧的 × 删除该配置。", font)
+                        "点击加载这份配置; 右键把当前设置覆盖保存到这一项; 行末右侧的 × 删除该配置。", font)
                     {
                         AutoSize = false,
                         Size = new Size(wMax, Dpi.S(ItemHDesign))
@@ -849,6 +854,27 @@ namespace StereoSplitter
 
             if (Items.Count > 0)
                 Size = new Size(wMax, Items.Count * Items[0].Height);
+        }
+
+        /// <summary>
+        /// 批188: 右键配置项 → 把当前设置覆盖保存到该项。用 Control 级 OnMouseDown 而不是
+        /// ToolStripItem.MouseDown —— 后者在 ToolStripDropDown 里对右键不可靠。命中非保存项、
+        /// 且不在行末 × 上时触发覆盖 (右键不删除), 然后只收子菜单、父浮层留着。
+        /// </summary>
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right && overwrite != null)
+            {
+                SpecItem it = GetItemAt(e.Location) as SpecItem;
+                if (it != null && !it.IsSave && !it.CrossHit(Control.MousePosition))
+                {
+                    IsPicking = true;
+                    try { overwrite(it.ConfigId); }
+                    finally { Close(); }
+                    return;   // 右键不交给 base, 免得按左键逻辑选中/关浮层
+                }
+            }
+            base.OnMouseDown(e);
         }
 
         void HookTip(SpecItem it)

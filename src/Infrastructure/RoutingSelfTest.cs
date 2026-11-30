@@ -692,6 +692,19 @@ namespace StereoSplitter
                     && store.SuggestName(snap) != name1);
                 { string werr; Check("写盘", store.Write(out werr)); }
 
+                // 批188 右键覆盖保存语义: Save(name, snap, id) 只换快照, 保留 id/name/Order,
+                // 并把 Active 切到被覆盖项 (与 SaveSpecProfile 保存新配置一致)。
+                var snapCov = new Dictionary<string, string>(snap);
+                snapCov["Gain"] = "333";
+                string covId = store.Save(name1, snapCov, id1);
+                Check("右键覆盖返回同一 id", covId == id1);
+                Check("右键覆盖不增数", store.List().Count == 2);
+                Check("右键覆盖保留 name/Order", store.NameOf(id1) == name1
+                    && store.List()[0].Id == id1 && store.List()[1].Id == id2);
+                Check("右键覆盖切 Active", store.ActiveId == id1);
+                var liveCov = new SettingsStore(livePath);
+                Check("右键覆盖换快照", store.ApplyTo(id1, liveCov) && liveCov.GetStr("Gain") == "333");
+
                 // 重载模拟下次启动: 列表与顺序仍在
                 var reloaded = new SpecProfileStore(profilePath);
                 reloaded.Load();

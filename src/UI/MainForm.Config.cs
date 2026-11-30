@@ -69,7 +69,8 @@ namespace StereoSplitter
                 Entries = () => specStore != null ? specStore.List() : new List<SpecProfileEntry>(),
                 Load = LoadSpecProfile,
                 Save = SaveSpecProfile,
-                Delete = DeleteSpecProfile
+                Delete = DeleteSpecProfile,
+                Overwrite = OverwriteSpecProfile
             };
         }
 
@@ -140,6 +141,46 @@ namespace StereoSplitter
             }
             RefreshSpecFlyout();
             Log("[配置] 已保存「" + name + "」");
+        }
+
+        /// <summary>
+        /// 批188: 右键配置项 → 把当前设置覆盖保存到该项 (不弹名称框, 沿用该项名字与 id)。
+        /// 覆盖不可撤销, 先二次确认; 底层走 specStore.Save(name, snap, id) 的覆盖分支,
+        /// 与原 SaveSpecProfile 同源抓快照, 因此 Active 也会切到被覆盖项 (与保存新配置一致)。
+        /// </summary>
+        void OverwriteSpecProfile(string id)
+        {
+            if (specStore == null || string.IsNullOrEmpty(id)) return;
+            string name = specStore.NameOf(id);
+            if (name == null) return;
+            if (ShowConfigMessageBox(
+                    "确定把当前设置覆盖保存到「" + name + "」？原有内容将被替换，不可撤销。",
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            if (!SyncSettingsDict())
+            {
+                ShowConfigMessageBox("读取当前设置失败，本次未保存配置。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Dictionary<string, string> snap = SpecProfileStore.Capture(settings);
+            if (specStore.Save(name, snap, id) == null)
+            {
+                ShowConfigMessageBox("覆盖保存失败（配置可能已损坏）。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string err;
+            if (!specStore.Write(out err))
+            {
+                Log("[警告] 配置列表写入失败: " + err);
+                ShowConfigMessageBox("配置列表写入失败: " + err, Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            RefreshSpecFlyout();
+            Log("[配置] 已把当前设置覆盖保存到「" + name + "」");
         }
 
         /// <summary>

@@ -469,6 +469,79 @@ namespace StereoSplitter
 
             // 批184: 浮层失焦 / 点主窗口组件收起 —— 走真实 OpenSettings 路径, 不手工构造弹层。
             // 消息过滤器只手工调用 PreFilterMessage: 检查它不吞点击且确实排了 Dismiss。
+            // 批188: 右键配置项 → 覆盖保存到该项。注入假 overwrite 委托, 反射调 OnMouseDown,
+            // 验证命中路由 (普通项触发 / × 区不触发 / 保存项不触发), 不弹模态框。
+            if (args.Length >= 1 && args[0] == "specright188")
+            {
+                var entries188 = new List<StereoSplitter.Infrastructure.SpecProfileEntry>
+                {
+                    new StereoSplitter.Infrastructure.SpecProfileEntry("idA", "配置甲"),
+                    new StereoSplitter.Infrastructure.SpecProfileEntry("idB", "配置乙")
+                };
+                Action<string> noop188 = id => { };
+                // 每项测试新建菜单: OnMouseDown 触发后会 Close(), 复用同一实例会让后续命中判断失真。
+                Func<int, bool, string> hit188 = (idx, onCross) =>
+                {
+                    string gotId = null;
+                    int hits = 0;
+                    Action<string> fake = id => { hits++; gotId = id; };
+                    using (var menu188 = new SpecMenu(entries188, "idA",
+                        new Font("Microsoft YaHei UI", 9F), noop188, noop188, () => { }, fake))
+                    {
+                        menu188.AutoClose = false;
+                        menu188.Show(new Point(200, 200));
+                        for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                        ToolStripItem item = idx < menu188.Items.Count ? menu188.Items[idx] : null;
+                        if (item == null) return "<noitem>";
+                        Point itemCenter = new Point(item.Bounds.Left + item.Bounds.Width / 2,
+                            item.Bounds.Top + item.Bounds.Height / 2);
+                        if (onCross)
+                        {
+                            MethodInfo crossMi = item.GetType().GetMethod("CrossRect",
+                                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            Rectangle cr = crossMi == null ? Rectangle.Empty : (Rectangle)crossMi.Invoke(item, null);
+                            itemCenter = new Point(cr.Left + cr.Width / 2, cr.Top + cr.Height / 2);
+                        }
+                        Cursor.Position = menu188.PointToScreen(itemCenter);
+                        MethodInfo md188 = menu188.GetType().GetMethod("OnMouseDown",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        var args188 = new MouseEventArgs(MouseButtons.Right, 1, itemCenter.X, itemCenter.Y, 0);
+                        md188.Invoke(menu188, new object[] { args188 });
+                        for (int i = 0; i < 3; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                    }
+                    return hits + ":" + (gotId ?? "<null>");
+                };
+
+                // (a) 右键普通配置行 → overwrite(idA)
+                string normal188 = hit188(0, false);
+                // (b) 右键 × 区 → 不触发 (右键不删除)
+                string cross188 = hit188(0, true);
+                // (c) 右键「保存当前配置」→ 不触发 (idx 2 = 末尾保存项)
+                string save188 = hit188(2, false);
+                bool normalOk = normal188 == "1:idA";
+                bool crossOk = cross188 == "0:<null>";
+                bool saveOk = save188 == "0:<null>";
+
+                Console.Out.WriteLine("RIGHT188 route normal=" + normal188 + " cross=" + cross188
+                    + " save=" + save188 + " verdict=" + (normalOk && crossOk && saveOk ? "OK" : "FAIL<<<"));
+
+                // (d) 接线守卫: MainForm 把 OverwriteSpecProfile 挂进 callbacks, 且用 Save(name,snap,id) 覆盖
+                string repo188 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ui188 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo188, "src", "UI", "MainForm.Config.cs"));
+                string fly188 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo188, "src", "UI", "SettingsFlyout.cs"));
+                bool wired188 = ui188.Contains("Overwrite = OverwriteSpecProfile")
+                    && ui188.Contains("void OverwriteSpecProfile(string id)")
+                    && ui188.Contains("specStore.Save(name, snap, id)")
+                    && fly188.Contains("protected override void OnMouseDown(MouseEventArgs e)")
+                    && fly188.Contains("e.Button == MouseButtons.Right")
+                    && fly188.Contains("overwrite(it.ConfigId)");
+                Console.Out.WriteLine("RIGHT188 wire=" + wired188
+                    + " verdict=" + (wired188 ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             if (args.Length >= 1 && args[0] == "subpickdiag")
             {
                 string dpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
