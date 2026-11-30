@@ -30,12 +30,15 @@ namespace StereoSplitter
         {
             Rectangle anchor = Bounds.IsEmpty ? Screen.PrimaryScreen.WorkingArea : Bounds;
             Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
-            // 批186: 配置浮层选完子菜单项后要留着 (用户要求), 弹框期间临时移出屏幕防遮挡
+            // 批186/192: 配置浮层选完子菜单项后要留着 (用户要求), 弹框期间原位可见,
+            // 由弹框自己置顶 (见 anchorForm.TopMost / SpecConfirmDialog.TopMost)
             bool suspended = settingsFlyout != null && !settingsFlyout.IsDisposed;
             if (suspended) settingsFlyout.SuspendForModal();
             using (var anchorForm = new Form())
             {
                 anchorForm.StartPosition = FormStartPosition.Manual;
+                // 批192: 浮层原位可见, 1px 锚点窗置顶把 MessageBox 顶到浮层上面。
+                anchorForm.TopMost = true;
                 anchorForm.FormBorderStyle = FormBorderStyle.None;
                 anchorForm.ShowInTaskbar = false;
                 anchorForm.Size = new Size(1, 1);
@@ -56,7 +59,7 @@ namespace StereoSplitter
         /// <summary>
         /// 批189: 右键覆盖保存的二次确认改用与「保存当前配置」同一套自绘弹窗 (见 SpecConfirmDialog),
         /// 位置按主窗口 Bounds 居中 —— 原生 MessageBox 加 1px 锚点窗在浮层未收时看着偏在左上。
-        /// 浮层按批186约定临时移出屏幕, 关框后恢复, 不因弹框收起父浮层。
+        /// 浮层按批186/192约定原位可见 (弹框自己置顶), 不因弹框收起父浮层。
         /// </summary>
         DialogResult ShowConfigConfirm(string message, string hint, string caption)
         {

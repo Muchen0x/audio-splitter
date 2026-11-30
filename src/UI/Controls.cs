@@ -625,6 +625,13 @@ namespace StereoSplitter
             Control hit = Control.FromChildHandle(m.HWnd);
             for (Control c = hit; c != null; c = c.Parent)
                 if (c is ToolStripDropDown || c is RoundedTipForm) return false;
+            // 批192: 配置弹框 (确认/命名/MessageBox) 是浮层动作的延续 —— 点「是/否」
+            // 不该把父浮层顺手收掉 (用户要求选完子菜单项后浮层还在继续操作)。
+            for (Control c = hit; c != null; c = c.Parent)
+            {
+                Form dlg = c as Form;
+                if (dlg != null && dlg != owner && dlg.Modal) return false;
+            }
 
             SettingsFlyout snapshot = f;   // 捕获点击前那个实例, 避免误关随后新开的弹层
             try { owner.BeginInvoke((Action)(() => owner.DismissFlyouts(snapshot))); }

@@ -49,6 +49,9 @@ namespace StereoSplitter
             parentBounds = parent;
             Text = string.IsNullOrEmpty(caption) ? "保存当前配置" : caption;
             StartPosition = FormStartPosition.Manual;
+            // 批192: 「更多」浮层是顶层 ToolStripDropDown, 普通模态框会被它盖住;
+            // 弹框自己置顶, 浮层就不用移出屏幕了 (用户要求原位可见)。
+            TopMost = true;
             FormBorderStyle = FormBorderStyle.None;
             MinimizeBox = MaximizeBox = false;
             ShowInTaskbar = false;

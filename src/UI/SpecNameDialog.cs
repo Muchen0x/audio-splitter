@@ -32,6 +32,8 @@ namespace StereoSplitter
             // 批169: CenterParent 在本项目里会退化成屏幕居中(见 LatencyCalibrationForm 批151),
             // 且弹层未收时会被浮窗盖住 —— 改 Manual + Load 里按主窗口 Bounds 自己算中心。
             StartPosition = FormStartPosition.Manual;
+            // 批192: 顶层浮层原位可见, 弹框自己置顶盖住它 (不用移走浮层)。
+            TopMost = true;
             FormBorderStyle = FormBorderStyle.None;
             MinimizeBox = MaximizeBox = false;
             ShowInTaskbar = false;

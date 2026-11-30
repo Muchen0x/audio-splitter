@@ -17,6 +17,13 @@ namespace StereoSplitter
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
 
+        // 批192: 判定模态框与浮层谁压在谁上面 (命中测试重叠区的最顶层窗口)
+        [System.Runtime.InteropServices.StructLayout(
+            System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct FpPoint192 { public int X; public int Y; }
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(FpPoint192 p);
+
 
         static void Main(string[] args)
         {
@@ -42,11 +49,10 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            // 批191: 右键覆盖保存时「更多」浮层飘到屏幕左上角。根因是给**可见**的
-            // ToolStripDropDown 赋负 Location 被 WinForms 钳到 (0,0), 批186 的
-            // SuspendForModal 没能把浮层移出屏幕。这里走真实 OpenSettings 路径,
-            // 断言移出/移回全程浮层不关闭、借来的控件不归还。
-            if (args.Length >= 1 && args[0] == "flypos191")
+            // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
+            // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
+            // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。
+            if (args.Length >= 1 && args[0] == "flypos192")
             {
                 string fpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
                     "audio-splitter-fp-" + Guid.NewGuid().ToString("N"));
@@ -60,6 +66,10 @@ namespace StereoSplitter
                 mfFp.StartPosition = FormStartPosition.Manual;
                 mfFp.Location = new Point(360, 160);
                 mfFp.Show(); mfFp.Activate();
+                // 注入前台 PID: 探针里弹窗切焦点会触发 MainForm_Deactivate, 不注入就会
+                // 当成切到别的进程把浮层收掉 (真实程序里 ForegroundWindowPid 有实现)。
+                SetField(mfFp, "ForegroundWindowPid",
+                    (Func<uint>)(() => (uint)System.Diagnostics.Process.GetCurrentProcess().Id));
                 for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                 mfFp.GetType().GetMethod("OpenSettings", BindingFlags.Instance | BindingFlags.NonPublic)
                     .Invoke(mfFp, null);
@@ -73,19 +83,41 @@ namespace StereoSplitter
                 if (flyFp != null) flyFp.SuspendForModal();
                 for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                 Point suspendFp = flyFp != null ? flyFp.Location : Point.Empty;
-                bool offscreenFp = suspendFp.X < -10000 && suspendFp.Y < -10000;
-                bool keptFp = flyFp != null && flyFp.Visible && !flyFp.IsDisposed
-                    && Field(mfFp, "settingsFlyout") == flyFp && flyFp.Controls.Count > 0;
+                bool stayedFp = suspendFp == openFp && flyFp != null && flyFp.Visible
+                    && !flyFp.IsDisposed && Field(mfFp, "settingsFlyout") == flyFp
+                    && flyFp.Controls.Count > 0;
 
-                // 模态框夺焦点时浮层仍须停在外面 (以前被钳到 0,0 就露在左上角)
+                // 模态框盖住浮层的重叠区: 命中测试最顶层必须是对话框, 不是浮层
+                bool dlgOnTopFp = false;
                 using (var dlgFp = new Form())
                 {
                     dlgFp.StartPosition = FormStartPosition.Manual;
-                    dlgFp.Location = new Point(500, 300);
+                    dlgFp.Location = new Point(openFp.X + 20, openFp.Y + 20);
+                    dlgFp.Size = new Size(120, 80);
+                    dlgFp.TopMost = true;
                     dlgFp.Show(mfFp); dlgFp.Activate();
                     for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                    FpPoint192 hitPt = new FpPoint192
+                    {
+                        X = openFp.X + 80, Y = openFp.Y + 60
+                    };
+                    IntPtr hwndFp = WindowFromPoint(hitPt);
+                    dlgOnTopFp = hwndFp == dlgFp.Handle;
+                    FpPoint192 freePt = new FpPoint192
+                    {
+                        X = openFp.X + 180, Y = openFp.Y + 150
+                    };
+                    IntPtr freeHwndFp = WindowFromPoint(freePt);
+                    Control freeCtlFp = Control.FromHandle(freeHwndFp);
+                    Control topFp = freeCtlFp;
+                    while (topFp != null && topFp.Parent != null) topFp = topFp.Parent;
+                    bool flyStillVisibleFp = topFp == flyFp;
+                    Console.Out.WriteLine("FLYPOS192 hit=" + hwndFp + " free=" + freeHwndFp
+                        + " top=" + (topFp != null ? topFp.GetType().Name : "null")
+                        + " dlg=" + dlgFp.Handle + " fly=" + flyFp.Handle
+                        + " flyVisible=" + flyStillVisibleFp);
+                    dlgOnTopFp = dlgOnTopFp && flyStillVisibleFp;
                 }
-                bool stillOffFp = flyFp != null && flyFp.Location.X < -10000 && flyFp.Visible;
 
                 if (flyFp != null) flyFp.RestoreFromModal();
                 for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
@@ -93,19 +125,33 @@ namespace StereoSplitter
                 bool restoredFp = backFp == openFp && flyFp != null && flyFp.Visible
                     && !flyFp.IsDisposed && Field(mfFp, "settingsFlyout") == flyFp
                     && flyFp.Controls.Count > 0;
-                Console.Out.WriteLine("FLYPOS191 open=" + openFp + " suspend=" + suspendFp
-                    + " back=" + backFp + " opened=" + openedFp + " offscreen=" + offscreenFp
-                    + " kept=" + keptFp + " stillOff=" + stillOffFp + " restored=" + restoredFp
-                    + " verdict=" + (openedFp && offscreenFp && keptFp && stillOffFp && restoredFp
+                Console.Out.WriteLine("FLYPOS192 open=" + openFp + " suspend=" + suspendFp
+                    + " back=" + backFp + " opened=" + openedFp + " stayed=" + stayedFp
+                    + " dlgOnTop=" + dlgOnTopFp + " restored=" + restoredFp
+                    + " verdict=" + (openedFp && stayedFp && dlgOnTopFp && restoredFp
                         ? "OK" : "FAIL<<<"));
 
                 string repoFp = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
                 string flySrcFp = System.IO.File.ReadAllText(System.IO.Path.Combine(
                     repoFp, "src", "UI", "SettingsFlyout.cs"));
-                bool setWinPosFp = flySrcFp.Contains("SetWindowPos(hwnd, IntPtr.Zero, p.X, p.Y")
-                    && !flySrcFp.Contains("Location = new Point(-30000, -30000)");
-                Console.Out.WriteLine("FLYPOS191 wire=" + setWinPosFp
-                    + " verdict=" + (setWinPosFp ? "OK" : "FAIL<<<"));
+                string uiDir192 = System.IO.Path.Combine(repoFp, "src", "UI");
+                string confirmSrcFp = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(uiDir192, "SpecConfirmDialog.cs"));
+                string nameSrcFp = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(uiDir192, "SpecNameDialog.cs"));
+                string cfgSrcFp = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(uiDir192, "MainForm.Config.cs"));
+                string ctlSrcFp = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(uiDir192, "Controls.cs"));
+                bool zFp = confirmSrcFp.Contains("TopMost = true")
+                    && nameSrcFp.Contains("TopMost = true")
+                    && cfgSrcFp.Contains("anchorForm.TopMost = true")
+                    && ctlSrcFp.Contains("dlg != owner && dlg.Modal")
+                    && !flySrcFp.Contains("Location = new Point(-30000, -30000)")
+                    && !flySrcFp.Contains("ModalZFlags")
+                    && !flySrcFp.Contains("HwndBottom");
+                Console.Out.WriteLine("FLYPOS192 wire=" + zFp
+                    + " verdict=" + (zFp ? "OK" : "FAIL<<<"));
 
                 if (flyFp != null) flyFp.Dismiss();
                 mfFp.Close();
