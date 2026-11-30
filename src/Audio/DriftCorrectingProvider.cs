@@ -480,6 +480,7 @@ namespace StereoSplitter
         /// 批182: 低水位告警只说"偏低"不够 —— 用户实证 23ms/目标80ms 仍不知道该怎么办。
         /// 按目标 ms 反推当前档位 (标准100/低80/极低65/超低·极限60, 见 AudioEngine.DriftTargetMs),
         /// 给出**下一步具体动作**: 非标准档先调高档位给缓冲留余量, 已是标准档则查设备链路。
+        /// 批183: 共享组削峰被拒(组级水位失衡)同属设备消费慢, 也复用这份文案, 保持口径一致。
         /// 文案集中在静态函数里, selftest / 探针可直接断言, 不用打开音频端点。
         /// </summary>
         internal static string LowWaterAdvice(int targetMs)

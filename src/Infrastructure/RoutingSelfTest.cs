@@ -1319,14 +1319,14 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 批182: 用户实证 "23ms / 目标 80ms (低于 30%)" 只报现象不给办法。低水位告警必须自带
-        /// **分档改善建议**: 非标准档调高缓冲 (标准 100ms 为最稳), 已是标准档查设备链路;
-        /// 同时钉死"偶发可忽略"避免用户为启动瞬间的一条日志折腾设备。
+        /// 批182/183: 用户实证 "23ms / 目标 80ms (低于 30%)" 与 "共享组水位失衡" 都只报现象
+        /// 不给办法。两类告警必须自带同一份**分档改善建议**: 非标准档调高缓冲 (标准 100ms
+        /// 为最稳), 已是标准档查设备链路; 同时钉死"偶发可忽略"避免用户为启动瞬时的日志折腾设备。
         /// 建议文案集中在 provider 静态函数, 不打开音频端点即可断言。
         /// </summary>
         static void CaseLowWaterAdvice()
         {
-            Begin("批182 低水位告警改善建议: 分档文案 + 分级不变");
+            Begin("批182/183 消费慢告警改善建议: 分档文案 + 分级不变");
             string m80 = DriftCorrectingProvider.LowWaterMessage(23, 80);
             Check("80ms 档保留数值/目标/风险说明",
                 m80.Contains("调节水位 23ms / 目标 80ms") && m80.Contains("低于 30%") && m80.Contains("欠载断音"));
@@ -1343,6 +1343,17 @@ namespace StereoSplitter
             Check("告警分级仍 Warning (写盘/染色不受建议影响)",
                 SessionLog.Classify(m80) == LogLevel.Warning &&
                 LogTextBox.KindFor(m80) == LogTextBox.LogKind.Warning);
+
+            // 批183: 共享组削峰被拒与低水位同根因, 告警末尾必须复用同一份建议。
+            string g80 = ClockGroup.GroupImbalanceMessage(80);
+            Check("共享组失衡保留现象描述", g80.Contains("共享组水位失衡")
+                && g80.Contains("其它成员余量不足") && g80.Contains("消费速率可能持续低于捕获速率"));
+            Check("共享组失衡给出同样的分档建议", g80.Contains("改善建议")
+                && g80.Contains("从「低」调高到「标准 100ms」") && g80.Contains("偶发一次可忽略"));
+            string g100 = ClockGroup.GroupImbalanceMessage(100);
+            Check("共享组 100ms 档改查链路", g100.Contains("已是最稳的「标准 100ms」档"));
+            Check("共享组失衡分级仍 Warning", SessionLog.Classify(g80) == LogLevel.Warning &&
+                LogTextBox.KindFor(g80) == LogTextBox.LogKind.Warning);
         }
 
         /// <summary>

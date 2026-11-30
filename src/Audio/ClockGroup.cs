@@ -308,8 +308,7 @@ namespace StereoSplitter
                         trimBlockedStart = now;
                     trimBlockedLast = now;
                     if (WarnAllowed(ref lastTrimBlockedWarnTick))
-                        Report("[警告] 共享组水位失衡: 有成员缓冲堆积需要削峰, 但其它成员余量不足无法同步丢弃 —— "
-                            + "该设备消费速率可能持续低于捕获速率");
+                        Report(GroupImbalanceMessage(MsOf(targetSamples)));
                     return 0;
                 }
                 trimBlockedStart = 0; trimBlockedLast = 0;   // 成功削峰即清除阻塞记录
@@ -346,6 +345,18 @@ namespace StereoSplitter
                 // "从未阻塞" 与 "刚开始阻塞" (看门狗据此判断信号是否激活)。
                 return span < 0 ? 0 : (span == 0 ? 1 : span);
             }
+        }
+
+        /// <summary>
+        /// 批183: 组级削峰被拒的告警与"缓冲水位偏低"是同一个根因(设备消费速率跟不上捕获速率),
+        /// 必须给出同样的可操作建议。复用 DriftCorrectingProvider 的分档文案, 避免两处口径漂移。
+        /// 前缀 "[警告] 共享组水位失衡:" 不变, 不影响分级与去重。
+        /// </summary>
+        internal static string GroupImbalanceMessage(int targetMs)
+        {
+            return "[警告] 共享组水位失衡: 有成员缓冲堆积需要削峰, 但其它成员余量不足无法同步丢弃 —— "
+                + "该设备消费速率可能持续低于捕获速率；改善建议：" + DriftCorrectingProvider.LowWaterAdvice(targetMs)
+                + "；偶发一次可忽略，反复出现或伴随欠载再处理";
         }
 
         void Report(string msg) { try { if (log != null) log(msg); } catch { } }

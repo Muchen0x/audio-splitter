@@ -5856,6 +5856,26 @@ namespace StereoSplitter
                     + " nestedCat=" + lowCatOk + " verdict="
                     + ((lowAdvice80 && lowAdvice100 && lowCatOk) ? "OK" : "FAIL<<<"));
 
+                // (b2d) GRPIMB 批183: 共享组削峰被拒 ("水位失衡") 与低水位同根因, 必须带同款建议。
+                // 除了断言文案/分级, 还做源码守卫钉住 TrimGroup 的拒绝分支确实调用新函数,
+                // 免得只改了 helper 而实际告警仍走旧字符串。
+                string grpMsg80 = ClockGroup.GroupImbalanceMessage(80);
+                string grpMsg100 = ClockGroup.GroupImbalanceMessage(100);
+                bool grpAdvice = grpMsg80.Contains("共享组水位失衡") && grpMsg80.Contains("改善建议")
+                    && grpMsg80.Contains("从「低」调高到「标准 100ms」") && grpMsg80.Contains("偶发一次可忽略")
+                    && grpMsg100.Contains("已是最稳的「标准 100ms」档");
+                bool grpCat = Infrastructure.SessionLog.Classify(grpMsg80) == Infrastructure.LogLevel.Warning
+                    && LogTextBox.KindFor(grpMsg80) == LogTextBox.LogKind.Warning;
+                string grpSrcPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "src", "Audio", "ClockGroup.cs"));
+                string grpSrc = System.IO.File.Exists(grpSrcPath)
+                    ? System.IO.File.ReadAllText(grpSrcPath).Replace("\r\n", "\n") : "";
+                bool grpWired = !System.IO.File.Exists(grpSrcPath)
+                    || grpSrc.Contains("Report(GroupImbalanceMessage(MsOf(targetSamples)));");
+                Console.Out.WriteLine("GRPIMB advice=" + grpAdvice + " cat=" + grpCat
+                    + " wired=" + grpWired + " verdict="
+                    + ((grpAdvice && grpCat && grpWired) ? "OK" : "FAIL<<<"));
+
                 // (b3) RUNWATER 批156g/156j: 规格行状态字两拍交替 (有水位: 数值↔判定词,
                 // 不显示「运行中」拍) —— 判定阈值/逐路条目文案 (静态函数, 不依赖引擎) +
                 // 交替计时器 (存在/5s/Ready 不跑) + RunStateTipText 讲交替与「运行中」兜底。
