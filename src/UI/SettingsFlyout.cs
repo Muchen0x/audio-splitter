@@ -348,9 +348,14 @@ namespace StereoSplitter
             });
             profileMenu = menu;
             AutoClose = false;
+            // 批194: 子菜单期间禁掉父浮层的悬停气泡。原生 tooltips_class32 窗口不带
+            // WS_EX_TRANSPARENT, 会盖在子菜单上把鼠标点击接走 (实测点档位行选中失败、
+            // 子菜单反被 AutoClose 关掉)。关子菜单时恢复。
+            tips.Active = false;
             menu.Closed += (s, e) =>
             {
                 AutoClose = true;
+                tips.Active = true;
                 // 批186: 点选项关闭自己时鼠标落在**子菜单内**(子菜单锚在父浮层右侧, 不在父层 bounds
                 // 里), 不能把父层一起关 —— 用户要求选完只收子菜单、浮层留着继续操作。
                 if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
@@ -364,7 +369,8 @@ namespace StereoSplitter
             // 批193: 子菜单锚在**父浮层右缘之外** (级联菜单观感), 不再压在父层上 ——
             // 两个 ToolStripDropDown 都是 TOPMOST, 弹框关闭时 Windows 重排顶层窗口,
             // 谁在上面是偶发的; 物理上不重叠就彻底不会被父层盖住左缘。
-            Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
+            // 批194: 上缘与触发行上缘对齐 (用户指定), 不再比设置项低 30 设计px。
+            Point anchor = row.PointToScreen(Point.Empty);
             anchor.X = Right + Dpi.S(4);
             Rectangle wa = Screen.FromControl(row).WorkingArea;
             if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
@@ -402,9 +408,11 @@ namespace StereoSplitter
                 id => { if (config.Overwrite != null) config.Overwrite(id); });
             specMenu = menu;
             AutoClose = false;
+            tips.Active = false;   // 批194: 同上, 配置子菜单期间不让父浮层气泡抢鼠标
             menu.Closed += (s, e) =>
             {
                 AutoClose = true;
+                tips.Active = true;
                 RefreshConfigValue();
                 // 批186: 同上 —— 点选项(在子菜单内)只收子菜单, 父浮层留着
                 if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
@@ -413,7 +421,7 @@ namespace StereoSplitter
                 if (Visible) Close();
             };
 
-            Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
+            Point anchor = row.PointToScreen(Point.Empty);   // 批194: 上缘与设置行对齐
             anchor.X = Right + Dpi.S(4);   // 批193: 贴父浮层右缘外侧, 不重叠
             Rectangle wa = Screen.FromControl(row).WorkingArea;
             if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;

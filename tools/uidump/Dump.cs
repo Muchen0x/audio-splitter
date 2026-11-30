@@ -161,6 +161,159 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批194: 子菜单上缘与设置行对齐 + 悬停提示气泡不得挡住子菜单鼠标。
+            if (args.Length >= 1 && args[0] == "flyalign194")
+            {
+                string aDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fa-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(aDir);
+                Type apA = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setA = (fn, v) =>
+                    apA.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setA("dataDir", aDir); setA("portable", true);
+                setA("resolved", true); setA("resolveNote", null);
+                var mfA = new MainForm();
+                mfA.StartPosition = FormStartPosition.Manual;
+                mfA.Location = new Point(60, 80);
+                mfA.Show(); mfA.Activate();
+                SetField(mfA, "ForegroundWindowPid",
+                    (Func<uint>)(() => (uint)System.Diagnostics.Process.GetCurrentProcess().Id));
+                Action<int> pumpA = cnt => { for (int i = 0; i < cnt; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); } };
+                Action<Point> clickPtA = pt =>
+                {
+                    Cursor.Position = pt;
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpA(8);
+                };
+                pumpA(12);
+                // 真实鼠标点齿轮偶发被 AutoClose 时间闸挡掉 (探针稳定性), 走反射打开,
+                // 与 flypos192 同法 —— 本探针验的是浮层行为, 不是齿轮按钮本身。
+                mfA.GetType().GetMethod("OpenSettings", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(mfA, null);
+                pumpA(8);
+                SettingsFlyout flyA = Field(mfA, "settingsFlyout") as SettingsFlyout;
+                Control contentA = flyA != null ? Field(flyA, "content") as Control : null;
+                Control rowA = null, cfgRowA = null;
+                if (contentA != null)
+                    foreach (Control rc in contentA.Controls)
+                    {
+                        if (rc is MenuRow && rc.Text == "缓冲档位") rowA = rc;
+                        if (rc is MenuRow && rc.Text == "配置") cfgRowA = rc;
+                    }
+                // 浮层可能被 Deactivate 时序关掉 (借来的行随之释放): 每步前重建一次
+                Action ensureA = () =>
+                {
+                    flyA = Field(mfA, "settingsFlyout") as SettingsFlyout;
+                    if (flyA == null || flyA.IsDisposed || !flyA.Visible)
+                    {
+                        pumpA(10);   // 等过 AutoClose 250ms 闸
+                        mfA.GetType().GetMethod("OpenSettings", BindingFlags.Instance | BindingFlags.NonPublic)
+                            .Invoke(mfA, null);
+                        pumpA(8);
+                        flyA = Field(mfA, "settingsFlyout") as SettingsFlyout;
+                    }
+                    contentA = flyA != null ? Field(flyA, "content") as Control : null;
+                    rowA = null; cfgRowA = null;
+                    if (contentA != null)
+                        foreach (Control rc in contentA.Controls)
+                        {
+                            if (rc is MenuRow && rc.Text == "缓冲档位") rowA = rc;
+                            if (rc is MenuRow && rc.Text == "配置") cfgRowA = rc;
+                        }
+                };
+
+                // 配置子菜单对齐先测 (打开 profile 会 Dispose 它, 顺序不能反)
+                ensureA();
+                Console.Out.WriteLine("FLYALIGN194 open=" + (flyA != null && flyA.Visible)
+                    + " row=" + (rowA != null ? rowA.PointToScreen(Point.Empty).Y.ToString() : "null"));
+                typeof(SettingsFlyout).GetMethod("OpenSpecMenu",
+                    BindingFlags.Instance | BindingFlags.NonPublic).Invoke(flyA, new object[] { cfgRowA });
+                pumpA(6);
+                var specA = Field(flyA, "specMenu") as ToolStripDropDown;
+                int cfgTopA = cfgRowA.PointToScreen(Point.Empty).Y;
+                bool specAlignedA = specA != null && Math.Abs(specA.Top - cfgTopA) <= 1;
+                Console.Out.WriteLine("FLYALIGN194 spec rowTop=" + cfgTopA
+                    + " subTop=" + (specA != null ? specA.Top.ToString() : "null")
+                    + " verdict=" + (specAlignedA ? "OK" : "FAIL<<<"));
+
+                // 真实点行开子菜单偶发被 AutoClose 时间闸挡掉, 用反射直调稳定打开
+                // (下面点档位那一下仍是真鼠标, 才是本探针要验的穿透点)
+                typeof(SettingsFlyout).GetMethod("OpenProfileMenu",
+                    BindingFlags.Instance | BindingFlags.NonPublic).Invoke(flyA, new object[] { rowA });
+                pumpA(6);
+                var subA = Field(flyA, "profileMenu") as ToolStripDropDown;
+                int rowTopA = rowA.PointToScreen(Point.Empty).Y;
+                int subTopA = subA != null ? subA.Top : -1;
+                bool alignedA = Math.Abs(subTopA - rowTopA) <= 1;
+                Console.Out.WriteLine("FLYALIGN194 align rowTop=" + rowTopA + " subTop=" + subTopA
+                    + " verdict=" + (alignedA ? "OK" : "FAIL<<<"));
+
+                // 悬停父浮层另一行 → 原生提示气泡弹出; 子菜单开着时绝不能盖住子菜单
+                ensureA();
+                Control driftA = null;
+                if (contentA != null)
+                    foreach (Control rc in contentA.Controls)
+                        if (rc is MenuRow && rc.Text == "自动时钟校正") driftA = rc;
+                Cursor.Position = driftA.PointToScreen(new Point(100, 14));
+                for (int i = 0; i < 30; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                object tipsA = Field(flyA, "tips");
+                MethodInfo tipHwndA = typeof(RoundedToolTip).GetMethod("TipWindowHandle",
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                IntPtr tipHwndValA = tipHwndA != null
+                    ? (IntPtr)tipHwndA.Invoke(null, new object[] { tipsA }) : IntPtr.Zero;
+                bool tipOnA = IsWindowVisible194(tipHwndValA);
+                bool noTipA = !tipOnA;
+                Console.Out.WriteLine("FLYALIGN194 tip hwnd=" + tipHwndValA + " visible=" + tipOnA
+                    + " verdict=" + (noTipA ? "OK" : "FAIL<<<"));
+
+                // 点在子菜单行上: 必须选中该档 (气泡不得抢走鼠标)。
+                // 时间闸偶发没选中时重开子菜单再点 —— 最多 3 次, 只算最终那次。
+                RoundedCombo cmbA = Field(flyA, "cmbBuf") as RoundedCombo;
+                int beforeA = cmbA.SelectedIndex;
+                bool pickedA = false;
+                string hitNameA = "null";
+                for (int tryA = 0; tryA < 3 && !pickedA; tryA++)
+                {
+                    subA = Field(flyA, "profileMenu") as ToolStripDropDown;
+                    if (subA == null || !subA.Visible || subA.IsDisposed)
+                    {
+                        typeof(SettingsFlyout).GetMethod("OpenProfileMenu",
+                            BindingFlags.Instance | BindingFlags.NonPublic).Invoke(flyA, new object[] { rowA });
+                        pumpA(6);
+                        subA = Field(flyA, "profileMenu") as ToolStripDropDown;
+                    }
+                    if (subA == null || subA.Items.Count < 2) break;
+                    Rectangle srA = subA.RectangleToScreen(subA.Items[1].Bounds);
+                    Point subPtA = new Point(srA.Left + srA.Width / 2, srA.Top + srA.Height / 2);
+                    IntPtr hitA = WindowFromPoint(new FpPoint192 { X = subPtA.X, Y = subPtA.Y });
+                    Control topA = Control.FromHandle(hitA);
+                    while (topA != null && topA.Parent != null) topA = topA.Parent;
+                    hitNameA = topA != null ? topA.GetType().Name : "null";
+                    clickPtA(subPtA);
+                    pickedA = cmbA.SelectedIndex == 1 && !subA.Visible;
+                }
+                Console.Out.WriteLine("FLYALIGN194 pick before=" + beforeA
+                    + " after=" + cmbA.SelectedIndex + " hit=" + hitNameA
+                    + " verdict=" + (pickedA ? "OK" : "FAIL<<<"));
+
+                // 源码守卫: 锚点用行上缘 + 子菜单期间关掉父浮层气泡
+                string repoA = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string srcA = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoA, "src", "UI", "SettingsFlyout.cs"));
+                bool wireA = srcA.Contains("Point anchor = row.PointToScreen(Point.Empty);")
+                    && !srcA.Contains("new Point(row.Width - Dpi.S(26), Dpi.S(30))")
+                    && srcA.Contains("tips.Active = false;")
+                    && srcA.Contains("tips.Active = true;");
+                Console.Out.WriteLine("FLYALIGN194 wire=" + wireA
+                    + " verdict=" + (wireA ? "OK" : "FAIL<<<"));
+
+                if (flyA != null) flyA.Dismiss();
+                mfA.Close();
+                try { System.IO.Directory.Delete(aDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
             if (args.Length >= 1 && args[0] == "flyz193")
             {
@@ -8737,5 +8890,8 @@ namespace StereoSplitter
             object v = Field(btn, "spinAngle");
             return v == null ? -1 : (int)Math.Round(Convert.ToSingle(v));
         }
+
+        static bool IsWindowVisible194(IntPtr h) { try { return h != IntPtr.Zero && IsWindowVisible(h); } catch { return false; } }
+
     }
 }
