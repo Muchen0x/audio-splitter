@@ -115,6 +115,27 @@ namespace StereoSplitter
             if (Visible) Close();
         }
 
+        /// <summary>
+        /// 批186: 弹模态框(命名/删除确认/失败提示)时把浮层临时移出屏幕, 避免顶层 ToolStripDropDown
+        /// 盖在模态框上; 弹完 <see cref="RestoreFromModal"/> 移回原位。**不 Close** —— 控件归属、
+        /// 当前值、借来的主窗体控件都保持原样, 用户选完子菜单项后浮层还在。
+        /// </summary>
+        Point modalSavedLocation;
+        bool modalHidden;
+        internal void SuspendForModal()
+        {
+            if (IsDisposed || modalHidden) return;
+            modalSavedLocation = Location;
+            modalHidden = true;
+            try { Location = new Point(-30000, -30000); } catch { }
+        }
+        internal void RestoreFromModal()
+        {
+            if (!modalHidden || IsDisposed) return;
+            modalHidden = false;
+            try { Location = modalSavedLocation; } catch { }
+        }
+
         /// <summary>屏幕点是否落在本弹层 / 任一子菜单 (含条目说明气泡) 内 —— 「点外部」判定。</summary>
         internal bool ContainsScreenPoint(Point p)
         {
@@ -305,8 +326,9 @@ namespace StereoSplitter
             menu.Closed += (s, e) =>
             {
                 AutoClose = true;
-                bool picked = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
-                if (picked) return;
+                // 批186: 点选项关闭自己时鼠标落在**子菜单内**(子菜单锚在父浮层右侧, 不在父层 bounds
+                // 里), 不能把父层一起关 —— 用户要求选完只收子菜单、浮层留着继续操作。
+                if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
                 // 非点选收起: 看这次鼠标落点 —— 在本弹层上 → 只收子菜单 (父层留着,
                 // 紧跟的行点击由上面的短闸拦住不再重开); 在弹层外面 → 父层一起收。
                 Point mp = Control.MousePosition;
@@ -340,25 +362,22 @@ namespace StereoSplitter
             if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
             if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
 
-            // 批169: 三个动作都会弹模态框(名称/删除确认/失败提示)。浮层与子菜单是顶层
-            // ToolStripDropDown, 不先收掉就会盖在模态框上面 —— 与"打开校准窗先收弹层"同处理。
-            Action dismiss = () =>
-            {
-                if (specMenu != null && !specMenu.IsDisposed) { try { specMenu.Close(); } catch { } }
-                if (!IsDisposed && Visible) Close();
-            };
+            // 批186: 点选项只收**子菜单**, 父浮层留着 (用户要求连续操作)。子菜单的 Click 先
+            // Close() 自己 → Closed 的 CloseReason=ItemClicked → 下面的分支直接 return, 不碰父层。
+            // 三个动作若弹模态框(命名/删除确认/失败提示), 由 MainForm 在弹框处临时把浮层移出
+            // 屏幕 (SuspendForModal/RestoreFromModal) 防遮挡, 不再靠"关父层"让路。
             var menu = new SpecMenu(config.Entries(), config.CurrentId != null ? config.CurrentId() : null,
-                rowFont, id => { dismiss(); if (config.Load != null) config.Load(id); },
-                id => { dismiss(); if (config.Delete != null) config.Delete(id); },
-                () => { dismiss(); if (config.Save != null) config.Save(); });
+                rowFont, id => { if (config.Load != null) config.Load(id); },
+                id => { if (config.Delete != null) config.Delete(id); },
+                () => { if (config.Save != null) config.Save(); });
             specMenu = menu;
             AutoClose = false;
             menu.Closed += (s, e) =>
             {
                 AutoClose = true;
                 RefreshConfigValue();
-                bool picked = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
-                if (picked) return;
+                // 批186: 同上 —— 点选项(在子菜单内)只收子菜单, 父浮层留着
+                if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
                 Point mp = Control.MousePosition;
                 if (Bounds.Contains(mp)) { submenuTogglePendingMs = NowMs(); return; }
                 if (Visible) Close();
@@ -533,6 +552,9 @@ namespace StereoSplitter
 
         readonly RoundedTipForm itemTip = new RoundedTipForm();
 
+        /// <summary>批186: 正在点选项关闭自己 —— 父浮层的 Closed 处理据此只收子菜单、保留浮层。</summary>
+        internal bool IsPicking { get; private set; }
+
         public ProfileMenu(RoundedCombo cmb, Font font, Action<int> pick)
         {
             AutoSize = false;
@@ -566,7 +588,12 @@ namespace StereoSplitter
                 it.AutoSize = false;
                 it.Size = new Size(wMax, Dpi.S(ItemHDesign));
 
-                it.Click += (s, e) => { if (pick != null) pick(idx); Close(); };
+                it.Click += (s, e) =>
+                {
+                    IsPicking = true;                      // 批186: 标记"点选项", 父浮层据此保留
+                    try { if (pick != null) pick(idx); }
+                    finally { Close(); }
+                };
                 it.MouseEnter += (s, e) =>
                 {
                     if (string.IsNullOrEmpty(it.Description)) return;
@@ -709,6 +736,9 @@ namespace StereoSplitter
 
         readonly RoundedTipForm itemTip = new RoundedTipForm();
 
+        /// <summary>批186: 正在点选项关闭自己 —— 父浮层的 Closed 处理据此只收子菜单、保留浮层。</summary>
+        internal bool IsPicking { get; private set; }
+
         /// <summary>一行配置 (或末尾保存项)。</summary>
         internal sealed class SpecItem : ToolStripMenuItem
         {
@@ -791,9 +821,15 @@ namespace StereoSplitter
                     string id = e.Id;
                     it.Click += (s, ev) =>
                     {
-                        if (it.CrossHit(Control.MousePosition)) { if (delete != null) delete(id); }
-                        else if (load != null) load(id);
-                        Close();
+                        // 批186: 标记"点选项"后收自己 —— 父浮层 Closed 处理据此保留浮层。
+                        // 回调若弹模态框, MainForm 会临时移开浮层防遮挡。
+                        IsPicking = true;
+                        try
+                        {
+                            if (it.CrossHit(Control.MousePosition)) { if (delete != null) delete(id); }
+                            else if (load != null) load(id);
+                        }
+                        finally { Close(); }
                     };
                     HookTip(it);
                     Items.Add(it);
@@ -805,7 +841,12 @@ namespace StereoSplitter
                 AutoSize = false,
                 Size = new Size(wMax, Dpi.S(ItemHDesign))
             };
-            saveItem.Click += (s, ev) => { if (save != null) save(); Close(); };
+            saveItem.Click += (s, ev) =>
+            {
+                IsPicking = true;
+                try { if (save != null) save(); }
+                finally { Close(); }
+            };
             HookTip(saveItem);
             Items.Add(saveItem);
 

@@ -420,17 +420,21 @@ namespace StereoSplitter
                         ? System.IO.File.ReadAllText(System.IO.Path.Combine(uiDir169, "SettingsFlyout.cs")) : "";
                     string cfgSrc169 = System.IO.File.Exists(System.IO.Path.Combine(uiDir169, "MainForm.Config.cs"))
                         ? System.IO.File.ReadAllText(System.IO.Path.Combine(uiDir169, "MainForm.Config.cs")) : "";
-                    bool dismissSrc = flySrc169.Contains("dismiss(); if (config.Load != null)")
-                        && flySrc169.Contains("dismiss(); if (config.Delete != null)")
-                        && flySrc169.Contains("dismiss(); if (config.Save != null)");
+                    // 批186: 旧 dismiss() 关父浮层的做法已废弃 —— 改为点选项只收子菜单, 弹框时
+                    // 临时移出浮层防遮挡。这里断言新的防遮挡机制接线仍在。
+                    bool modalGuard = flySrc169.Contains("SuspendForModal")
+                        && flySrc169.Contains("RestoreFromModal")
+                        && cfgSrc169.Contains("settingsFlyout.SuspendForModal()")
+                        && cfgSrc169.Contains("settingsFlyout.RestoreFromModal()")
+                        && !flySrc169.Contains("dismiss(); if (config.Load != null)");
                     bool centeredMsg = cfgSrc169.Contains("ShowConfigMessageBox(")
                         && !cfgSrc169.Contains("MessageBox.Show(this,");
                     bool valueClipFix = flySrc169.Contains("titleRight + Dpi.S(6)")
                         && flySrc169.Contains("TextFormatFlags.Right | TextFormatFlags.VerticalCenter")
                         && flySrc169.Contains("TextFormatFlags.EndEllipsis");
-                    Console.Out.WriteLine("SPEC-FIX169 dismiss=" + dismissSrc + " centerMsg=" + centeredMsg
+                    Console.Out.WriteLine("SPEC-FIX169 dismiss=" + modalGuard + " centerMsg=" + centeredMsg
                         + " valueClip=" + valueClipFix + " verdict="
-                        + (dismissSrc && centeredMsg && valueClipFix ? "OK" : "FAIL<<<"));
+                        + (modalGuard && centeredMsg && valueClipFix ? "OK" : "FAIL<<<"));
 
                     string ctlSrc184 = System.IO.File.Exists(System.IO.Path.Combine(uiDir169, "Controls.cs"))
                         ? System.IO.File.ReadAllText(System.IO.Path.Combine(uiDir169, "Controls.cs")) : "";
@@ -456,6 +460,137 @@ namespace StereoSplitter
 
             // 批184: 浮层失焦 / 点主窗口组件收起 —— 走真实 OpenSettings 路径, 不手工构造弹层。
             // 消息过滤器只手工调用 PreFilterMessage: 检查它不吞点击且确实排了 Dismiss。
+            if (args.Length >= 1 && args[0] == "subpickdiag")
+            {
+                string dpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-sp-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(dpDir);
+                Type apSp = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setApSp = (fn, v) =>
+                    apSp.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setApSp("dataDir", dpDir); setApSp("portable", true);
+                setApSp("resolved", true); setApSp("resolveNote", null);
+
+                var mfSp = new MainForm();
+                mfSp.StartPosition = FormStartPosition.Manual;
+                mfSp.Location = new Point(60, 80);
+                mfSp.Show(); mfSp.Activate();
+                Action<int> pumpSp = cnt => { for (int i = 0; i < cnt; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); } };
+                pumpSp(12);
+                Func<object, bool> visSp = o =>
+                {
+                    if (o == null) return false;
+                    PropertyInfo pi = o.GetType().GetProperty("Visible");
+                    return pi != null && (bool)pi.GetValue(o, null);
+                };
+                Action<Control> clickSp = c =>
+                {
+                    if (c == null) return;
+                    Cursor.Position = c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpSp(10);
+                };
+
+                // (a) 先存一份配置, 这样「配置」子菜单里才有可点的加载项 (不是「保存当前配置」)
+                var storeSp = Field(mfSp, "specStore") as StereoSplitter.Infrastructure.SpecProfileStore;
+                string saveIdSp = null;
+                if (storeSp != null)
+                {
+                    var snapSp = new Dictionary<string, string>();
+                    snapSp["Spec"] = "1";
+                    saveIdSp = storeSp.Save("测试档", snapSp, null);
+                    storeSp.Write(out _);
+                }
+                bool seededSp = !string.IsNullOrEmpty(saveIdSp);
+                Console.Out.WriteLine("SUBPICK186-SEED ok=" + seededSp
+                    + " verdict=" + (seededSp ? "OK" : "FAIL<<<"));
+
+                // (b) 真实点齿轮 → 点「配置」行 → 点子菜单里的加载项
+                Control gearSp = Field(mfSp, "btnSettings") as Control;
+                clickSp(gearSp);
+                object flySp = Field(mfSp, "settingsFlyout");
+                Control contentSp = flySp != null ? Field(flySp, "content") as Control : null;
+                Control cfgSp = null;
+                if (contentSp != null)
+                    foreach (Control rc in contentSp.Controls)
+                        if (rc is MenuRow && rc.Text == "配置") cfgSp = rc;
+                clickSp(cfgSp);
+                object smSp = flySp != null ? Field(flySp, "specMenu") : null;
+                bool menuOpenedSp = visSp(flySp) && visSp(smSp);
+                Console.Out.WriteLine("SUBPICK186-MENU ok=" + menuOpenedSp
+                    + " verdict=" + (menuOpenedSp ? "OK" : "FAIL<<<"));
+
+                // 找到名字为「测试档」的项, 用它的屏幕矩形真实点 (加载, 不弹模态框)
+                Point itemPtSp = Point.Empty;
+                bool itemFoundSp = false;
+                if (smSp is ToolStripDropDown smDrop)
+                {
+                    foreach (ToolStripItem it in smDrop.Items)
+                        if (it.Text == "测试档")
+                        {
+                            itemPtSp = new Point(smDrop.Left + it.Bounds.Left + it.Bounds.Width / 2,
+                                smDrop.Top + it.Bounds.Top + it.Bounds.Height / 2);
+                            itemFoundSp = true;
+                            break;
+                        }
+                    if (!itemFoundSp && smDrop.Items.Count > 0)
+                    {
+                        ToolStripItem first = smDrop.Items[0];
+                        itemPtSp = new Point(smDrop.Left + first.Bounds.Left + first.Bounds.Width / 2,
+                            smDrop.Top + first.Bounds.Top + first.Bounds.Height / 2);
+                        itemFoundSp = true;
+                    }
+                }
+                if (itemFoundSp)
+                {
+                    Cursor.Position = itemPtSp;
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpSp(10);
+                }
+                // (c) 核心断言: 选完配置子菜单项 → 子菜单收、父浮层留
+                bool specPickedSp = visSp(flySp) && !visSp(smSp);
+                Console.Out.WriteLine("SUBPICK186-SPEC fly=" + visSp(flySp) + " sub=" + visSp(smSp)
+                    + " verdict=" + (specPickedSp ? "OK" : "FAIL<<<"));
+
+                // (d) 档位子菜单: 选完档位 → 子菜单收、父浮层留
+                Control bufRowSp = null;
+                if (contentSp != null)
+                    foreach (Control rc in contentSp.Controls)
+                        if (rc is MenuRow && rc.Text == "缓冲档位") bufRowSp = rc;
+                clickSp(bufRowSp);
+                object pmSp = flySp != null ? Field(flySp, "profileMenu") : null;
+                Point ppSp = Point.Empty;
+                if (pmSp is ToolStripDropDown pmDrop && pmDrop.Items.Count > 0)
+                {
+                    ToolStripItem first = pmDrop.Items[0];
+                    ppSp = new Point(pmDrop.Left + first.Bounds.Left + first.Bounds.Width / 2,
+                        pmDrop.Top + first.Bounds.Top + first.Bounds.Height / 2);
+                    Cursor.Position = ppSp;
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpSp(10);
+                }
+                bool profilePickedSp = visSp(flySp) && !visSp(pmSp);
+                Console.Out.WriteLine("SUBPICK186-PROFILE fly=" + visSp(flySp) + " sub=" + visSp(pmSp)
+                    + " verdict=" + (profilePickedSp ? "OK" : "FAIL<<<"));
+
+                // (e) 点浮层外仍要整层收起 (不能因批186 误保留)
+                // 点主窗体客户区里的一个空白点 (不是标题栏), 确保 WM_LBUTTONDOWN 命中主窗体
+                Cursor.Position = new Point(mfSp.Left + mfSp.Width / 2, mfSp.Top + mfSp.Height / 2);
+                mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                pumpSp(10);
+                bool outsideClosedSp = !visSp(flySp);
+                Console.Out.WriteLine("SUBPICK186-OUTSIDE closed=" + outsideClosedSp
+                    + " verdict=" + (outsideClosedSp ? "OK" : "FAIL<<<"));
+
+                mfSp.Close();
+                try { System.IO.Directory.Delete(dpDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             if (args.Length >= 1 && args[0] == "flymenu185")
             {
                 string dgDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),

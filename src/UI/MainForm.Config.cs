@@ -30,6 +30,9 @@ namespace StereoSplitter
         {
             Rectangle anchor = Bounds.IsEmpty ? Screen.PrimaryScreen.WorkingArea : Bounds;
             Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+            // 批186: 配置浮层选完子菜单项后要留着 (用户要求), 弹框期间临时移出屏幕防遮挡
+            bool suspended = settingsFlyout != null && !settingsFlyout.IsDisposed;
+            if (suspended) settingsFlyout.SuspendForModal();
             using (var anchorForm = new Form())
             {
                 anchorForm.StartPosition = FormStartPosition.Manual;
@@ -41,7 +44,12 @@ namespace StereoSplitter
                     Math.Max(work.Top, Math.Min(anchor.Top + anchor.Height / 2, work.Bottom - 1)));
                 anchorForm.Show();
                 try { return MessageBox.Show(anchorForm, text, caption, buttons, icon); }
-                finally { try { Activate(); } catch { } }
+                finally
+                {
+                    if (suspended && settingsFlyout != null && !settingsFlyout.IsDisposed)
+                        settingsFlyout.RestoreFromModal();
+                    try { Activate(); } catch { }
+                }
             }
         }
 
@@ -89,38 +97,49 @@ namespace StereoSplitter
                 return;
             }
 
-            using (var dlg = new SpecNameDialog(specStore.SuggestName(snap), Bounds))
+            bool suspended = settingsFlyout != null && !settingsFlyout.IsDisposed;
+            if (suspended) settingsFlyout.SuspendForModal();
+            string name;
+            try
             {
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                string name = dlg.ProfileName;
-                string overwriteId = specStore.FindByName(name);
-                if (overwriteId != null)
+                using (var dlg = new SpecNameDialog(specStore.SuggestName(snap), Bounds))
                 {
-                    string oldName = specStore.NameOf(overwriteId);
-                    if (ShowConfigMessageBox(
-                            "已存在同名配置「" + oldName + "」，是否覆盖？", Text,
-                            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                        return;
+                    if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                    name = dlg.ProfileName;
                 }
-
-                string id = specStore.Save(name, snap, overwriteId);
-                if (id == null)
-                {
-                    ShowConfigMessageBox("保存配置失败（数量已达上限或配置已损坏）。", Text,
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                string err;
-                if (!specStore.Write(out err))
-                {
-                    Log("[警告] 配置列表写入失败: " + err);
-                    ShowConfigMessageBox("配置列表写入失败: " + err, Text,
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                RefreshSpecFlyout();
-                Log("[配置] 已保存「" + name + "」");
             }
+            finally
+            {
+                if (suspended && settingsFlyout != null && !settingsFlyout.IsDisposed)
+                    settingsFlyout.RestoreFromModal();
+            }
+            string overwriteId = specStore.FindByName(name);
+            if (overwriteId != null)
+            {
+                string oldName = specStore.NameOf(overwriteId);
+                if (ShowConfigMessageBox(
+                        "已存在同名配置「" + oldName + "」，是否覆盖？", Text,
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                    return;
+            }
+
+            string id = specStore.Save(name, snap, overwriteId);
+            if (id == null)
+            {
+                ShowConfigMessageBox("保存配置失败（数量已达上限或配置已损坏）。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string err;
+            if (!specStore.Write(out err))
+            {
+                Log("[警告] 配置列表写入失败: " + err);
+                ShowConfigMessageBox("配置列表写入失败: " + err, Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            RefreshSpecFlyout();
+            Log("[配置] 已保存「" + name + "」");
         }
 
         /// <summary>
