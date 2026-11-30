@@ -327,17 +327,26 @@ namespace StereoSplitter
                             + " h23=" + h23 + " saveText='" + lastText + "' verdict="
                             + (pads && widths && h23 && lastText == "保存当前配置" ? "OK" : "FAIL<<<"));
 
-                        // × 命中矩形: 名字后无框, 命中区在项内且不与文字重叠
+                        // 批187: × 命中矩形按项宽右对齐 —— 两条配置(短名/长名)的 × 在同一竖线,
+                        // 右缘贴住 PadX, 且不与文字重叠、不越出项。
                         var specItem0 = sm.Items[0];
+                        var specItem1 = sm.Items[1];
                         MethodInfo crossMi = specItem0.GetType().GetMethod("CrossRect",
                             BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        object crossObj = crossMi == null ? null : crossMi.Invoke(specItem0, null);
-                        Rectangle cross = crossObj is Rectangle ? (Rectangle)crossObj : Rectangle.Empty;
+                        object crossObj0 = crossMi == null ? null : crossMi.Invoke(specItem0, null);
+                        object crossObj1 = crossMi == null ? null : crossMi.Invoke(specItem1, null);
+                        Rectangle cross0 = crossObj0 is Rectangle ? (Rectangle)crossObj0 : Rectangle.Empty;
+                        Rectangle cross1 = crossObj1 is Rectangle ? (Rectangle)crossObj1 : Rectangle.Empty;
                         int textW = TextRenderer.MeasureText(specItem0.Text, specItem0.Font, Size.Empty,
                             TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
-                        Console.Out.WriteLine("SPEC-CROSS rect=" + cross + " textEnd=" + (padX + textW)
-                            + " verdict=" + (cross.Width > 0 && cross.Left >= padX + textW
-                                && cross.Right <= specItem0.Width && cross.Bottom <= specItem0.Height
+                        bool rightAligned = cross0.Width > 0 && cross0.Right == specItem0.Width - padX;
+                        bool sameColumn = cross0.Width > 0 && cross1.Width > 0 && cross0.Right == cross1.Right;
+                        bool noOverlap = cross0.Left >= padX + textW;
+                        bool inside = cross0.Top >= 0 && cross0.Bottom <= specItem0.Height;
+                        Console.Out.WriteLine("SPEC-CROSS rect=" + cross0 + " right=" + cross0.Right
+                            + " itemW=" + specItem0.Width + " textEnd=" + (padX + textW)
+                            + " rightAligned=" + rightAligned + " sameColumn=" + sameColumn
+                            + " verdict=" + (rightAligned && sameColumn && noOverlap && inside
                                 ? "OK" : "FAIL<<<"));
 
                         // 蓝条: 最后保存的「配置乙」是当前项, IsCurrent=true (与 ProfileMenu 同字段语义)

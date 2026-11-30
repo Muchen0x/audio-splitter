@@ -726,7 +726,7 @@ namespace StereoSplitter
     /// <summary>
     /// 「配置」子菜单: 与 <see cref="ProfileMenu"/> 同一套白底圆角 / 23 设计px 行高 /
     /// 左留白 8 + 蓝条 / 满宽灰垫 / 圆角说明提示, 外观逐项对齐缓冲档位子菜单。
-    /// <para>区别只在内容: 每条配置占一行 —— 点名字加载, 名字后紧跟一个无框 × 删除;
+    /// <para>区别只在内容: 每条配置占一行 —— 点名字加载, 行末右侧对齐一个无框 × 删除;
     /// 末尾固定「保存当前配置」(只保存不删除)。</para>
     /// </summary>
     internal sealed class SpecMenu : ToolStripDropDown
@@ -760,14 +760,11 @@ namespace StereoSplitter
                     Dpi.S(PadXDesign), Dpi.S(PadYDesign));
             }
 
-            /// <summary>× 的命中矩形 (项坐标)。紧跟文字之后, 无边框。</summary>
+            /// <summary>× 的命中矩形 (项坐标)。按项宽右对齐, 无边框 —— 每条配置的 × 都在同一竖线上。</summary>
             internal Rectangle CrossRect()
             {
-                int x = Dpi.S(PadXDesign)
-                    + TextRenderer.MeasureText(Text ?? "", Font, Size.Empty,
-                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width
-                    + Dpi.S(CrossGapDesign);
                 int w = Dpi.S(CrossWDesign);
+                int x = Width - Dpi.S(PadXDesign) - w;
                 return new Rectangle(x, (Height - w) / 2, w, w);
             }
 
@@ -813,7 +810,7 @@ namespace StereoSplitter
                 {
                     Infrastructure.SpecProfileEntry e = entries[i];
                     var it = new SpecItem(e.Name, e.Id, e.Id == activeId, false,
-                        "点击加载这份配置; 名字后的 × 删除该配置。", font)
+                        "点击加载这份配置; 行末右侧的 × 删除该配置。", font)
                     {
                         AutoSize = false,
                         Size = new Size(wMax, Dpi.S(ItemHDesign))
@@ -875,7 +872,10 @@ namespace StereoSplitter
                 if (si == null) return;
                 Color fore = si.Enabled ? si.ForeColor : SystemColors.GrayText;
                 int pad = Dpi.S(PadXDesign);
-                Rectangle textRect = new Rectangle(pad, 0, Math.Max(1, si.Width - pad * 2), si.Height);
+                // 批187: × 右对齐后, 非保存项文字区要给它留出尾部宽度, 长配置名省略号截断在 × 左侧。
+                int textW = si.Width - pad * 2
+                    - (si.IsSave ? 0 : Dpi.S(CrossGapDesign + CrossWDesign));
+                Rectangle textRect = new Rectangle(pad, 0, Math.Max(1, textW), si.Height);
                 TextRenderer.DrawText(e.Graphics, si.Text ?? "", si.Font ?? e.TextFont,
                     textRect, fore, TextFormatFlags.Left | TextFormatFlags.VerticalCenter
                     | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
