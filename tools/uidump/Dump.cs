@@ -456,6 +456,90 @@ namespace StereoSplitter
 
             // 批184: 浮层失焦 / 点主窗口组件收起 —— 走真实 OpenSettings 路径, 不手工构造弹层。
             // 消息过滤器只手工调用 PreFilterMessage: 检查它不吞点击且确实排了 Dismiss。
+            if (args.Length >= 1 && args[0] == "flymenu185")
+            {
+                string dgDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fdg-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(dgDir);
+                Type apDg = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setApDg = (fn, v) =>
+                    apDg.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setApDg("dataDir", dgDir); setApDg("portable", true);
+                setApDg("resolved", true); setApDg("resolveNote", null);
+
+                var mfDg = new MainForm();
+                mfDg.StartPosition = FormStartPosition.Manual;
+                mfDg.Location = new Point(60, 80);
+                int deactDg = 0;
+                mfDg.Deactivate += (s, e) => { deactDg++; Console.Out.WriteLine("FLYDIAG-DEACT #" + deactDg); };
+                mfDg.Show(); mfDg.Activate();
+                Action<int> pumpDg = cnt => { for (int i = 0; i < cnt; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); } };
+                pumpDg(12);
+                Func<object, bool> visDg = o =>
+                {
+                    if (o == null) return false;
+                    PropertyInfo pi = o.GetType().GetProperty("Visible");
+                    return pi != null && (bool)pi.GetValue(o, null);
+                };
+                Action<Control> realClickDg = c =>
+                {
+                    if (c == null) return;
+                    Point pt = c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
+                    Cursor.Position = pt;
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpDg(10);
+                };
+                Func<string, Control> rowDg = title =>
+                {
+                    object fy = Field(mfDg, "settingsFlyout");
+                    Control content = fy != null ? Field(fy, "content") as Control : null;
+                    if (content == null) return null;
+                    foreach (Control rc in content.Controls)
+                        if (rc is MenuRow && rc.Text == title) return rc;
+                    return null;
+                };
+                Control gearDg = Field(mfDg, "btnSettings") as Control;
+
+                // (a) 真实鼠标点齿轮开浮层
+                realClickDg(gearDg);
+                object flyDg = Field(mfDg, "settingsFlyout");
+                bool opened185 = visDg(flyDg);
+                Console.Out.WriteLine("FLYMENU185-OPEN vis=" + opened185 + " deact=" + deactDg
+                    + " verdict=" + (opened185 ? "OK" : "FAIL<<<"));
+
+                // (b) 真实鼠标点「配置」行: 子菜单必须保持打开 (批184 回归点)
+                realClickDg(rowDg("配置"));
+                object subDg = flyDg != null ? Field(flyDg, "specMenu") : null;
+                bool subKept185 = visDg(flyDg) && visDg(subDg);
+                Console.Out.WriteLine("FLYMENU185-SUB fly=" + visDg(flyDg) + " sub=" + visDg(subDg)
+                    + " deact=" + deactDg + " verdict=" + (subKept185 ? "OK" : "FAIL<<<"));
+
+                // (c) 真实鼠标点「自动时钟校正」开关行: 开关翻转且浮层不消失 (用户第二反馈)
+                int driftBefore185 = Field(mfDg, "driftMode") is int ? (int)Field(mfDg, "driftMode") : -1;
+                realClickDg(rowDg("自动时钟校正"));
+                int driftAfter185 = Field(mfDg, "driftMode") is int ? (int)Field(mfDg, "driftMode") : -2;
+                bool switchKept185 = visDg(flyDg) && driftBefore185 != driftAfter185;
+                Console.Out.WriteLine("FLYMENU185-SWITCH fly=" + visDg(flyDg)
+                    + " drift=" + driftBefore185 + "->" + driftAfter185
+                    + " verdict=" + (switchKept185 ? "OK" : "FAIL<<<"));
+
+                // (d) 真 Alt+Tab: 注入外部前台 pid, Deactivate 必须收起 (保住批184 原功能)
+                System.Threading.Thread.Sleep(400);
+                SetField(mfDg, "ForegroundWindowPid", (Func<uint>)(() => 0x7FFFFFFFu));
+                MethodInfo deactFd = typeof(MainForm).GetMethod("MainForm_Deactivate",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                if (deactFd != null) deactFd.Invoke(mfDg, new object[] { mfDg, EventArgs.Empty });
+                pumpDg(8);
+                bool leftClosed185 = !visDg(flyDg);
+                Console.Out.WriteLine("FLYMENU185-LEAVE closed=" + leftClosed185
+                    + " verdict=" + (leftClosed185 ? "OK" : "FAIL<<<"));
+
+                mfDg.Close();
+                try { System.IO.Directory.Delete(dgDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             if (args.Length >= 1 && args[0] == "flydismiss")
             {
                 string fdDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
@@ -514,8 +598,10 @@ namespace StereoSplitter
                     + " verdict=" + (routerFd != null && !swallowed && closedByClick ? "OK" : "FAIL<<<"));
                 Cursor.Position = oldCursorFd;
 
-                // (b) Alt+Tab 失焦: 重开一次, 直接走 Deactivate 处理
+                // (b) Alt+Tab 失焦: 重开一次, 注入外部前台 pid 后走 Deactivate (批185:
+                // 真实现在按前台进程判断, 探针进程自己会判成"同进程"不收)
                 System.Threading.Thread.Sleep(400);   // 过 250ms 闸: 这次是真要重新打开
+                SetField(mfFd, "ForegroundWindowPid", (Func<uint>)(() => 0x7FFFFFFFu));
                 clickFd.Invoke(gearFd, new object[] { EventArgs.Empty });
                 pumpFd();
                 bool reopened184 = flyVisible();

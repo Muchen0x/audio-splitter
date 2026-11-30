@@ -3095,11 +3095,38 @@ namespace StereoSplitter
             DisarmSinkRetry();
         }
 
-        /// <summary>批184: 主窗体失焦时把浮层 / 子菜单 / 气泡与所有下拉一起收干净。</summary>
+        /// <summary>
+        /// 批184/185: 主窗体失焦时收起浮层 / 子菜单 / 气泡与所有下拉。
+        /// <para>批185 修正: 浮层、子菜单、条目气泡和下拉都是**本进程的顶层窗口**, 它们弹出/交互时
+        /// 主窗体也会收到 Deactivate —— 无条件收起会让"子菜单刚弹出就被关 / 浮窗里的开关点不着"。
+        /// 延后一拍看前台窗口是否还属于本进程: 是 → 内部焦点转移, 不收; 否 → 真 Alt+Tab 切走, 收起。
+        /// 探针可注入 <see cref="ForegroundWindowPid"/> 模拟切走/内部切换。</para>
+        /// </summary>
         void MainForm_Deactivate(object sender, EventArgs e)
         {
-            DismissFlyouts(null);
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (IsDisposed) return;
+                    uint pid;
+                    if (ForegroundWindowPid != null) pid = ForegroundWindowPid();
+                    else
+                    {
+                        IntPtr fg = GetForegroundWindow();
+                        if (fg == IntPtr.Zero) pid = 0;
+                        else GetWindowThreadProcessId(fg, out pid);
+                    }
+                    uint self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+                    // 取不到前台窗口 (pid=0) 时按"切走"保守收起, 避免残留; 同进程则不动
+                    if (pid == 0 || pid != self) DismissFlyouts(null);
+                }));
+            }
+            catch { DismissFlyouts(null); }
         }
+
+        /// <summary>探针注入点: 返回当前前台窗口所在进程 id (null = 用真实 GetForegroundWindow)。</summary>
+        internal Func<uint> ForegroundWindowPid = null;
 
         /// <summary>
         /// 批184: 浮层收起的统一收口。<paramref name="only"/> = 点击发生瞬间快照的弹层,
