@@ -66,6 +66,7 @@ namespace StereoSplitter
                 CaseSeamCrossfade,
                 CaseClockGroupAlignment,
                 CaseTrimBlockedSignal,
+                CaseTrimEqualize,
                 CaseLowWaterAdvice,
                 CaseLifecycleGate,
                 CaseLogClassify,
@@ -1356,6 +1357,141 @@ namespace StereoSplitter
             int dropped = g.TrimGroup(drop, keep);
             Check("两路都有余量 → 组级削峰成功 (" + dropped + " 帧)", dropped > 0);
             Check("成功削峰后信号清零", g.TrimBlockedMs == 0 && p1.TrimBlockedMs == 0);
+        }
+
+        /// <summary>
+        /// 批197 (P2-1): 组级削峰"各成员丢相同帧数"不变量的强制。旧实现只在丢弃前测一次余量,
+        /// 测量与丢弃之间各成员的输出线程并行消费 —— trim 线程被抢占时实丢 &lt; d 且不留痕,
+        /// 相对时间轴永久错位 (F-01 要防的事恰好漏在这里)。用 BeforeGroupTrimDrop 钩子在
+        /// "测完余量、丢弃之前"注入并发消费复现竞态, 钉死三个行为:
+        ///   ① GroupTrim 返回实丢帧数 (短丢如实报告);
+        ///   ② CompensateTrim 补丢差额, 数据够时最终各成员等量;
+        ///   ③ 数据不够时偏差必须被 WARNING 留痕, 且返回值是"各成员都至少丢了这么多"。
+        /// </summary>
+        static void CaseTrimEqualize()
+        {
+            Begin("批197 组级削峰等量化: 并发消费下强制等量丢弃");
+            const int sr = 48000, ch = 2, targetMs = 65;
+            int targetFrames = sr * targetMs / 1000;
+            int keep = (int)(targetFrames * 1.3);
+            int backlog = sr * 300 / 1000;
+            int drop = backlog - keep;
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+            var big = MakeFrames(backlog, ch, 1f);
+
+            // ① 短丢如实报告
+            {
+                var g = new ClockGroup(targetFrames, sr, null); g.MemberCount = 1;
+                var b = new PcmRingBuffer(fmt, 1000);
+                var p = new DriftCorrectingProvider(b, targetFrames, ch, 1, 0, null, "L", 0, g);
+                var half = MakeFrames(backlog / 2, ch, 1f);
+                b.AddSamples(half, 0, half.Length);
+                int got = p.GroupTrim(drop);
+                Check("GroupTrim 返回实丢帧数 (" + got + " 帧)", got == backlog / 2);
+                Check("短丢后缓冲清空", p.BufferedFrames == 0);
+            }
+
+            // ② 补偿等量化: B 先短丢 1000, 捕获补给到货后 CompensateTrim 追平
+            {
+                var logs = new List<string>();
+                var g = new ClockGroup(targetFrames, sr, logs.Add); g.MemberCount = 2;
+                var bA = new PcmRingBuffer(fmt, 1000);
+                var pA = new DriftCorrectingProvider(bA, targetFrames, ch, 1, 0, null, "L", 0, g);
+                var bB = new PcmRingBuffer(fmt, 1000);
+                var pB = new DriftCorrectingProvider(bB, targetFrames, ch, 1, 0, null, "R", 1, g);
+                bA.AddSamples(big, 0, big.Length);
+                var small = MakeFrames(3000, ch, 1f);
+                bB.AddSamples(small, 0, small.Length);
+                int[] dropped = new int[] { pA.GroupTrim(4000), pB.GroupTrim(4000) };
+                Check("首轮: A 足额 4000 / B 短丢 " + dropped[1], dropped[0] == 4000 && dropped[1] == 3000);
+                var feed = MakeFrames(2000, ch, 1f);
+                bB.AddSamples(feed, 0, feed.Length);   // 捕获线程继续补给
+                int[] ids = new int[] { 0, 1 };
+                int common = g.CompensateTrim(ids, dropped, 2);
+                Check("补偿后等量 (共同 " + common + " 帧)", common == 4000 && dropped[0] == 4000 && dropped[1] == 4000);
+                Check("B 补丢 1000 后余 1000 帧", pB.BufferedFrames == 1000);
+                bool warned = false;
+                for (int i = 0; i < logs.Count; i++) if (logs[i].Contains("未能完全等量")) warned = true;
+                Check("完全等量化不告警", !warned);
+            }
+
+            // ③ 补不上 → 偏差必须 WARNING 留痕, 返回"各成员都至少丢了这么多"
+            {
+                var logs = new List<string>();
+                var g = new ClockGroup(targetFrames, sr, logs.Add); g.MemberCount = 2;
+                var bA = new PcmRingBuffer(fmt, 1000);
+                var pA = new DriftCorrectingProvider(bA, targetFrames, ch, 1, 0, null, "L", 0, g);
+                var bB = new PcmRingBuffer(fmt, 1000);
+                var pB = new DriftCorrectingProvider(bB, targetFrames, ch, 1, 0, null, "R", 1, g);
+                bA.AddSamples(big, 0, big.Length);
+                var small = MakeFrames(3000, ch, 1f);
+                bB.AddSamples(small, 0, small.Length);
+                int[] dropped = new int[] { pA.GroupTrim(4000), pB.GroupTrim(4000) };
+                int common = g.CompensateTrim(new int[] { 0, 1 }, dropped, 2);
+                Check("返回共同丢弃量 3000 (不虚报 4000)", common == 3000);
+                bool warned = false;
+                for (int i = 0; i < logs.Count; i++)
+                    if (logs[i].Contains("未能完全等量") && logs[i].Contains("20ms")) warned = true;
+                Check("偏差 1000 帧 (20ms) 被 WARNING 留痕", warned);
+            }
+
+            // ④ 集成: TrimGroup 全流程 + 钩子在 B 的丢弃前注入并发消费
+            {
+                var logs = new List<string>();
+                var g = new ClockGroup(targetFrames, sr, logs.Add); g.MemberCount = 2;
+                var bA = new PcmRingBuffer(fmt, 1000);
+                var pA = new DriftCorrectingProvider(bA, targetFrames, ch, 1, 0, null, "L", 0, g);
+                var bB = new PcmRingBuffer(fmt, 1000);
+                var pB = new DriftCorrectingProvider(bB, targetFrames, ch, 1, 0, null, "R", 1, g);
+                bA.AddSamples(big, 0, big.Length);
+                bB.AddSamples(big, 0, big.Length);
+                int inv = 0;
+                g.BeforeGroupTrimDrop = delegate(int id)
+                {
+                    inv++;
+                    if (inv == 2)   // B 的第一遍丢弃前: 模拟 B 的输出线程抢走 6000 帧
+                    {
+                        var eat = new byte[6000 * ch * 4];
+                        bB.Read(eat, 0, eat.Length);
+                    }
+                };
+                int ret = g.TrimGroup(drop, keep);
+                // d=10344; A 足额丢 10344; B 实丢 min(10344, 14400-6000=8400)=8400 → 短 1944 → 补不上
+                Check("返回值 = 各成员共同丢弃量 8400", ret == 8400);
+                Check("A 丢满到 keep (" + pA.BufferedFrames + ")", pA.BufferedFrames == keep);
+                Check("B 只丢到 0 (缓冲清空)", pB.BufferedFrames == 0);
+                bool warned = false;
+                for (int i = 0; i < logs.Count; i++)
+                    if (logs[i].Contains("未能完全等量") && logs[i].Contains("40ms")) warned = true;
+                Check("偏差 1944 帧 (40ms) 被 WARNING 留痕", warned);
+            }
+
+            // ⑤ 对称消费: 两路等量缩水 → 等量即无错位, 不告警
+            {
+                var logs = new List<string>();
+                var g = new ClockGroup(targetFrames, sr, logs.Add); g.MemberCount = 2;
+                var bA = new PcmRingBuffer(fmt, 1000);
+                var pA = new DriftCorrectingProvider(bA, targetFrames, ch, 1, 0, null, "L", 0, g);
+                var bB = new PcmRingBuffer(fmt, 1000);
+                var pB = new DriftCorrectingProvider(bB, targetFrames, ch, 1, 0, null, "R", 1, g);
+                bA.AddSamples(big, 0, big.Length);
+                bB.AddSamples(big, 0, big.Length);
+                int inv = 0;
+                g.BeforeGroupTrimDrop = delegate(int id)
+                {
+                    inv++;
+                    if (inv <= 2)   // 两个成员各自被抢 6000 帧
+                    {
+                        var eat = new byte[6000 * ch * 4];
+                        (id == 0 ? bA : bB).Read(eat, 0, eat.Length);
+                    }
+                };
+                int ret = g.TrimGroup(drop, keep);
+                Check("对称缩水后仍等量 (共同 8400)", ret == 8400 && pA.BufferedFrames == pB.BufferedFrames);
+                bool warned = false;
+                for (int i = 0; i < logs.Count; i++) if (logs[i].Contains("未能完全等量")) warned = true;
+                Check("等量即无错位, 不告警", !warned);
+            }
         }
 
         /// <summary>

@@ -555,15 +555,17 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 由 ClockGroup.TrimGroup 调用 (可能来自**另一个成员**的音频线程), 所以只碰自己的
+        /// 由 ClockGroup.TrimGroup / CompensateTrim 调用 (可能来自**另一个成员**的音频线程), 所以只碰自己的
         /// 缓冲, 且 smoothedTotal/smoothedMs 必须在 smoothSync 内改。各成员丢的帧数相同,
         /// 才不会破坏同一条捕获流的相对时间轴。
+        /// <para>批197 (P2-1): 返回**实际**丢弃帧数 —— 请求量可能因输出线程并行消费而缩水,
+        /// 调用方 (CompensateTrim) 据此做等量化补偿, 不再假设丢弃一定足额。</para>
         /// </summary>
-        internal void GroupTrim(int frames)
+        internal int GroupTrim(int frames)
         {
-            if (frames <= 0) return;
+            if (frames <= 0) return 0;
             int dropped = src.Discard(frames * 4 * channels) / (4 * channels);
-            if (dropped <= 0) return;
+            if (dropped <= 0) return 0;
 
             System.Threading.Interlocked.Increment(ref trims);
             lastTrimTick = Environment.TickCount;
@@ -575,6 +577,7 @@ namespace StereoSplitter
                 smoothedTotal = FramesBuffered;
                 smoothedMs = MsOf(smoothedTotal, sr);
             }
+            return dropped;
         }
 
         bool WarnAllowed(ref int lastTick)

@@ -92,6 +92,14 @@ namespace StereoSplitter
         int trimBlockedLast;      // 最近一次"余量不足拒绝削峰"的时刻 (用于判定阻塞是否仍在持续)
         int lastTrimBlockedWarnTick;
         const int BlockedFreshMs = 2000;   // 超过此值无新拒绝 = 阻塞已消退, 信号归零
+        int lastTrimSkewWarnTick; // 批197: 等量化失败的告警限流
+
+        /// <summary>
+        /// 批197: 测试钩子 —— 在 GroupTrim 真正丢弃**之前**调用 (参数 = 成员编号), 供 selftest
+        /// 在"测完余量、丢弃之前"注入并发消费, 复现输出线程并行抢数据的竞态。与
+        /// MainForm 的 ForegroundWindowPid 同款测试缝, 生产路径恒为 null。
+        /// </summary>
+        internal Action<int> BeforeGroupTrimDrop;
 
         public ClockGroup(double targetSamples, int sampleRate, Action<string> log)
         {
@@ -313,9 +321,67 @@ namespace StereoSplitter
                 }
                 trimBlockedStart = 0; trimBlockedLast = 0;   // 成功削峰即清除阻塞记录
 
-                for (int k = 0; k < cnt; k++) trimTargets[ids[k]].GroupTrim(d);
-                return d;
+                // 批197 (P2-1): 第一遍逐成员丢 d, 收集**实际**丢弃量。测量与丢弃之间各成员的
+                // 输出线程在并行消费, trim 线程被抢占时实丢会小于 d —— 必须靠第二遍等量化补齐,
+                // 只丢一部分就走会让该成员与其它成员的相对时间轴永久错位 (F-01 要防的事)。
+                var dropped = new int[cnt];
+                for (int k = 0; k < cnt; k++)
+                {
+                    var hook = BeforeGroupTrimDrop;
+                    if (hook != null) hook(ids[k]);
+                    dropped[k] = trimTargets[ids[k]].GroupTrim(d);
+                }
+                return CompensateTrim(ids, dropped, cnt);
             }
+        }
+
+        /// <summary>
+        /// 批197 (P2-1): 组级削峰第二遍 —— 把各成员实际丢弃量等量化, 强制"丢相同帧数"不变量。
+        /// 对丢得少的成员在其缓冲允许范围内补丢差额 (补丢宁可越过 keep: 等量化优先于余量,
+        /// 错位不可恢复而余量可以再涨); 缓冲确实空了补不上时保留偏差并打 WARNING 留痕 ——
+        /// 静默错位比错位本身更危险。返回等量化后的共同丢弃帧数 (每个成员都至少丢了这么多;
+        /// 0 = 全没丢成)。只在持有 trimSync 时调用 (直接由 selftest 调用时单线程即可)。
+        /// </summary>
+        internal int CompensateTrim(int[] ids, int[] dropped, int cnt)
+        {
+            if (ids == null || dropped == null || cnt <= 0) return 0;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                int maxD = 0;
+                for (int k = 0; k < cnt; k++) if (dropped[k] > maxD) maxD = dropped[k];
+                if (maxD <= 0) return 0;   // 谁都没丢成 = 没有错位, 不必告警
+                bool progressed = false;
+                for (int k = 0; k < cnt; k++)
+                {
+                    if (dropped[k] >= maxD) continue;
+                    var hook = BeforeGroupTrimDrop;
+                    if (hook != null) hook(ids[k]);
+                    int more = trimTargets[ids[k]].GroupTrim(maxD - dropped[k]);
+                    if (more > 0) { dropped[k] += more; progressed = true; }
+                }
+                if (!progressed) break;
+            }
+            int minD = int.MaxValue, maxD2 = 0;
+            for (int k = 0; k < cnt; k++)
+            {
+                if (dropped[k] < minD) minD = dropped[k];
+                if (dropped[k] > maxD2) maxD2 = dropped[k];
+            }
+            if (minD == int.MaxValue) return 0;
+            if (minD != maxD2 && WarnAllowed(ref lastTrimSkewWarnTick))
+                Report(TrimSkewMessage(MsOf(maxD2 - minD)));
+            return minD;
+        }
+
+        /// <summary>
+        /// 批197: 同步削峰未能完全等量 (成员间丢弃帧数不同 → 相对时间轴已错位) 的留痕文案。
+        /// "错了多少报多少" —— 前缀 [警告] 保持分级与去重键不变。
+        /// </summary>
+        internal static string TrimSkewMessage(int skewMs)
+        {
+            return "[警告] 共享组同步削峰未能完全等量: 成员间丢弃量相差 " + skewMs +
+                "ms, 声道相对时间轴可能已错位 (声像会偏)；建议停止后重新开始分流；" +
+                "该现象多出现于系统繁忙或设备消费不均时, 频繁出现请调高「延迟」档位";
         }
 
         bool WarnAllowed(ref int lastTick)

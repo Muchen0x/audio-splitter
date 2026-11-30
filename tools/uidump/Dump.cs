@@ -657,6 +657,73 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批197 (P2-1): 组级削峰等量化 —— 源码守卫 (补偿二遍接线 + 实丢返回) + 运行时竞态复现。
+            if (args.Length >= 1 && args[0] == "trimskew197")
+            {
+                string repoT = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string cgSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoT, "src", "Audio", "ClockGroup.cs"));
+                string dcpSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoT, "src", "Audio", "DriftCorrectingProvider.cs"));
+
+                bool wireT = cgSrc.Contains("internal int CompensateTrim(int[] ids, int[] dropped, int cnt)")
+                    && cgSrc.Contains("return CompensateTrim(ids, dropped, cnt);")
+                    && cgSrc.Contains("dropped[k] = trimTargets[ids[k]].GroupTrim(d);")
+                    && cgSrc.Contains("internal Action<int> BeforeGroupTrimDrop;")
+                    && dcpSrc.Contains("internal int GroupTrim(int frames)")
+                    && dcpSrc.Contains("return dropped;");
+                Console.Out.WriteLine("TRIMSKEW197 wire=" + wireT
+                    + " verdict=" + (wireT ? "OK" : "FAIL<<<"));
+
+                // 文案: 等量化失败必须带偏差毫秒数与后果说明
+                string msgT = StereoSplitter.ClockGroup.TrimSkewMessage(40);
+                bool textT = msgT.Contains("未能完全等量") && msgT.Contains("40ms")
+                    && msgT.Contains("时间轴可能已错位") && msgT.StartsWith("[警告]");
+                Console.Out.WriteLine("TRIMSKEW197 text=" + textT
+                    + " verdict=" + (textT ? "OK" : "FAIL<<<"));
+
+                // 运行时: 钩子在 B 丢弃前抢走 6000 帧 → B 短丢 → 补不上 → 返回共同量 + 告警留痕
+                bool runT = false;
+                try
+                {
+                    const int srT = 48000, chT = 2;
+                    int targetT = srT * 65 / 1000;
+                    int keepT = (int)(targetT * 1.3);
+                    int backlogT = srT * 300 / 1000;
+                    int dropT = backlogT - keepT;
+                    var fmtT = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(srT, chT);
+                    var bigT = new byte[backlogT * chT * 4];
+                    var logsT = new System.Collections.Generic.List<string>();
+                    var gT = new ClockGroup(targetT, srT, logsT.Add);
+                    gT.MemberCount = 2;
+                    var bAT = new PcmRingBuffer(fmtT, 1000);
+                    var pAT = new DriftCorrectingProvider(bAT, targetT, chT, 1, 0, null, "L", 0, gT);
+                    var bBT = new PcmRingBuffer(fmtT, 1000);
+                    var pBT = new DriftCorrectingProvider(bBT, targetT, chT, 1, 0, null, "R", 1, gT);
+                    bAT.AddSamples(bigT, 0, bigT.Length);
+                    bBT.AddSamples(bigT, 0, bigT.Length);
+                    int invT = 0;
+                    gT.BeforeGroupTrimDrop = delegate(int idT)
+                    {
+                        invT++;
+                        if (invT == 2) { var eatT = new byte[6000 * chT * 4]; bBT.Read(eatT, 0, eatT.Length); }
+                    };
+                    int retT = gT.TrimGroup(dropT, keepT);
+                    bool warnedT = false;
+                    for (int i = 0; i < logsT.Count; i++)
+                        if (logsT[i].Contains("未能完全等量") && logsT[i].Contains("40ms")) warnedT = true;
+                    runT = retT == 8400 && warnedT
+                        && pAT.BufferedFrames == keepT && pBT.BufferedFrames == 0;
+                }
+                catch (Exception exT)
+                {
+                    Console.Out.WriteLine("TRIMSKEW197 run exception=" + exT.Message);
+                }
+                Console.Out.WriteLine("TRIMSKEW197 run=" + runT
+                    + " verdict=" + (runT ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
             if (args.Length >= 1 && args[0] == "flyz193")
             {
