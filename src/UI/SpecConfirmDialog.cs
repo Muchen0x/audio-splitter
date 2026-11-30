@@ -83,11 +83,11 @@ namespace StereoSplitter
             };
             int btnY = BodyH - M - BtnH;
             int btnLeft = (DesignW - (BtnW * 2 + BtnGap)) / 2;
-            // 与名称框同款: 白色圆角描边按钮, 确定在左、取消在右。
-            btnNo = NewButton("否", btnLeft + BtnW + BtnGap, btnY + top);
-            btnNo.Click += (s, e) => { DialogResult = DialogResult.No; };
-            btnYes = NewButton("是", btnLeft, btnY + top);
+            // 与名称框同款: 白色圆角描边按钮, 批190 按下用户要求交换 —— 取消在左、确定在右。
+            btnYes = NewButton("是", btnLeft + BtnW + BtnGap, btnY + top);
             btnYes.Click += (s, e) => { DialogResult = DialogResult.Yes; };
+            btnNo = NewButton("否", btnLeft, btnY + top);
+            btnNo.Click += (s, e) => { DialogResult = DialogResult.No; };
 
             Controls.AddRange(new Control[] { lbl, warn, btnYes, btnNo, titleClose });
             AcceptButton = btnYes;

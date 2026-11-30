@@ -576,7 +576,8 @@ namespace StereoSplitter
                         && warn189.ForeColor == Color.FromArgb(124, 130, 138);
                     bool buttons189 = yes189 != null && no189 != null
                         && yes189.Text == "是" && no189.Text == "否"
-                        && yes189.Top == no189.Top && yes189.Right < no189.Left
+                        // 批190: 用户要求交换 —— 「否」在左、「是」在右。
+                        && yes189.Top == no189.Top && no189.Right < yes189.Left
                         && yes189.Outline && no189.Outline
                         && warn189 != null && warn189.Bottom <= yes189.Top;
                     Rectangle work189 = Screen.FromRectangle(anchor189).WorkingArea;
