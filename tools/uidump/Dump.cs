@@ -25,8 +25,12 @@ namespace StereoSplitter
         static extern IntPtr WindowFromPoint(FpPoint192 p);
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-
-
+        // 批196: 真实滚轮消息只投给前台窗口 —— 探针窗口没拿到前台时过滤器根本收不到消息
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+        // 批196: 用 PostMessage 投滚轮, 绕开"探针窗口抢不到前台"这个环境噪音
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
         static void Main(string[] args)
         {
             Console.Out.Flush();   // 探针可能被 timeout 掐死: 关掉块缓冲才看得到挂在哪一步
@@ -311,6 +315,292 @@ namespace StereoSplitter
                 if (flyA != null) flyA.Dismiss();
                 mfA.Close();
                 try { System.IO.Directory.Delete(aDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
+            // 批196: 设置浮层/子菜单上的鼠标滚轮不得穿透到底下的卡片区。
+            // 浮层是非激活窗口 (ShowWithoutActivation), 焦点始终留在主窗体 —— Windows 把
+            // WM_MOUSEWHEEL 投给**焦点窗口**而不是光标下的窗口, 于是两个全局滚轮过滤器按
+            // 消息坐标在浮层底下找到卡片区, 把滚轮改投过去 (用户: "点击不穿透, 滚轮会")。
+            // 修法: 两个过滤器开头命中浮层即吞掉 (WheelRouting.OverMenuFlyout)。
+            if (args.Length >= 1 && args[0] == "wheel196")
+            {
+                string w6Dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-w6-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(w6Dir);
+                Type ap6 = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> set6 = (fn, v) =>
+                    ap6.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                set6("dataDir", w6Dir); set6("portable", true);
+                set6("resolved", true); set6("resolveNote", null);
+                var mf6 = new MainForm();
+                mf6.StartPosition = FormStartPosition.Manual;
+                mf6.Location = new Point(340, 120);
+                mf6.Show(); mf6.Activate();
+                // 探针里弹层/弹框切焦点会触发 MainForm_Deactivate 把浮层收掉
+                SetField(mf6, "ForegroundWindowPid",
+                    (Func<uint>)(() => (uint)System.Diagnostics.Process.GetCurrentProcess().Id));
+                Action<int> pump6 = cnt => { for (int i = 0; i < cnt; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); } };
+                pump6(10);
+                // 探针窗口没拿到前台时, 真实滚轮消息会投给别的程序 (两个过滤器都不参与),
+                // 表现为「基线不滚」的假 FAIL —— 抢一下前台并等焦点落进来。
+                Action front6 = () =>
+                {
+                    for (int i = 0; i < 12 && !mf6.ContainsFocus; i++)
+                    {
+                        SetForegroundWindow(mf6.Handle);
+                        mf6.Activate();
+                        pump6(5);
+                    }
+                };
+                front6();
+
+                var host6 = Field(mf6, "cardHost") as ScrollableControl;
+                if (host6 != null)
+                {
+                    // 真机只有 1~2 张卡片, 卡片区不出现竖滚动条, VerticalScroll.Value 恒为 0 ——
+                    // 那样滚轮滚没滚都看不出来。塞占位子控件把内容撑高, 造出可滚条件。
+                    // 注意别往卡片区放可聚焦控件: 焦点控件会被 ScrollControlIntoView 反复滚回
+                    // 视野 (批196 实测: 加一个 Button 当焦点落点, 滚到哪都被拽回 1238px),
+                    // 那次假 FAIL 就是它造成的, 与滚轮穿不穿透无关。
+                    host6.SuspendLayout();
+                    for (int i = 0; i < 14; i++)
+                        host6.Controls.Add(new Panel
+                        {
+                            Width = Math.Max(80, host6.ClientSize.Width - 40),
+                            Height = 90,
+                            BackColor = Color.FromArgb(238, 238, 238)
+                        });
+                    host6.ResumeLayout(true);
+                    host6.PerformLayout();
+                }
+                pump6(8);
+                bool scrollable6 = host6 != null && host6.VerticalScroll.Visible;
+                // 焦点要落在"另一个 SplitterPanel"里的控件上: 真实滚轮投给焦点窗口, 过滤器
+                // 按「鼠标下控件与消息目标是否同一面板」决定改不改投 —— 焦点在日志区、光标在
+                // 卡片区时才会走"跨面板改投"这条穿透路径。焦点若停在窗体本身 (PanelOf=null)
+                // 反而测不出穿透, 这正是批196 第一版探针漏判的原因。
+                var logs6 = Field(mf6, "txtLog") as Control;
+                bool focused6 = logs6 != null && logs6.IsHandleCreated && logs6.Focus();
+                pump6(6);
+                Console.Out.WriteLine("WHEEL196 prep scrollable=" + scrollable6 + " focused=" + focused6
+                    + " active=" + (mf6.ActiveControl != null
+                        ? mf6.ActiveControl.GetType().Name : "null")
+                    + " max=" + (host6 != null ? host6.VerticalScroll.Maximum : -1));
+
+                Func<int> scroll6 = () => host6 != null ? host6.VerticalScroll.Value : -1;
+                Point cardPt6 = host6 != null
+                    ? host6.PointToScreen(new Point(30, Math.Max(10, host6.ClientSize.Height - 30)))
+                    : Point.Empty;
+                int bad6 = 0, done6 = 0;
+                // 批196: 滚轮用 PostMessage 投给主窗口, 而不是 mouse_event。
+                // 理由: 真实滚轮只投给**前台窗口的焦点窗口**, 探针窗口常抢不到前台 (批194/195
+                // 反复踩过), 消息跑到别的进程就成了假 FAIL; 而 PostMessage 走的是同一条
+                // 消息泵 + 同一批 PreFilterMessage, 屏蔽掉前台/遮挡这些环境因素, 结果确定。
+                Action<int, Point> wheel6 = (delta, pt) =>
+                {
+                    Cursor.Position = pt;
+                    pump6(3);
+                    int wp = unchecked((int)((uint)(delta & 0xFFFF) << 16));
+                    // 目标是**窗体本身** (焦点不在任何面板控件上): 这时 WheelByCursorRouter 的
+                    // "同一面板"判断是 null == null, 它会放行 —— 滚轮落到 VolumeWheelRouter 手里,
+                    // 而它是按几何矩形找滑条的, 光标在浮层上照样命中底下的滑条。用户遇到的
+                    // 穿透就是这个组合 (焦点在窗体/刚启动, 滚轮压在浮层覆盖的音量条上)。
+                    IntPtr target6 = mf6.Handle;
+                    PostMessage(target6, 0x020A, new IntPtr(wp),
+                        new IntPtr((pt.X & 0xFFFF) | ((pt.Y & 0xFFFF) << 16)));
+                    pump6(10);
+                };
+                Action<string, Point, bool> roll6 = (tag, pt, expectMove) =>
+                {
+                    // 期望"能动"的测点允许重试: 冷启动第一拍主窗体还在布局, 偶发滚不动 (环境噪音)。
+                    // 期望"不能动"的测点一次定论 —— 那就是穿透。
+                    int before6 = 0, after6 = 0;
+                    bool ok6 = false;
+                    for (int t6 = 0; t6 < (expectMove ? 3 : 1); t6++)
+                    {
+                        before6 = scroll6();
+                        wheel6(-120, pt);          // 向下滚: 内容上移, 滚动值变大
+                        after6 = scroll6();
+                        ok6 = expectMove ? before6 != after6 : before6 == after6;
+                        if (ok6) break;
+                        pump6(6);
+                    }
+                    done6++;
+                    if (!ok6) bad6++;
+                    Console.Out.WriteLine("WHEEL196 " + tag + " at=" + pt + " before=" + before6
+                        + " after=" + after6 + " expectMove=" + expectMove
+                        + " verdict=" + (ok6 ? "OK" : "FAIL<<<"));
+                };
+                Action top6 = () =>
+                {
+                    // 每个测点都从滚动 0 开始: 被穿透时值一定从 0 变正, 不会与上一格混淆
+                    for (int i = 0; i < 20 && scroll6() > 0; i++)
+                        wheel6(120, cardPt6);
+                    if (scroll6() != 0)
+                        Console.Out.WriteLine("WHEEL196 top not reached: " + scroll6());
+                };
+
+                Point save6 = Cursor.Position;
+                // ① 基线: 浮层没开时光标在卡片区滚一下必须真的滚 —— 同时证明测点/焦点链路有效
+                front6();
+                roll6("baseline", cardPt6, true);
+                top6();
+
+                // ② 开设置浮层 + 缓冲档位子菜单 (走真实 OpenSettings / OpenProfileMenu)
+                SettingsFlyout fly6 = null;
+                Control content6 = null, row6 = null;
+                ToolStripDropDown sub6 = null;
+                Action open6A = () =>
+                {
+                    mf6.GetType().GetMethod("OpenSettings", BindingFlags.Instance | BindingFlags.NonPublic)
+                        .Invoke(mf6, null);
+                    pump6(10);
+                    fly6 = Field(mf6, "settingsFlyout") as SettingsFlyout;
+                    content6 = fly6 != null ? Field(fly6, "content") as Control : null;
+                    row6 = null;
+                    if (content6 != null)
+                        foreach (Control rc in content6.Controls)
+                            if (rc is MenuRow && rc.Text == "缓冲档位") row6 = rc;
+                    if (fly6 != null && row6 != null)
+                    {
+                        typeof(SettingsFlyout).GetMethod("OpenProfileMenu",
+                            BindingFlags.Instance | BindingFlags.NonPublic)
+                            .Invoke(fly6, new object[] { row6 });
+                        pump6(8);
+                    }
+                    // 浮层被别的窗口盖住时 WindowFromPoint 命不中它 (命中判定会假 FAIL) —— 抬到最前
+                    if (fly6 != null && fly6.Visible && fly6.IsHandleCreated)
+                    {
+                        SetWindowPos(fly6.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);
+                        pump6(4);
+                    }
+                    sub6 = fly6 != null ? Field(fly6, "profileMenu") as ToolStripDropDown : null;
+                };
+                // 打开偶发被 AutoClose 250ms 时间闸挡掉 (批194 起的老毛病): 失败就等过闸再开
+                for (int a6 = 0; a6 < 3 && (fly6 == null || !fly6.Visible); a6++)
+                {
+                    if (a6 > 0) pump6(12);
+                    open6A();
+                }
+                bool open6 = fly6 != null && fly6.Visible && sub6 != null && sub6.Visible;
+                if (!open6)
+                    Console.Out.WriteLine("WHEEL196 open failed fly=" + (fly6 != null && fly6.Visible)
+                        + " sub=" + (sub6 != null && sub6.Visible));
+
+                // ③ 浮层上的滚轮: 一格都不许往下走 (父浮层行 / 底部留白 / 子菜单)
+                if (open6)
+                {
+                    roll6("flybottom", new Point(fly6.Left + fly6.Width / 2, fly6.Bottom - 6), false);
+                    top6();
+                    roll6("flyrow", new Point(fly6.Left + 30, fly6.Top + 70), false);
+                    top6();
+                    roll6("submenu", new Point(sub6.Left + sub6.Width / 2,
+                        sub6.Top + sub6.Height / 2), false);
+                    top6();
+                }
+
+                // ④ 命中判定直调 (不依赖真实鼠标): 浮层/子菜单内 true, 卡片区 false
+                // 取中心点: 浮层窗口被 Region 裁成圆角, 左上/右下角 10px 处会命中到下面
+                Func<Point, bool> over6 = pt =>
+                {
+                    var m6 = Message.Create(IntPtr.Zero, 0x020A, IntPtr.Zero,
+                        new IntPtr((pt.X & 0xFFFF) | ((pt.Y & 0xFFFF) << 16)));
+                    return WheelRouting.OverMenuFlyout(m6);
+                };
+                bool hitFly6 = fly6 != null && over6(new Point(fly6.Left + fly6.Width / 2,
+                    fly6.Top + fly6.Height / 2));
+                bool hitSub6 = sub6 != null && over6(new Point(sub6.Left + sub6.Width / 2,
+                    sub6.Top + sub6.Height / 2));
+                bool missCard6 = over6(cardPt6);
+                Console.Out.WriteLine("WHEEL196 hit fly=" + hitFly6 + " sub=" + hitSub6
+                    + " card=" + missCard6
+                    + " verdict=" + (hitFly6 && hitSub6 && !missCard6 ? "OK" : "FAIL<<<"));
+
+                // ⑤ 真正的穿透现场: 浮层悬在卡片上方, 底下正好压着一张卡片的音量条。
+                // VolumeWheelRouter 是按**几何矩形**找滑条的 (HitTestScreen 不查遮挡), 所以
+                // 光标在浮层上、浮层盖住滑条时它照样把滚轮转给卡片区 —— 用户看到的就是
+                // "在浮层上滚, 滚的是底下的列表"。这里把浮层临时挪到滑条正上方复现这个画面,
+                // 断言卡片区一格都不动 (敷衍的"鼠标下没控件"测法测不到这一条)。
+                Func<Control, VolumeSlider> findSl6 = null;
+                findSl6 = c =>
+                {
+                    foreach (Control ch in c.Controls)
+                    {
+                        VolumeSlider s = ch as VolumeSlider;
+                        if (s != null && s.Visible && s.Enabled && s.IsHandleCreated) return s;
+                        VolumeSlider r = findSl6(ch);
+                        if (r != null) return r;
+                    }
+                    return null;
+                };
+                VolumeSlider sl6 = host6 != null ? findSl6(host6) : null;
+                bool overSl6 = false, okSl6 = false;
+                if (open6 && sl6 != null)
+                {
+                    Point slPt6 = sl6.PointToScreen(new Point(sl6.Width / 2, sl6.Height / 2));
+                    SetWindowPos(fly6.Handle, new IntPtr(-1),
+                        slPt6.X - fly6.Width / 2, slPt6.Y - fly6.Height / 2,
+                        0, 0, 0x0001 | 0x0010);            // SWP_NOSIZE | SWP_NOACTIVATE
+                    pump6(8);
+                    overSl6 = fly6.RectangleToScreen(fly6.ClientRectangle).Contains(slPt6)
+                        && WheelRouting.OverMenuFlyout(Message.Create(IntPtr.Zero, 0x020A,
+                            IntPtr.Zero, new IntPtr((slPt6.X & 0xFFFF) | ((slPt6.Y & 0xFFFF) << 16))));
+                    // 两条路都要堵: 列表能滚时滚列表 (卡片滚动值变) / 列表不能滚时直接改音量
+                    // (滑条 Value 变)。只测一条会漏 —— 实测禁用修复后卡片没滚, 却是音量被改了。
+                    int volBefore6 = sl6.Value;
+                    int cardBefore6 = scroll6();
+                    wheel6(-120, slPt6);
+                    int volAfter6 = sl6.Value;
+                    int cardAfter6 = scroll6();
+                    bool cardKept6 = cardBefore6 == cardAfter6;
+                    okSl6 = cardKept6 && volBefore6 == volAfter6;
+                    done6++;
+                    if (!okSl6) bad6++;
+                    Console.Out.WriteLine("WHEEL196 overslider at=" + slPt6 + " card=" + cardBefore6
+                        + "->" + cardAfter6 + " vol=" + volBefore6 + "->" + volAfter6
+                        + " covered=" + overSl6
+                        + " verdict=" + (okSl6 ? "OK" : "FAIL<<<"));
+                }
+                Console.Out.WriteLine("WHEEL196 overslider slider=" + (sl6 != null)
+                    + " covered=" + overSl6 + " kept=" + okSl6
+                    + " verdict=" + (overSl6 && okSl6 ? "OK" : "FAIL<<<"));
+
+                // ⑥ 收浮层后卡片区滚轮必须恢复原样 (不能矫枉过正, 把正常滚轮也吞了)
+                if (fly6 != null) fly6.Dismiss();
+                pump6(12);
+                front6();
+                top6();
+                roll6("afterclose", cardPt6, true);
+                Cursor.Position = save6;
+
+                // 源码守卫: 两个过滤器都必须先派发 OverMenuFlyout, 判定要用根窗口
+                string repo6 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ctl6 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo6, "src", "UI", "Controls.cs"));
+                int guard6 = 0;
+                for (int i6 = 0; i6 < ctl6.Length; )
+                {
+                    int j6 = ctl6.IndexOf("WheelRouting.OverMenuFlyout(m)", i6, StringComparison.Ordinal);
+                    if (j6 < 0) break;
+                    guard6++; i6 = j6 + 1;
+                }
+                bool wire6 = guard6 == 2
+                    && ctl6.Contains("public static bool OverMenuFlyout(Message m)")
+                    && ctl6.Contains("GetAncestor(hwnd, GA_ROOT)")
+                    && ctl6.Contains("if (WheelRouting.OverMenuFlyout(m)) return true;")
+                    && ctl6.Contains("c is RoundedTipForm");
+                Console.Out.WriteLine("WHEEL196 wire calls=" + guard6
+                    + " verdict=" + (wire6 ? "OK" : "FAIL<<<"));
+
+                // focused6 只打印不进判定: 滚轮走 PostMessage, 不再依赖探针窗口是否在前台
+                bool okAll6 = scrollable6 && focused6 && open6 && bad6 == 0
+                    && hitFly6 && hitSub6 && !missCard6 && overSl6 && okSl6 && wire6;
+                Console.Out.WriteLine("WHEEL196 checks=" + done6 + " bad=" + bad6
+                    + " verdict=" + (okAll6 ? "OK" : "FAIL<<<"));
+
+                mf6.Close();
+                try { System.IO.Directory.Delete(w6Dir, true); } catch { }
                 Environment.Exit(0);
             }
 

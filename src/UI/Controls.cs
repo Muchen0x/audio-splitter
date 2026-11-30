@@ -140,6 +140,10 @@ namespace StereoSplitter
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern IntPtr WindowFromPoint(System.Drawing.Point p);
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+        const uint GA_ROOT = 2;
+
         /// <summary>
         /// 这条滚轮消息是否落在一个打开的下拉弹层上 (弹层自己的窗口, 或光标压在弹层上)。
         /// <para><b>为什么需要它</b>: VolumeWheelRouter / WheelByCursorRouter 两个全局过滤器按
@@ -164,6 +168,41 @@ namespace StereoSplitter
             if (hwnd == IntPtr.Zero) return false;
             for (Control c = Control.FromChildHandle(hwnd); c != null; c = c.Parent)
                 if (c is ComboPopup || c is ComboRowList) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// 这条滚轮消息是否落在自绘菜单浮层上 (<see cref="SettingsFlyout"/> 及其子菜单、
+        /// 以及任何 <see cref="ToolStripDropDown"/>)。
+        /// <para><b>为什么需要它 (批196)</b>: 浮层是非激活窗口 (ShowWithoutActivation), 焦点
+        /// 始终留在主窗体 —— Windows 把 WM_MOUSEWHEEL 投递给<b>焦点窗口</b>而不是光标下的窗口。
+        /// 于是下面两个过滤器按消息坐标在浮层<b>底下</b>找到卡片区/日志框, 把滚轮改投过去:
+        /// 光标明明停在浮层上, 滚的却是底下的卡片列表 ("滚轮穿透")。点击不受影响, 因为鼠标
+        /// 消息按位置投递, 只有滚轮走焦点。</para>
+        /// <para>处置是<b>吞掉</b>而不是放行: 放行的话消息仍会派发给焦点窗口 (主窗体), 照样滚
+        /// 底下。浮层内容固定、没有可滚区域 (设置浮层 6 行 / 子菜单项数有限), 吞掉是正确语义。</para>
+        /// <para>提示气泡 (<see cref="RoundedTipForm"/>) 也算浮层的一部分: 它铺在浮层/子菜单上
+        /// (条目说明), 命中它时若不吞, 滚轮同样会穿到下面的卡片区 (批196 探针实测到过)。</para>
+        /// </summary>
+        public static bool OverMenuFlyout(Message m)
+        {
+            if (IsMenuWindow(m.HWnd)) return true;
+            // 消息被投给了焦点窗口时, 用消息自带的屏幕坐标判断光标压在浮层上
+            long lp = m.LParam.ToInt64();
+            var at = new System.Drawing.Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
+            return IsMenuWindow(WindowFromPoint(at));
+        }
+
+        static bool IsMenuWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            // 浮层本身就是顶层窗口: 先拿到根窗口再映射回控件 (hosted 内容的父链不一定通)
+            IntPtr root = GetAncestor(hwnd, GA_ROOT);
+            Control c = Control.FromHandle(root != IntPtr.Zero ? root : hwnd);
+            if (c is ToolStripDropDown || c is RoundedTipForm) return true;
+            // 兜底: 从命中窗口沿父链向上找
+            for (Control p = Control.FromChildHandle(hwnd); p != null; p = p.Parent)
+                if (p is ToolStripDropDown || p is RoundedTipForm) return true;
             return false;
         }
     }
@@ -3652,6 +3691,9 @@ namespace StereoSplitter
             // 下拉弹层开着时滚轮归弹层列表, 过滤器一律放行 (不然会按消息坐标在弹层
             // 底下找到滑条/列表, 把滚轮改投出去 —— 弹层收不到, 底下却滚了)
             if (WheelRouting.OverOpenComboPopup(m)) return false;
+            // 批196: 光标在设置浮层/子菜单上 → 吞掉。浮层是非激活窗口, 焦点还在主窗体,
+            // 放行只会把滚轮派发给底下 (用户看到"滚轮穿透"); 浮层自己没有可滚内容。
+            if (WheelRouting.OverMenuFlyout(m)) return true;
 
             // 消息自带屏幕坐标 (投递那一刻的位置), 比读 Cursor.Position 可靠
             long lp = m.LParam.ToInt64();
@@ -3694,6 +3736,8 @@ namespace StereoSplitter
             // 下拉弹层开着时滚轮归弹层列表, 过滤器一律放行 (否则会按消息坐标在弹层底下
             // 找到音量滑条, 把滚轮改投给卡片区 —— 弹层收不到, 底下的卡片却滚走了)
             if (WheelRouting.OverOpenComboPopup(m)) return false;
+            // 批196: 同上 —— 光标在设置浮层/子菜单上, 滚轮不得穿透到底下的卡片区/滑条
+            if (WheelRouting.OverMenuFlyout(m)) return true;
 
             // 命中判定用消息自带的屏幕坐标 (就是滚轮真正发生的位置), 比读光标更可靠:
             // 光标可能被别的程序挪走, 而这条消息的坐标是投递那一刻定下的。
