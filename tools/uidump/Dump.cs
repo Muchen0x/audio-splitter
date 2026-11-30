@@ -23,6 +23,8 @@ namespace StereoSplitter
         struct FpPoint192 { public int X; public int Y; }
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern IntPtr WindowFromPoint(FpPoint192 p);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
 
         static void Main(string[] args)
@@ -156,6 +158,114 @@ namespace StereoSplitter
                 if (flyFp != null) flyFp.Dismiss();
                 mfFp.Close();
                 try { System.IO.Directory.Delete(fpDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
+            // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
+            if (args.Length >= 1 && args[0] == "flyz193")
+            {
+                string zDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fz-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(zDir);
+                Type apZ = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setZ = (fn, v) =>
+                    apZ.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setZ("dataDir", zDir); setZ("portable", true);
+                setZ("resolved", true); setZ("resolveNote", null);
+                var mfZ = new MainForm();
+                mfZ.StartPosition = FormStartPosition.Manual;
+                mfZ.Location = new Point(60, 80);
+                mfZ.Show(); mfZ.Activate();
+                SetField(mfZ, "ForegroundWindowPid",
+                    (Func<uint>)(() => (uint)System.Diagnostics.Process.GetCurrentProcess().Id));
+                Action<int> pumpZ = cnt => { for (int i = 0; i < cnt; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); } };
+                pumpZ(12);
+                Action<Control> clickZ = c =>
+                {
+                    if (c == null) return;
+                    Cursor.Position = c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                    pumpZ(8);
+                };
+                Control gearZ = Field(mfZ, "btnSettings") as Control;
+                SettingsFlyout flyZ = null;
+                Control cfgZ = null;
+                // 齿轮点击偶发被 AutoClose 时间闸挡掉, 重试几次 (探针稳健性, 不改产品逻辑)
+                for (int attemptZ = 0; attemptZ < 4 && cfgZ == null; attemptZ++)
+                {
+                    if (flyZ == null) clickZ(gearZ);
+                    flyZ = Field(mfZ, "settingsFlyout") as SettingsFlyout;
+                    Control contentZ = flyZ != null ? Field(flyZ, "content") as Control : null;
+                    if (contentZ != null)
+                        foreach (Control rc in contentZ.Controls)
+                            if (rc is MenuRow && rc.Text == "配置") cfgZ = rc;
+                    if (cfgZ == null) pumpZ(10);
+                }
+                Console.Out.WriteLine("FLYZ193 cfgRow=" + (cfgZ != null ? cfgZ.Text + " enabled=" + cfgZ.Enabled : "null")
+                    + " cursor=" + Cursor.Position);
+                clickZ(cfgZ);
+                var subZ = flyZ != null ? Field(flyZ, "specMenu") as ToolStripDropDown : null;
+                if (subZ != null) subZ.AutoClose = false;   // 模拟用户截图: 弹框期间子菜单不自动收
+                bool openedZ = flyZ != null && flyZ.Visible && subZ != null && subZ.Visible;
+
+                Func<string> topAtOverlapZ = () =>
+                {
+                    if (flyZ == null || subZ == null) return "null";
+                    // 批193: 子菜单锚在父浮层右缘之外 —— 几何上不重叠, 再谈 z 序
+                    FpPoint192 p = new FpPoint192
+                    {
+                        X = subZ.Left + 8, Y = subZ.Top + subZ.Height / 2
+                    };
+                    Control top = Control.FromHandle(WindowFromPoint(p));
+                    while (top != null && top.Parent != null) top = top.Parent;
+                    return top == subZ ? "sub" : top == flyZ ? "fly" : "other";
+                };
+                string beforeZ = topAtOverlapZ();
+
+                if (flyZ != null) flyZ.SuspendForModal();
+                string duringZ = "n/a";
+                using (var dlgZ = new Form())
+                {
+                    dlgZ.StartPosition = FormStartPosition.Manual;
+                    dlgZ.Location = new Point(280, 260);
+                    dlgZ.Size = new Size(220, 120);
+                    // 批192: 真实配置弹框是 TopMost 且 ShowDialog, 完全照搬
+                    dlgZ.TopMost = true;
+                    using (var tmrZ = new Timer())
+                    {
+                        tmrZ.Interval = 600;
+                        tmrZ.Tick += (s2, e2) =>
+                        {
+                            duringZ = topAtOverlapZ();
+                            tmrZ.Stop();
+                            dlgZ.Close();
+                        };
+                        tmrZ.Start();
+                        dlgZ.ShowDialog(mfZ);
+                    }
+                }
+                if (flyZ != null) flyZ.RestoreFromModal();
+                pumpZ(8);
+                string afterZ = topAtOverlapZ();
+                // 模拟 Windows 把父浮层抬起来的那次重排: 子菜单必须仍在上面
+                if (flyZ != null && flyZ.IsHandleCreated)
+                    SetWindowPos(flyZ.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);
+                pumpZ(6);
+                string afterParentRaiseZ = topAtOverlapZ();
+                bool noOverlapZ = flyZ != null && subZ != null
+                    && Rectangle.Intersect(flyZ.Bounds, subZ.Bounds).Width <= 0;
+                Console.Out.WriteLine("FLYZ193 open=" + openedZ + " fly=" + (flyZ != null ? flyZ.Bounds.ToString() : "null")
+                    + " sub=" + (subZ != null ? subZ.Bounds.ToString() : "null")
+                    + " noOverlap=" + noOverlapZ
+                    + " subEdgeTop before=" + beforeZ + " during=" + duringZ + " after=" + afterZ
+                    + " parentRaised=" + afterParentRaiseZ
+                    + " verdict=" + (openedZ && noOverlapZ && beforeZ == "sub" && duringZ == "sub"
+                        && afterZ == "sub" && afterParentRaiseZ == "sub" ? "OK" : "FAIL<<<"));
+
+                if (flyZ != null) flyZ.Dismiss();
+                mfZ.Close();
+                try { System.IO.Directory.Delete(zDir, true); } catch { }
                 Environment.Exit(0);
             }
 

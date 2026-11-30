@@ -118,7 +118,7 @@ namespace StereoSplitter
 
         /// <summary>
         /// 批186/192: 弹模态框(命名/删除确认/失败提示)时**浮层留在原位可见** (用户批192
-        /// 要求), 由弹框自己 TopMost 盖住浮层; 这里只记幂等标记, 不改位置/Z 序/可见性。
+        /// 要求), 由弹框自己 TopMost 盖住浮层; 这里不改位置/Z 序/可见性。
         /// **不 Close** —— 控件归属、当前值、借来的主窗体控件都保持原样, 用户选完子菜单项后浮层还在。
         /// </summary>
         bool modalHidden;
@@ -127,7 +127,28 @@ namespace StereoSplitter
         // ("浮窗飘到左上角"); 把它移出屏幕或压到 Z 序底层, 用户又看到"浮窗直接隐藏了"。
         // 正解是**浮层一动不动** (原位可见, 借来的控件也不归还), 让配置弹框自己 TopMost
         // 盖在浮层上 —— 见 SpecConfirmDialog / SpecNameDialog / ShowConfigMessageBox。
-        // 这两个方法保留成对调用点 (批186 语义: 弹框期间不清空浮层状态), 只记幂等标记。
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint uFlags);
+        const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010;
+        const uint RaiseFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        static readonly IntPtr HwndTopmost = new IntPtr(-1);
+
+        /// <summary>批193: 子菜单必须压在父浮层之上。TopMost 配置弹框关闭时 Windows 会
+        /// 重排顶层窗口 Z 序, 实测偶发把父浮层抬到子菜单前面 (子菜单左缘被盖住)。
+        /// 子菜单直接置为 TOPMOST —— 父浮层无论被谁抬起来都压不到它上面; 配置弹框自己
+        /// 也是 TopMost 且后创建, 仍盖在子菜单上。只动 Z 序, 不改位置与可见性。</summary>
+        static void RaiseMenu(ToolStripDropDown menu)
+        {
+            if (menu == null || menu.IsDisposed || !menu.Visible || !menu.IsHandleCreated) return;
+            try { SetWindowPos(menu.Handle, HwndTopmost, 0, 0, 0, 0, RaiseFlags); } catch { }
+        }
+        void RaiseChildMenus()
+        {
+            RaiseMenu(profileMenu);
+            RaiseMenu(specMenu);
+        }
+
         internal void SuspendForModal()
         {
             if (IsDisposed || modalHidden) return;
@@ -137,6 +158,7 @@ namespace StereoSplitter
         {
             if (!modalHidden || IsDisposed) return;
             modalHidden = false;
+            RaiseChildMenus();
         }
 
         /// <summary>屏幕点是否落在本弹层 / 任一子菜单 (含条目说明气泡) 内 —— 「点外部」判定。</summary>
@@ -339,12 +361,16 @@ namespace StereoSplitter
                 if (Visible) Close();
             };
 
-            // 锚在行的右侧偏下 (级联菜单观感), 顶出屏幕工作区时往回收
+            // 批193: 子菜单锚在**父浮层右缘之外** (级联菜单观感), 不再压在父层上 ——
+            // 两个 ToolStripDropDown 都是 TOPMOST, 弹框关闭时 Windows 重排顶层窗口,
+            // 谁在上面是偶发的; 物理上不重叠就彻底不会被父层盖住左缘。
             Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
+            anchor.X = Right + Dpi.S(4);
             Rectangle wa = Screen.FromControl(row).WorkingArea;
             if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
             if (anchor.Y + menu.Height > wa.Bottom) anchor.Y = Math.Max(wa.Top, wa.Bottom - menu.Height);
             menu.Show(anchor);
+            RaiseMenu(menu);   // 批193: 顶起子菜单, 防止被父浮层盖住
         }
 
         /// <summary>点「配置」行: 弹配置子菜单 (与缓冲档位子菜单同一套白底圆角/蓝条/灰垫,
@@ -388,10 +414,12 @@ namespace StereoSplitter
             };
 
             Point anchor = row.PointToScreen(new Point(row.Width - Dpi.S(26), Dpi.S(30)));
+            anchor.X = Right + Dpi.S(4);   // 批193: 贴父浮层右缘外侧, 不重叠
             Rectangle wa = Screen.FromControl(row).WorkingArea;
             if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
             if (anchor.Y + menu.Height > wa.Bottom) anchor.Y = Math.Max(wa.Top, wa.Bottom - menu.Height);
             menu.Show(anchor);
+            RaiseMenu(menu);   // 批193: 同上
         }
 
         /// <summary>缓冲档位的短名 ("标准"…"极限"), 与 MainForm.LatencyProfileShort 同表。</summary>
