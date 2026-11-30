@@ -805,6 +805,43 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批199 (P3-2): 建议值质量门 —— 源码守卫 (门接线/跳过原因/夹取提示) + 纯函数与文案断言。
+            if (args.Length >= 1 && args[0] == "sugq199")
+            {
+                string repoQ = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string formQ = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoQ, "src", "UI", "LatencyCalibrationForm.cs"));
+
+                bool wireQ = formQ.Contains("internal static bool SuggestionQualityOk(double confidence, double spreadMs)")
+                    && formQ.Contains("if (!SuggestionQualityOk(l.Confidence, l.SpreadMs))")
+                    && formQ.Contains("if (double.IsNaN(l.MeasuredMs) || l.QualityNote != null) continue;")
+                    && formQ.Contains("有效读数不足 2 路")
+                    && formQ.Contains("可信读数不足 2 路")
+                    && formQ.Contains("超出可补偿范围")
+                    && formQ.Contains("if (l.SpreadMs > MaxSuggestSpreadMs)")
+                    && !formQ.Contains("SpreadMs > 10.0");
+                Console.Out.WriteLine("SUGQ199 wire=" + wireQ
+                    + " verdict=" + (wireQ ? "OK" : "FAIL<<<"));
+
+                bool gateQ = LatencyCalibrationForm.SuggestionQualityOk(0.9, 5)
+                    && LatencyCalibrationForm.SuggestionQualityOk(0.30, 10.0)
+                    && !LatencyCalibrationForm.SuggestionQualityOk(0.29, 5)
+                    && !LatencyCalibrationForm.SuggestionQualityOk(0.9, 10.5)
+                    && !LatencyCalibrationForm.SuggestionQualityOk(double.NaN, 5);
+                Console.Out.WriteLine("SUGQ199 gate=" + gateQ
+                    + " verdict=" + (gateQ ? "OK" : "FAIL<<<"));
+
+                string n1Q = LatencyCalibrationForm.SuggestionQualityNote(0.25, 5);
+                string n2Q = LatencyCalibrationForm.SuggestionQualityNote(0.9, 30);
+                bool textQ = n1Q.Contains("r=0.25") && n1Q.Contains("读数不稳") && n1Q.Contains("建议重测")
+                    && n2Q.Contains("极差 30") && n2Q.Contains("建议重测")
+                    && LatencyCalibrationForm.SuggestSkipNoteText(1, 2).Contains("有效读数不足 2 路")
+                    && LatencyCalibrationForm.SuggestSkipNoteText(3, 2).Contains("可信读数不足 2 路");
+                Console.Out.WriteLine("SUGQ199 text=" + textQ
+                    + " verdict=" + (textQ ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
             if (args.Length >= 1 && args[0] == "flyz193")
             {

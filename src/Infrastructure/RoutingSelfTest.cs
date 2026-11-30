@@ -75,6 +75,7 @@ namespace StereoSplitter
                 CaseEmbeddedAudioResources,
                 CaseMicChirpMatch,
                 CaseCalibrationSuggestion,
+                CaseSuggestionQuality,
                 CaseCalibrationRefresh,
                 CaseAppStateMachine,
                 CaseCardGrid
@@ -2049,6 +2050,37 @@ namespace StereoSplitter
             Check("直连: 基准路归零",
                 LatencyCalibrationForm.SuggestedDelay(150, 150) == 0);
 
+        }
+
+        /// <summary>
+        /// 批199 (审查P3-2): 建议值质量门。基准 = 实测最慢的一路; 若那一路读数抖,
+        /// 其余各路的建议会全继承它的误差 —— 比不校准更歪。钉死: ① r/极差门槛边界与
+        /// NaN 否决; ② 不稳文案必须带原因与"建议重测"; 门槛值与状态列"不稳"同源。
+        /// </summary>
+        static void CaseSuggestionQuality()
+        {
+            Begin("批199 建议值质量门: r/极差门槛 + 不稳文案");
+            Check("r 与极差都合格 → 可信", LatencyCalibrationForm.SuggestionQualityOk(0.90, 5));
+            Check("r 恰在门槛上 → 可信", LatencyCalibrationForm.SuggestionQualityOk(0.30, 10));
+            Check("极差恰在门槛上 → 可信", LatencyCalibrationForm.SuggestionQualityOk(0.50, 10.0));
+            Check("r 低于门槛 → 不可信", !LatencyCalibrationForm.SuggestionQualityOk(0.29, 5));
+            Check("极差超门槛 → 不可信", !LatencyCalibrationForm.SuggestionQualityOk(0.90, 10.5));
+            Check("NaN 一律不可信", !LatencyCalibrationForm.SuggestionQualityOk(double.NaN, 5)
+                && !LatencyCalibrationForm.SuggestionQualityOk(0.9, double.NaN));
+
+            string nR = LatencyCalibrationForm.SuggestionQualityNote(0.25, 5);
+            Check("低 r 文案带原因与重测建议",
+                nR.Contains("r=0.25") && nR.Contains("读数不稳") && nR.Contains("建议重测"));
+            string nS = LatencyCalibrationForm.SuggestionQualityNote(0.9, 30);
+            Check("大极差文案带原因与重测建议",
+                nS.Contains("极差 30") && nS.Contains("读数不稳") && nS.Contains("建议重测"));
+
+            string s1 = LatencyCalibrationForm.SuggestSkipNoteText(1, 0);
+            Check("单路: 说'没得比'而不是'本来就一致'",
+                s1.Contains("有效读数不足 2 路") && !s1.Contains("本来就一致"));
+            string s2 = LatencyCalibrationForm.SuggestSkipNoteText(3, 2);
+            Check("全不稳: 说'重测'并带路数",
+                s2.Contains("可信读数不足 2 路") && s2.Contains("2 路读数不稳") && s2.Contains("重测"));
         }
 
         /// <summary>

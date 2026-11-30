@@ -17,6 +17,11 @@ namespace StereoSplitter
         public double SpreadMs;
         public int SuggestedMs;
         public bool HasSuggestion;
+        /// <summary>
+        /// 批199 (审查P3-2): 质量门判定的"读数不稳"说明 (null = 可信)。不稳的路不参与
+        /// 基准取 max、不生成建议值 —— 基准路若读数抖, 其余各路的建议会全部继承它的误差。
+        /// </summary>
+        public string QualityNote;
         /// <summary>批166: 这一路测过但没收到有效音 (如被音乐盖住/设备无声) —— 状态列据此写"未收到音"。</summary>
         public bool NoSignal;
         /// <summary>每次采到的延迟 (毫秒)。多轮取中位数, 单次抖动不左右结果。</summary>
@@ -135,6 +140,8 @@ namespace StereoSplitter
         double chainMeasuredMs = double.NaN;
         /// <summary>批165: 合测读数的置信度与极差 —— 写进「分流总延迟」行的状态列。</summary>
         double chainConfidence, chainSpreadMs;
+        /// <summary>批199: 建议值未生成的原因 (null = 正常生成或尚未测); 供 ReportSuggestions 说明。</summary>
+        string suggestSkipNote;
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
         int chainRow = -1;
         /// <summary>
@@ -1025,6 +1032,7 @@ namespace StereoSplitter
                     f.SpreadMs = o.SpreadMs;
                     f.SuggestedMs = o.SuggestedMs;
                     f.HasSuggestion = o.HasSuggestion;
+                    f.QualityNote = o.QualityNote;
                     f.Samples.Clear();
                     for (int k = 0; k < o.Samples.Count; k++) f.Samples.Add(o.Samples[k]);
                     break;
@@ -1124,7 +1132,8 @@ namespace StereoSplitter
             ListViewItem it = lv.Items[i];
             it.SubItems[1].Text = l.CurrentDelayMs + " ms";
             it.SubItems[2].Text = double.IsNaN(l.MeasuredMs) ? "-" : l.MeasuredMs.ToString("0.0") + " ms";
-            it.SubItems[3].Text = l.HasSuggestion ? (l.SuggestedMs + " ms") : "-";
+            it.SubItems[3].Text = l.HasSuggestion ? (l.SuggestedMs + " ms")
+                : (l.QualityNote != null ? "不稳·重测" : "-");
             it.SubItems[4].Text = RowStateText(l);
         }
 
@@ -1142,7 +1151,7 @@ namespace StereoSplitter
             // 极差门槛 10ms: 音乐环境下本来就比纯扫频环境抖, 若放到 18ms,
             // "三段各偏一点、中位数看着正常"的情况会被当成好数据收下。
             // 文案保持短: 默认 400 宽下状态列只有 80~90px, 长句会被省略号吃掉。
-            if (l.SpreadMs > 10.0) return "不稳 " + l.SpreadMs.ToString("0") + "ms";
+            if (l.SpreadMs > MaxSuggestSpreadMs) return "不稳 " + l.SpreadMs.ToString("0") + "ms";
             if (!l.HasSuggestion) return "r=" + l.Confidence.ToString("0.00");
             int diff = l.SuggestedMs - l.CurrentDelayMs;
             return diff == 0 ? "已对齐" : "需 " + (diff > 0 ? "+" : "") + diff + "ms";
@@ -1171,7 +1180,7 @@ namespace StereoSplitter
         string ChainStateText()
         {
             if (double.IsNaN(chainMeasuredMs)) return "待测";
-            if (chainSpreadMs > 10.0) return "不稳 " + chainSpreadMs.ToString("0") + "ms";
+            if (chainSpreadMs > MaxSuggestSpreadMs) return "不稳 " + chainSpreadMs.ToString("0") + "ms";
             return "r=" + chainConfidence.ToString("0.00");
         }
 
@@ -1338,6 +1347,7 @@ namespace StereoSplitter
                 lanes[i].SuggestedMs = lanes[i].CurrentDelayMs;
                 lanes[i].Confidence = 0;
                 lanes[i].SpreadMs = 0;
+                lanes[i].QualityNote = null;
                 lanes[i].Samples.Clear();
             }
             applied = false;
@@ -1584,6 +1594,45 @@ namespace StereoSplitter
             return ms;
         }
 
+        // ---- 批199 (审查P3-2): 建议值质量门 ----
+        // 建议值的基准是"实测最慢的一路"; 若那一路读数抖 (相关低/极差大), 其余各路的
+        // 建议会全部继承它的误差 —— 比不校准更歪, 而界面此前只把 r/极差显示出来不参与判定。
+        /// <summary>建议值采信的最低相关系数 (测量自身的失败线是 MinScore=0.12, 这里更严)。</summary>
+        internal const double MinSuggestConfidence = 0.30;
+        /// <summary>
+        /// 建议值采信的最大极差 (多段读数彼此差太多 = 该路测量环境不稳)。
+        /// 取 10ms 与状态列批165 的"不稳"门槛一致 —— 两个门槛不同会让"状态说不稳、
+        /// 建议却给了值"的自相矛盾出现在同一行里。
+        /// </summary>
+        internal const double MaxSuggestSpreadMs = 10.0;
+
+        /// <summary>质量门: 该路读数是否可信到能生成建议值/参与基准。NaN 一律不可信。</summary>
+        internal static bool SuggestionQualityOk(double confidence, double spreadMs)
+        {
+            if (double.IsNaN(confidence) || double.IsNaN(spreadMs)) return false;
+            return confidence >= MinSuggestConfidence && spreadMs <= MaxSuggestSpreadMs;
+        }
+
+        /// <summary>读数不稳的说明文案 (写进状态列与日志, 静态化供 selftest/探针直断)。</summary>
+        internal static string SuggestionQualityNote(double confidence, double spreadMs)
+        {
+            if (double.IsNaN(confidence) || double.IsNaN(spreadMs) || confidence < MinSuggestConfidence)
+                return "读数不稳 (r=" + confidence.ToString("0.00") + " 偏低)，建议重测";
+            return "读数不稳 (极差 " + spreadMs.ToString("0.0") + "ms 偏大)，建议重测";
+        }
+
+        /// <summary>
+        /// 建议值未生成时的说明 (批199, 静态化供探针直断)。<paramref name="measured"/> = 有读数的路数,
+        /// <paramref name="flaky"/> = 其中读数不稳的路数。单路与"全不稳"要分开说 —— 前者是
+        /// 没得比, 后者是该重测; 此前统一写"本来就一致"是误报。
+        /// </summary>
+        internal static string SuggestSkipNoteText(int measured, int flaky)
+        {
+            return measured < 2
+                ? "有效读数不足 2 路，无法互相比对生成建议值。"
+                : "可信读数不足 2 路 (其余 " + flaky + " 路读数不稳)，无法生成建议值；建议把不稳的路重测后再应用。";
+        }
+
         /// <summary>
         /// 算出建议延迟: **以实测延迟最大的那一路为基准, 它的延迟设 0**, 其余各路补到与它对齐
         /// (建议值 = 最大值 − 本路实测)。
@@ -1592,26 +1641,47 @@ namespace StereoSplitter
         /// 总延迟就是"最慢那台的延迟", 这是这套方案能达到的下限。</para>
         /// <para>基准由**实测**决定, 与卡片上原有的手动值无关 —— 原有延迟会被覆盖 (日志里会写明)。
         /// 只对直连模式调用; 「分流延迟测量」是纯测量, 不产建议值。</para>
+        /// <para>批199: 先过质量门 —— r 偏低或极差过大的路不参与基准取 max 也不生成建议,
+        /// 标"读数不稳, 建议重测"; 可信路不足 2 条时不产建议, 原因写进报告 (不再说
+        /// "本来就一致")。</para>
         /// </summary>
         void ComputeSuggestions()
         {
             double maxRef = double.MinValue;
-            int valid = 0;
+            int valid = 0, flaky = 0, measured = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
+                measured++;
+                if (!SuggestionQualityOk(l.Confidence, l.SpreadMs))
+                {
+                    l.QualityNote = SuggestionQualityNote(l.Confidence, l.SpreadMs);
+                    flaky++;
+                    continue;
+                }
+                l.QualityNote = null;
                 valid++;
                 if (l.MeasuredMs > maxRef) maxRef = l.MeasuredMs;
             }
-            if (valid < 2) return;
+            suggestSkipNote = null;
+            if (valid < 2)
+            {
+                suggestSkipNote = SuggestSkipNoteText(measured, flaky);
+                return;
+            }
 
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
-                if (double.IsNaN(l.MeasuredMs)) continue;
+                if (double.IsNaN(l.MeasuredMs) || l.QualityNote != null) continue;
                 l.SuggestedMs = SuggestedDelay(l.MeasuredMs, maxRef);
                 l.HasSuggestion = true;
+                // 夹取提示: 补偿超上限时残余错位必须说出来 (按当前量程不可达, 防将来放大量程)
+                double raw = maxRef - l.MeasuredMs;
+                if (raw > 2000)
+                    l.QualityNote = "超出可补偿范围 (需补 " + raw.ToString("0") + "ms), 仍有 " +
+                        (raw - 2000).ToString("0") + "ms 错位";
             }
         }
 
@@ -1642,14 +1712,24 @@ namespace StereoSplitter
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
+                if (l.QualityNote != null && !l.HasSuggestion)
+                {
+                    // 批199: 不稳的路不生成建议 —— 说清楚为什么, 并指出它是基准的污染源
+                    Append(string.Format("{0}: 实测 {1:0.0} ms，{2}",
+                        l.Display, l.MeasuredMs, l.QualityNote));
+                    continue;
+                }
                 if (!l.HasSuggestion) continue;
                 int diff = l.SuggestedMs - l.CurrentDelayMs;
                 if (diff != 0) changes++;
-                Append(string.Format("{0}: 当前 {1} ms → 建议 {2} ms ({3}{4})",
-                    l.Display, l.CurrentDelayMs, l.SuggestedMs,
+                // 误差棒: 建议值继承本路实测的不确定度 (±极差/2)
+                Append(string.Format("{0}: 当前 {1} ms → 建议 {2} ms (±{3:0}, {4}{5})",
+                    l.Display, l.CurrentDelayMs, l.SuggestedMs, l.SpreadMs / 2,
                     diff >= 0 ? "+" : "", diff));
+                if (l.QualityNote != null) Append("    注: " + l.QualityNote);
             }
-            if (changes == 0) Append("各路到达时间本来就一致，不需要补延迟。");
+            if (suggestSkipNote != null) Append(suggestSkipNote);
+            else if (changes == 0) Append("各路到达时间本来就一致，不需要补延迟。");
             else Append("提示: 直连模式以最慢路为 0ms 基准, 数字来自实测, 建议应用后再试听; " +
                 "若仍有声像偏移, 可在卡片上微调。");
             Append("注意: 本次测量时音乐可能在响, 扫频是叠在音乐上的。若应用后声像仍有偏移, " +
