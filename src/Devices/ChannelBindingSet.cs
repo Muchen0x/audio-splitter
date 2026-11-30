@@ -36,8 +36,15 @@ namespace StereoSplitter.Devices
         readonly Dictionary<string, Baseline> baselines =
             new Dictionary<string, Baseline>(StringComparer.Ordinal);
 
+        // 最近一次解绑尝试里没被设备接受的端点明细 (角色 + 设备名 + 目标/实际),
+        // 由 MainForm 的汇总警告写明"具体是哪一台" —— 只存数字的话用户无法定位设备。
+        readonly List<string> pendingRestore = new List<string>();
+
         /// <summary>还有多少台设备的音量没有还原成功 (残留基线)。</summary>
         public int PendingRestoreCount { get { return baselines.Count; } }
+
+        /// <summary>最近一次解绑时还原失败的端点明细 (按尝试顺序, 已含角色与设备名)。</summary>
+        public IList<string> PendingRestoreDetails { get { return pendingRestore; } }
 
         public EndpointVolumeBinding Master { get; private set; }
 
@@ -167,6 +174,7 @@ namespace StereoSplitter.Devices
                     drop.Add(sinkOrder[i]);
                 }
             if (drop == null) return;
+            if (restore) pendingRestore.Clear();   // 明细只描述本次尝试
 
             for (int i = 0; i < drop.Count; i++)
             {
@@ -231,8 +239,15 @@ namespace StereoSplitter.Devices
                 beforeVol + "% → " + afterVol + "%" + (afterMute ? "（静音）" : "（未静音）");
             if (!ok)
             {
+                // 记明细: 汇总警告里要写明具体哪一台、目标多少、实际多少。
+                // 措辞用"未接受该写入"而不是"拒绝写入" —— 端点休眠/被拔出时 IsValid=false,
+                // 回读恒为 0%, 同样落到这里, 说成"拒绝"会把排查方向带偏。
+                pendingRestore.Add(b.Role + "「" + b.DeviceName + "」目标 " + wantVol + "%" +
+                    (wantMute ? "（静音）" : "") + "，实际 " + afterVol + "%" +
+                    (afterMute ? "（静音）" : ""));
                 log(line + "  ← 目标 " + wantVol + "%" + (wantMute ? "（静音）" : "") +
-                    "；设备未接受该写入（驱动侧量化/只读），已留存基线，下次停止时重试");
+                    "；设备未接受该写入（驱动侧量化/只读/端点失联），已留存基线，" +
+                    "下次启动分流并再次停止时会重试");
                 return;
             }
             log(line);
@@ -294,6 +309,7 @@ namespace StereoSplitter.Devices
         /// </summary>
         public void UnbindAll(bool restore)
         {
+            if (restore) pendingRestore.Clear();   // 明细只描述本次尝试
             UnbindOne(Master, restore);
             Master = null;
             UnbindSinks(restore);

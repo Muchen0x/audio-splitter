@@ -314,6 +314,59 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批195: 解绑还原失败的警告必须写明具体是哪一台设备 (之前只有数量)。
+            if (args.Length >= 1 && args[0] == "restorelog195")
+            {
+                string repoR = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string setSrcR = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoR, "src", "Devices", "ChannelBindingSet.cs"));
+                string mainSrcR = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoR, "src", "UI", "MainForm.cs"));
+
+                bool detailR = setSrcR.Contains("public IList<string> PendingRestoreDetails")
+                    && setSrcR.Contains("pendingRestore.Add(b.Role + \"「\" + b.DeviceName + \"」目标 \"")
+                    && setSrcR.Contains("if (restore) pendingRestore.Clear();");
+                bool summaryR = mainSrcR.Contains("PendingRestoreWarning(bindings.PendingRestoreCount")
+                    && mainSrcR.Contains("internal static string PendingRestoreWarning(int count, IList<string> details)")
+                    && mainSrcR.Contains("string.Join(\"；\", details)")
+                    && mainSrcR.Contains("下次启动分流并再次停止时会重试")
+                    && !mainSrcR.Contains("下次停止时会再试")
+                    && !mainSrcR.Contains("设备拒绝写入");
+                Console.Out.WriteLine("RESTORELOG195 detail=" + detailR + " summary=" + summaryR
+                    + " verdict=" + (detailR && summaryR ? "OK" : "FAIL<<<"));
+
+                // 文案: 明细非空 → 必须带出设备名/目标值; 明细为空 → 退回只报数量, 不得变成空括号
+                string warnR = MainForm.PendingRestoreWarning(1,
+                    new List<string> { "输出「小米音响」目标 60%，实际 44%" });
+                string bareR = MainForm.PendingRestoreWarning(1, null);
+                bool textR = warnR.Contains("小米音响") && warnR.Contains("目标 60%")
+                    && warnR.Contains("实际 44%") && warnR.Contains("未能还原")
+                    && bareR.Contains("（本轮未取到设备明细）") && bareR.Contains("1 台");
+                Console.Out.WriteLine("RESTORELOG195 text=" + textR
+                    + " verdict=" + (textR ? "OK" : "FAIL<<<"));
+
+                // 运行时: 明细接口存在、初始为空、每轮返回同一实例 (MainForm 直接读它)
+                bool apiR = false;
+                try
+                {
+                    var catR = new StereoSplitter.Devices.DeviceCatalog();
+                    var setR = new StereoSplitter.Devices.ChannelBindingSet(catR, s => { });
+                    var d1R = setR.PendingRestoreDetails;
+                    apiR = d1R != null && d1R.Count == 0
+                        && ReferenceEquals(d1R, setR.PendingRestoreDetails)
+                        && setR.PendingRestoreCount == 0;
+                    setR.Dispose();
+                    catR.Dispose();
+                }
+                catch (Exception exR)
+                {
+                    Console.Out.WriteLine("RESTORELOG195 api exception=" + exR.Message);
+                }
+                Console.Out.WriteLine("RESTORELOG195 api=" + apiR
+                    + " verdict=" + (apiR ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
             if (args.Length >= 1 && args[0] == "flyz193")
             {

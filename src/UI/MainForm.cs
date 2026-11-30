@@ -2836,8 +2836,21 @@ namespace StereoSplitter
             // 中性措辞: 本方法被停止/启动失败/外部切默认三处共用, "[停止]" 会误导外部切换场景
             Log("[解绑] 双向音量绑定已解除");
             if (bindings.PendingRestoreCount > 0)
-                Log("[警告] 有 " + bindings.PendingRestoreCount +
-                    " 台设备的音量未能还原（设备拒绝写入），基线已保留，下次停止时会再试");
+                Log(PendingRestoreWarning(bindings.PendingRestoreCount, bindings.PendingRestoreDetails));
+        }
+
+        /// <summary>
+        /// 解绑还原失败的汇总警告。**必须写明具体是哪一台设备** —— 只报数量的话用户无法定位,
+        /// 只能去翻上面的 [还原] 明细行。明细为空 (残留基线来自更早的尝试, 本轮没走到那台设备)
+        /// 时退回只报数量。抽成独立方法便于探针直接断言文案。
+        /// </summary>
+        internal static string PendingRestoreWarning(int count, IList<string> details)
+        {
+            string who = details != null && details.Count > 0
+                ? string.Join("；", details)
+                : "（本轮未取到设备明细）";
+            return "[警告] 有 " + count + " 台设备的音量未能还原（设备未接受该写入）: " + who +
+                "。基线已保留，下次启动分流并再次停止时会重试";
         }
 
         /// <summary>
