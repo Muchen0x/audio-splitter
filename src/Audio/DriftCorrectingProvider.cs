@@ -69,6 +69,19 @@ namespace StereoSplitter
         float fadeIn = 1f;
         float fadeStep;
         float decayCoef;
+        // 批198 (P3-1): 削峰丢弃的接缝淡化。削峰 (TrimOverfill/GroupTrim 的 Discard) 与减延迟
+        // 一样是时间轴跳变, 原来只有小环 Cubic 的硬过渡 → 可闻"咔"。复用减延迟接缝的同一套
+        // 余弦交叉 (SinkRuntime.CosineWeight): 输出侧维护最近 seamK 帧的环形尾巴, Fill 检测到
+        // 丢弃后的首个数据块时开 seamK 帧淡化窗, 窗内第 f 帧与"第 f 帧之前 seamK 帧"按余弦
+        // 权重混合 (与 SinkRuntime 的 tail[have-k+f] 配对同约定, 两处接缝听感一致)。
+        readonly int seamK;               // 交叉窗帧数 (≈3ms, 同欠载软收尾)
+        readonly float[] seamTail;        // 环形尾巴: seamK 帧 × ch 交错; 只在输出线程访问
+        int seamTw;                       // 尾巴写槽 (下一帧写入的帧槽; 槽深恰为 seamK)
+        int seamFilled;                   // 尾巴已填帧数 (未满 seamK 前不做交叉)
+        int seamRemaining;                // 当前淡化窗剩余帧数 (输出线程)
+        // 不加 volatile 关键字: 访问一律走 Volatile/Interlocked (CS0420: volatile 字段的
+        // ref 引用在本项目当错误), 与 ClockGroup.active[] 同款。
+        int seamMarkCount;                // 丢弃后还需开淡化窗的 Fill 次数 (GroupTrim 跨线程置位)
         // 联动增益: 组内其他成员 holding 时本路降到 0.5 (-6dB), 保持声像居中而非偏到一侧。
         float linkGain = 1f;
         float linkGainTarget = 1f;
@@ -111,6 +124,9 @@ namespace StereoSplitter
             float fadeFrames = Math.Max(1f, 0.003f * src.WaveFormat.SampleRate);
             fadeStep = 1f / fadeFrames;
             decayCoef = (float)Math.Exp(-1.0 / fadeFrames);
+            // 批198: 接缝淡化窗与软收尾同为 3ms
+            seamK = Math.Max(1, (int)fadeFrames);
+            seamTail = new float[seamK * ch];
             if (mode == 0) fixedRatio = 1.0;
             else if (mode == 2)
             {
@@ -315,10 +331,25 @@ namespace StereoSplitter
                 int i1 = head;
                 int i2 = i1 + 1; if (i2 >= RingSize) i2 -= RingSize;
                 int i3 = i1 + 2; if (i3 >= RingSize) i3 -= RingSize;
+                // 批198: 淡化窗权重按帧算一次、全通道共用 (与相位同理, 通道间不得错开)。
+                // 尾巴槽深恰为 seamK → 待覆写槽就是"seamK 帧前"那一帧, 与 SinkRuntime 的
+                // tail[have-k+f] 配对同约定。尾巴未满 (起播头 3ms) 不交叉, 直接放行。
+                bool seamNow = seamRemaining > 0 && seamFilled >= seamK;
+                float seamW = 0f;
+                int seamOldSlot = 0;
+                if (seamNow)
+                {
+                    seamW = SinkRuntime.CosineWeight(seamK - seamRemaining, seamK);
+                    seamOldSlot = seamTw;
+                }
                 for (int c = 0; c < ch; c++)
                 {
                     int cb = c * RingSize;
-                    float v = Cubic(prev[c], ring[cb + i1], ring[cb + i2], ring[cb + i3], (float)phase) * gm;
+                    float raw = Cubic(prev[c], ring[cb + i1], ring[cb + i2], ring[cb + i3], (float)phase);
+                    if (seamNow)
+                        raw = seamTail[seamOldSlot * ch + c] * (1f - seamW) + raw * seamW;
+                    seamTail[seamTw * ch + c] = raw;
+                    float v = raw * gm;
                     if (v > 1f) v = 1f;
                     else if (v < -1f) v = -1f;
                     if (fadeIn < 1f) v *= fadeIn;   // 欠载恢复淡入: 与 lastOut 的衰减对称
@@ -326,6 +357,9 @@ namespace StereoSplitter
                     samples[baseIdx + c] = v;
                     sqAcc += v * v; nAcc++;
                 }
+                if (++seamTw >= seamK) seamTw = 0;
+                if (seamFilled < seamK) seamFilled++;
+                if (seamRemaining > 0) seamRemaining--;
                 if (fadeIn < 1f)
                 {
                     fadeIn += fadeStep;
@@ -398,6 +432,10 @@ namespace StereoSplitter
 
         void Fill()
         {
+            // 批198: 丢弃后的数据块从这里开始是新内容 —— 开接缝淡化窗 (见 MarkSeam)。
+            // 进行中的窗**不重启**: 重启会把渐变中段的混合值突然拽回旧内容 → 新的阶跃。
+            TryOpenSeam();
+
             int ch = channels;
             // 小环计数夹到 [0, RingSize]: 无论上游怎么抖, wantFrames 都不该越界
             if (count < 0) count = 0;
@@ -417,6 +455,19 @@ namespace StereoSplitter
                 idx++;
             }
             count += n;
+            // 入口检查之后、Read 之前 Discard 才落定的交错: 本次拿到的已是丢弃后的新数据,
+            // 真接缝就在本次数据开头 —— 就地补开窗 (见 MarkSeam 的时序说明)。
+            TryOpenSeam();
+        }
+
+        /// <summary>有丢弃标记则清掉并开窗; 进行中的窗不重启。</summary>
+        void TryOpenSeam()
+        {
+            if (Volatile.Read(ref seamMarkCount) > 0)
+            {
+                Volatile.Write(ref seamMarkCount, 0);
+                if (seamRemaining <= 0) seamRemaining = seamK;
+            }
         }
 
         void UpdateRatio()
@@ -535,6 +586,7 @@ namespace StereoSplitter
 
             int dropped = src.Discard(dropFrames * 4 * channels) / (4 * channels);
             if (dropped <= 0) return 0;
+            MarkSeam();
 
             System.Threading.Interlocked.Increment(ref trims);
             lastTrimTick = Environment.TickCount;
@@ -555,6 +607,18 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批198: 削峰丢弃后标记"下个数据块开头要做接缝淡化"。丢弃完成才置标记。Fill 的
+        /// **入口与 Read 后各查一次**: 与 Discard 并发交错时 (GroupTrim 来自别的线程),
+        /// 标记可能落在入口检查之后、Read 拿到的却已是新数据 —— 此时真接缝就在本次数据
+        /// 开头, 必须就地补开窗。两处都没看到的交错留给下一次 Fill (真接缝在两次 Fill 的
+        /// 数据交界上, 恰是下一 Fill 开头) —— 三种时序都有对应窗口, 宁多勿漏。
+        /// </summary>
+        void MarkSeam()
+        {
+            System.Threading.Interlocked.Exchange(ref seamMarkCount, 1);
+        }
+
+        /// <summary>
         /// 由 ClockGroup.TrimGroup / CompensateTrim 调用 (可能来自**另一个成员**的音频线程), 所以只碰自己的
         /// 缓冲, 且 smoothedTotal/smoothedMs 必须在 smoothSync 内改。各成员丢的帧数相同,
         /// 才不会破坏同一条捕获流的相对时间轴。
@@ -566,6 +630,7 @@ namespace StereoSplitter
             if (frames <= 0) return 0;
             int dropped = src.Discard(frames * 4 * channels) / (4 * channels);
             if (dropped <= 0) return 0;
+            MarkSeam();
 
             System.Threading.Interlocked.Increment(ref trims);
             lastTrimTick = Environment.TickCount;

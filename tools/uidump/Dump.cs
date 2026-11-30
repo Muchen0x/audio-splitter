@@ -724,6 +724,87 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批198 (P3-1): 削峰接缝淡化 —— 源码守卫 (MarkSeam 接线 + 共用 CosineWeight) + 运行时阶跃摊平。
+            if (args.Length >= 1 && args[0] == "seamfade198")
+            {
+                string repoF = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string dcpF = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoF, "src", "Audio", "DriftCorrectingProvider.cs"));
+                string sinkF = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoF, "src", "Audio", "SinkRuntime.cs"));
+
+                bool wireF = dcpF.Contains("void MarkSeam()")
+                    && dcpF.Contains("MarkSeam();")
+                    && dcpF.Contains("SinkRuntime.CosineWeight(seamK - seamRemaining, seamK)")
+                    && dcpF.Contains("seamTail[seamOldSlot * ch + c]")
+                    && sinkF.Contains("internal static float CosineWeight(int f, int k)")
+                    && sinkF.Contains("float w = CosineWeight(f, k);");
+                Console.Out.WriteLine("SEAMFADE198 wire=" + wireF
+                    + " verdict=" + (wireF ? "OK" : "FAIL<<<"));
+
+                // 运行时: 0.5 → 削峰 → -0.5 的内容突变必须被摊成渐变; 对照组硬跳仍能被抓到
+                bool runF = false;
+                try
+                {
+                    const int srF = 48000, chF = 2;
+                    var fmtF = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(srF, chF);
+                    Func<int, float, byte[]> constF = delegate(int nF, float vF)
+                    {
+                        var bF = new byte[nF * chF * 4];
+                        var fourF = BitConverter.GetBytes(vF);
+                        for (int iF = 0; iF < nF * chF; iF++) Buffer.BlockCopy(fourF, 0, bF, iF * 4, 4);
+                        return bF;
+                    };
+                    var gF = new ClockGroup(1000, srF, null); gF.MemberCount = 1;
+                    var b1F = new PcmRingBuffer(fmtF, 2000);
+                    var p1F = new DriftCorrectingProvider(b1F, 1000, chF, 0, 0, null, "L", 0, gF);
+                    b1F.AddSamples(constF(1900, 0.5f), 0, 1900 * chF * 4);
+                    var warmF = new float[800 * chF];
+                    p1F.Read(warmF, 0, warmF.Length);
+                    b1F.AddSamples(constF(800, -0.5f), 0, 800 * chF * 4);
+                    p1F.GroupTrim(1100);
+                    var outF = new float[500 * chF];
+                    p1F.Read(outF, 0, outF.Length);
+                    float maxStepF = 0f, prevF = 0.5f;
+                    bool midF = false;
+                    for (int fF = 0; fF < 500; fF++)
+                    {
+                        float vF = outF[fF * chF];
+                        float dF = Math.Abs(vF - prevF);
+                        if (dF > maxStepF) maxStepF = dF;
+                        if (Math.Abs(vF) < 0.45f) midF = true;
+                        prevF = vF;
+                    }
+                    // 对照组: 硬跳 (无削峰) 必须仍能被同一指标抓出
+                    var b2F = new PcmRingBuffer(fmtF, 2000);
+                    var p2F = new DriftCorrectingProvider(b2F, 1000, chF, 0, 0, null, "L", 0, null);
+                    b2F.AddSamples(constF(500, 0.5f), 0, 500 * chF * 4);
+                    b2F.AddSamples(constF(500, -0.5f), 0, 500 * chF * 4);
+                    var out2F = new float[1000 * chF];
+                    p2F.Read(out2F, 0, out2F.Length);
+                    float step2F = 0f;
+                    prevF = 0.5f;
+                    for (int fF = 0; fF < 1000; fF++)
+                    {
+                        float vF = out2F[fF * chF];
+                        float dF = Math.Abs(vF - prevF);
+                        if (dF > step2F) step2F = dF;
+                        prevF = vF;
+                    }
+                    runF = maxStepF < 0.05f && midF && step2F >= 0.5f
+                        && Math.Abs(outF[0] - 0.5f) < 0.01f && Math.Abs(outF[499 * chF] + 0.5f) < 0.01f;
+                    Console.Out.WriteLine("SEAMFADE198 maxStep=" + maxStepF.ToString("0.0000")
+                        + " ctrlStep=" + step2F.ToString("0.00"));
+                }
+                catch (Exception exF)
+                {
+                    Console.Out.WriteLine("SEAMFADE198 run exception=" + exF.Message);
+                }
+                Console.Out.WriteLine("SEAMFADE198 run=" + runF
+                    + " verdict=" + (runF ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             // 批193: 偶发子菜单被父浮层遮盖 —— 命中测试检查重叠区的顶层窗口。
             if (args.Length >= 1 && args[0] == "flyz193")
             {

@@ -67,6 +67,7 @@ namespace StereoSplitter
                 CaseClockGroupAlignment,
                 CaseTrimBlockedSignal,
                 CaseTrimEqualize,
+                CaseTrimSeamFade,
                 CaseLowWaterAdvice,
                 CaseLifecycleGate,
                 CaseLogClassify,
@@ -1191,6 +1192,84 @@ namespace StereoSplitter
         {
             try { SinkRuntime.CosineCrossfade(buf, frames, ch, tail, have); return true; }
             catch { return false; }
+        }
+
+        /// <summary>
+        /// 批198 (P3-1): 削峰丢弃的接缝淡化。削峰丢掉一段旧数据 = 时间轴跳变, 接缝两侧波形
+        /// 不相关 → 阶跃"咔"。与减延迟接缝 (CaseSeamCrossfade) 同一套余弦交叉: 恒值对撞的
+        /// 阶跃必须被摊成渐变。**对照组**不可省 —— 不削峰的硬跳要能被同一指标抓出阶跃,
+        /// 否则"最大单步小"可能只是信号本身平 (断言空转)。
+        /// </summary>
+        static void CaseTrimSeamFade()
+        {
+            Begin("批198 削峰接缝: 余弦交叉把丢弃处的阶跃摊成渐变");
+            const int sr = 48000, ch = 2;
+            int targetFrames = 1000;
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+
+            Func<int, float, byte[]> constFrames = delegate(int n, float v)
+            {
+                var b = new byte[n * ch * 4];
+                var four = BitConverter.GetBytes(v);
+                for (int i = 0; i < n * ch; i++) Buffer.BlockCopy(four, 0, b, i * 4, 4);
+                return b;
+            };
+
+            var g = new ClockGroup(targetFrames, sr, null); g.MemberCount = 1;
+            var b1 = new PcmRingBuffer(fmt, 2000);
+            var p1 = new DriftCorrectingProvider(b1, targetFrames, ch, 0, 0, null, "L", 0, g);
+
+            // 喂 1900 帧 0.5 并读出 800 帧 → 输出与尾巴都是 0.5; 再喂 800 帧 -0.5 (暂不读)
+            b1.AddSamples(constFrames(1900, 0.5f), 0, 1900 * ch * 4);
+            var warm = new float[800 * ch];
+            p1.Read(warm, 0, warm.Length);
+            b1.AddSamples(constFrames(800, -0.5f), 0, 800 * ch * 4);
+            // 削峰丢弃量盖过全部 0.5 残留 → 接缝正好落在 0.5 → -0.5 的内容突变处
+            int dropped = p1.GroupTrim(1100);
+            Check("削峰丢弃生效 (" + dropped + " 帧)", dropped == 1100);
+            Check("TrimCount == 1 (无自动削峰混入)", p1.TrimCount == 1);
+
+            // 削峰后剩 800 帧; 读 500 帧保持水位在 holding 闸门 (15% 目标) 之上,
+            // 否则尾部会进 holding 衰减, "新内容主导"测到的是衰减值
+            var outBuf = new float[500 * ch];
+            p1.Read(outBuf, 0, outBuf.Length);
+
+            float maxStep = 0f, prev = 0.5f;
+            bool mid = false;
+            for (int f = 0; f < 500; f++)
+            {
+                float v = outBuf[f * ch];
+                float d = Math.Abs(v - prev);
+                if (d > maxStep) maxStep = d;
+                if (Math.Abs(v) < 0.45f) mid = true;
+                prev = v;
+            }
+            Check("丢弃接缝无阶跃 (最大单步 < 0.05, 实为 " + maxStep.ToString("0.0000") + ")", maxStep < 0.05f);
+            Check("接缝前由旧内容主导", Math.Abs(outBuf[0] - 0.5f) < 0.01f);
+            Check("淡化窗后由新内容主导", Math.Abs(outBuf[499 * ch] + 0.5f) < 0.01f);
+            Check("接缝处存在过渡帧 (不是直接跳)", mid);
+            bool same = true;
+            for (int f = 0; f < 500; f++)
+                if (Math.Abs(outBuf[f * ch] - outBuf[f * ch + 1]) > 1e-6f) { same = false; break; }
+            Check("左右声道同权处理", same);
+
+            // 对照: 不削峰的硬跳必须能被同一指标抓出阶跃 (阶跃幅度 1.0)
+            var b2 = new PcmRingBuffer(fmt, 2000);
+            var p2 = new DriftCorrectingProvider(b2, targetFrames, ch, 0, 0, null, "L", 0, null);
+            b2.AddSamples(constFrames(500, 0.5f), 0, 500 * ch * 4);
+            b2.AddSamples(constFrames(500, -0.5f), 0, 500 * ch * 4);
+            var out2 = new float[1000 * ch];
+            p2.Read(out2, 0, out2.Length);
+            float step2 = 0f;
+            prev = 0.5f;
+            for (int f = 0; f < 1000; f++)
+            {
+                float v = out2[f * ch];
+                float d = Math.Abs(v - prev);
+                if (d > step2) step2 = d;
+                prev = v;
+            }
+            Check("对照组: 硬跳能被同一指标抓到 (最大单步 " + step2.ToString("0.00") + " ≥ 0.5)", step2 >= 0.5f);
         }
 
         /// <summary>

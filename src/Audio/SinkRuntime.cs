@@ -517,12 +517,22 @@ namespace StereoSplitter
             int baseIdx = have - k;      // 尾巴末尾与新区块头部对齐
             for (int f = 0; f < k; f++)
             {
-                float w = 0.5f - 0.5f * (float)Math.Cos(Math.PI * (f + 1) / (k + 1));
+                float w = CosineWeight(f, k);
                 int tb = (baseIdx + f) * ch;
                 int bb = f * ch;
                 for (int p = 0; p < ch; p++)
                     buf[bb + p] = tail[tb + p] * (1f - w) + buf[bb + p] * w;
             }
+        }
+
+        /// <summary>
+        /// 余弦交叉权重 (批198 抽出共用): w = 0.5 − 0.5·cos(π·(f+1)/(k+1)), f ∈ [0,k) 时
+        /// w 从 ≈0 平滑到 ≈1、两端斜率为 0。削峰接缝 (DriftCorrectingProvider) 与减延迟接缝
+        /// 共用同一函数, 两处听感一致。
+        /// </summary>
+        internal static float CosineWeight(int f, int k)
+        {
+            return 0.5f - 0.5f * (float)Math.Cos(Math.PI * (f + 1) / (k + 1));
         }
 
         /// <summary>捕获字节 → 交错 float。快路径 (32bit 浮点) 整块 BlockCopy, 与逐样本结果一致。</summary>
