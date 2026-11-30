@@ -602,6 +602,37 @@ namespace StereoSplitter
         }
     }
 
+    /// <summary>
+    /// 批184: 点主窗口任意组件时收起「更多」浮层。子菜单打开期间父弹层 AutoClose=false
+    /// (见 SettingsFlyout), 靠 ToolStripDropDown 自己的「点外部关闭」已经不够 —— 必须显式收口。
+    /// <para>延后一拍 BeginInvoke: 先让这次点击正常落到目标控件上, 再收浮层; 在 PreFilterMessage
+    /// 里同步 Close 会打乱 ToolStrip 的消息循环。始终 return false —— 绝不吞掉点击。</para>
+    /// </summary>
+    sealed class FlyoutOutsideClickRouter : IMessageFilter
+    {
+        const int WM_LBUTTONDOWN = 0x0201, WM_NCLBUTTONDOWN = 0x00A1;
+        readonly MainForm owner;
+
+        internal FlyoutOutsideClickRouter(MainForm owner) { this.owner = owner; }
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg != WM_LBUTTONDOWN && m.Msg != WM_NCLBUTTONDOWN) return false;
+            SettingsFlyout f = owner.ActiveFlyout;
+            if (f == null || f.IsDisposed || !f.Visible) return false;
+
+            // 点在浮层 / 子菜单 / 条目说明气泡 / 任何下拉内部都不关
+            Control hit = Control.FromChildHandle(m.HWnd);
+            for (Control c = hit; c != null; c = c.Parent)
+                if (c is ToolStripDropDown || c is RoundedTipForm) return false;
+
+            SettingsFlyout snapshot = f;   // 捕获点击前那个实例, 避免误关随后新开的弹层
+            try { owner.BeginInvoke((Action)(() => owner.DismissFlyouts(snapshot))); }
+            catch { }
+            return false;
+        }
+    }
+
     // 鼠标滚轮不改值的 NumericUpDown (只允许手动输入/上下按钮, 每次 ±Increment)
     class NoWheelNumeric : NumericUpDown
     {

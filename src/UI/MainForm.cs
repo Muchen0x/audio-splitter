@@ -133,6 +133,8 @@ namespace StereoSplitter
         /// <summary>标题栏高度 (设计像素)。实际高度用 <c>Padding.Top</c> —— 它已被 ScaleForm 缩放。</summary>
         const int TitleBarDesignHeight = 32;
         SettingsFlyout settingsFlyout;     // 打开中的"更多"弹层 (null = 未打开)
+        /// <summary>批184: 「点外部」消息过滤器读取当前浮层 (快照后交给 DismissFlyouts)。</summary>
+        internal SettingsFlyout ActiveFlyout { get { return settingsFlyout; } }
         ToolTip tipTop;                    // 顶部控件提示 (需要随状态刷新设置按钮的文案)
         /// <summary>
         /// 规格行标注的提示文案 (批154/156d)。**显示什么就说明什么** (用户要求): 逐条讲
@@ -398,6 +400,9 @@ namespace StereoSplitter
             AddMessageFilter(new VolumeWheelRouter());
             // 点到空白处 (标签/面板/卡片底色) 时把焦点交回整个窗口, 别让它赖在最后那个输入框里
             AddMessageFilter(new FocusParkRouter());
+            // 批184: 失焦 (Alt+Tab / 切到别的程序) 与点主窗口任意组件时, 统一收起浮层与下拉
+            Deactivate += MainForm_Deactivate;
+            AddMessageFilter(new FlyoutOutsideClickRouter(this));
 
             // 上下可拖动面板: 内容区 | 深色缝隙 | 日志区 (参照 tk.PanedWindow)
             // FixedPanel=Panel2: 窗口变矮时先收缩上面的内容区, 日志区高度保持不变
@@ -3088,6 +3093,27 @@ namespace StereoSplitter
             sinkRestartTick = new int[0];
             sinkRestarting = new bool[0];
             DisarmSinkRetry();
+        }
+
+        /// <summary>批184: 主窗体失焦时把浮层 / 子菜单 / 气泡与所有下拉一起收干净。</summary>
+        void MainForm_Deactivate(object sender, EventArgs e)
+        {
+            DismissFlyouts(null);
+        }
+
+        /// <summary>
+        /// 批184: 浮层收起的统一收口。<paramref name="only"/> = 点击发生瞬间快照的弹层,
+        /// 避免延后一拍后误关用户随即新开的那一个。
+        /// </summary>
+        internal void DismissFlyouts(SettingsFlyout only)
+        {
+            SettingsFlyout f = only ?? settingsFlyout;
+            if (f != null && !f.IsDisposed) f.Dismiss();
+            if (cmbDefault != null) cmbDefault.CloseDropDown();
+            if (cmbLatency != null) cmbLatency.CloseDropDown();
+            if (cmbSpec != null) cmbSpec.CloseDropDown();
+            for (int i = 0; i < cards.Count; i++)
+                if (cards[i] != null && cards[i].cmbDevice != null) cards[i].cmbDevice.CloseDropDown();
         }
 
         /// <summary>注册进程级消息过滤器并留住引用 (R-10: 关窗时按它逐个摘除)。</summary>

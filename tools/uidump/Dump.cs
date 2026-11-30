@@ -432,11 +432,103 @@ namespace StereoSplitter
                         + " valueClip=" + valueClipFix + " verdict="
                         + (dismissSrc && centeredMsg && valueClipFix ? "OK" : "FAIL<<<"));
 
+                    string ctlSrc184 = System.IO.File.Exists(System.IO.Path.Combine(uiDir169, "Controls.cs"))
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(uiDir169, "Controls.cs")) : "";
+                    string mfSrc184 = System.IO.File.Exists(System.IO.Path.Combine(uiDir169, "MainForm.cs"))
+                        ? System.IO.File.ReadAllText(System.IO.Path.Combine(uiDir169, "MainForm.cs")) : "";
+                    bool wire184 = ctlSrc184.Contains("class FlyoutOutsideClickRouter")
+                        && mfSrc184.Contains("Deactivate += MainForm_Deactivate")
+                        && mfSrc184.Contains("AddMessageFilter(new FlyoutOutsideClickRouter(this))")
+                        && mfSrc184.Contains("internal void DismissFlyouts")
+                        && flySrc169.Contains("internal void Dismiss()")
+                        && flySrc169.Contains("internal bool ContainsScreenPoint");
+                    Console.Out.WriteLine("SPEC-DISMISS-WIRE ok=" + wire184
+                        + " verdict=" + (wire184 ? "OK" : "FAIL<<<"));
+
                     fy2.ReturnControls();
                     fy2.Close();
                 }
+
                 mf2.Close();
                 try { System.IO.Directory.Delete(spDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
+            // 批184: 浮层失焦 / 点主窗口组件收起 —— 走真实 OpenSettings 路径, 不手工构造弹层。
+            // 消息过滤器只手工调用 PreFilterMessage: 检查它不吞点击且确实排了 Dismiss。
+            if (args.Length >= 1 && args[0] == "flydismiss")
+            {
+                string fdDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fd-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(fdDir);
+                Type apFd = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setApFd = (fn, v) =>
+                    apFd.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setApFd("dataDir", fdDir); setApFd("portable", true);
+                setApFd("resolved", true); setApFd("resolveNote", null);
+
+                var mfFd = new MainForm();
+                mfFd.StartPosition = FormStartPosition.Manual;
+                mfFd.Location = new Point(60, 80);
+                mfFd.TopMost = true;
+                mfFd.Show(); mfFd.Activate();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                var clickFd = typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+                Control gearFd = Field(mfFd, "btnSettings") as Control;
+                Func<object> flyNow = () => Field(mfFd, "settingsFlyout");
+                Func<bool> flyVisible = () =>
+                {
+                    object o = flyNow();
+                    if (o == null) return false;
+                    PropertyInfo pi = o.GetType().GetProperty("Visible");
+                    return pi != null && (bool)pi.GetValue(o, null);
+                };
+                Action pumpFd = () =>
+                {
+                    for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                };
+
+                clickFd.Invoke(gearFd, new object[] { EventArgs.Empty });
+                pumpFd();
+                bool opened184 = flyVisible();
+                Console.Out.WriteLine("FLYDISMISS-OPEN open=" + opened184
+                    + " verdict=" + (opened184 ? "OK" : "FAIL<<<"));
+
+                // (a) 点主窗口组件: 过滤器的 HWnd 指向主窗体, 鼠标也放在主窗内 (浮层外)
+                var filtersFd = Field(mfFd, "msgFilters") as System.Collections.IList;
+                IMessageFilter routerFd = null;
+                if (filtersFd != null)
+                    foreach (object o in filtersFd)
+                        if (o.GetType().Name == "FlyoutOutsideClickRouter") routerFd = (IMessageFilter)o;
+                Point oldCursorFd = Cursor.Position;
+                Cursor.Position = new Point(90, 120);
+                var msgFd = new Message();
+                msgFd.Msg = 0x0201; msgFd.HWnd = mfFd.Handle;
+                bool swallowed = false;
+                if (routerFd != null) swallowed = routerFd.PreFilterMessage(ref msgFd);
+                pumpFd();
+                bool closedByClick = !flyVisible();
+                Console.Out.WriteLine("FLYDISMISS-CLICK router=" + (routerFd != null)
+                    + " swallowed=" + swallowed + " closed=" + closedByClick
+                    + " verdict=" + (routerFd != null && !swallowed && closedByClick ? "OK" : "FAIL<<<"));
+                Cursor.Position = oldCursorFd;
+
+                // (b) Alt+Tab 失焦: 重开一次, 直接走 Deactivate 处理
+                System.Threading.Thread.Sleep(400);   // 过 250ms 闸: 这次是真要重新打开
+                clickFd.Invoke(gearFd, new object[] { EventArgs.Empty });
+                pumpFd();
+                bool reopened184 = flyVisible();
+                MethodInfo deactFd = typeof(MainForm).GetMethod("MainForm_Deactivate",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                if (deactFd != null) deactFd.Invoke(mfFd, new object[] { mfFd, EventArgs.Empty });
+                pumpFd();
+                bool closedByDeact = !flyVisible();
+                Console.Out.WriteLine("FLYDISMISS-DEACT reopen=" + reopened184 + " closed=" + closedByDeact
+                    + " verdict=" + (reopened184 && closedByDeact ? "OK" : "FAIL<<<"));
+
+                mfFd.Close();
+                try { System.IO.Directory.Delete(fdDir, true); } catch { }
                 Environment.Exit(0);
             }
 

@@ -101,6 +101,30 @@ namespace StereoSplitter
         internal Control Content { get { return content; } }
         readonly Panel content;
 
+        /// <summary>
+        /// 统一收起: 子菜单 → 气泡 → 父弹层。供 MainForm.Deactivate / 「点外部」消息过滤器调用。
+        /// <para>顺序不能反 —— 子菜单 Closed 里恢复 AutoClose 并 Hide 条目说明气泡; 父层 Closed
+        /// 会再关一次子菜单并归还借来的控件。</para>
+        /// </summary>
+        internal void Dismiss()
+        {
+            if (IsDisposed) return;
+            if (profileMenu != null && !profileMenu.IsDisposed) { try { profileMenu.Close(); } catch { } }
+            if (specMenu != null && !specMenu.IsDisposed) { try { specMenu.Close(); } catch { } }
+            if (!AutoClose) AutoClose = true;
+            if (Visible) Close();
+        }
+
+        /// <summary>屏幕点是否落在本弹层 / 任一子菜单 (含条目说明气泡) 内 —— 「点外部」判定。</summary>
+        internal bool ContainsScreenPoint(Point p)
+        {
+            if (IsDisposed || !Visible) return false;
+            if (Bounds.Contains(p)) return true;
+            if (profileMenu != null && profileMenu.ContainsScreenPoint(p)) return true;
+            if (specMenu != null && specMenu.ContainsScreenPoint(p)) return true;
+            return false;
+        }
+
         /// <param name="controls">顺序与 <see cref="MainForm.SettingsControls"/> 严格一致:
         /// 0 缓冲档位标签 (不再使用) / 1 缓冲档位下拉 / 2 自动时钟校正 / 3 捕获消音
         /// / 4 关闭进托盘 / 5 延迟校准。</param>
@@ -651,6 +675,13 @@ namespace StereoSplitter
             FlyoutChrome.RoundRegion(this);
         }
 
+        /// <summary>屏幕点是否落在子菜单或条目说明气泡内 (「点外部」统一判定用)。</summary>
+        internal bool ContainsScreenPoint(Point p)
+        {
+            return !IsDisposed && Visible &&
+                (Bounds.Contains(p) || (itemTip != null && itemTip.Visible && itemTip.Bounds.Contains(p)));
+        }
+
         protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
         {
             itemTip.Hide();
@@ -851,6 +882,13 @@ namespace StereoSplitter
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FlyoutChrome.Apply(this); }
         protected override void OnOpened(EventArgs e) { base.OnOpened(e); FlyoutChrome.Apply(this); }
         protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FlyoutChrome.RoundRegion(this); }
+        /// <summary>屏幕点是否落在子菜单或条目说明气泡内 (「点外部」统一判定用)。</summary>
+        internal bool ContainsScreenPoint(Point p)
+        {
+            return !IsDisposed && Visible &&
+                (Bounds.Contains(p) || (itemTip != null && itemTip.Visible && itemTip.Bounds.Contains(p)));
+        }
+
         protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
         {
             itemTip.Hide();
