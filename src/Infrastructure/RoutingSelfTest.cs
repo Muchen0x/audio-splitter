@@ -65,6 +65,7 @@ namespace StereoSplitter
                 CaseSeamCrossfade,
                 CaseClockGroupAlignment,
                 CaseTrimBlockedSignal,
+                CaseLowWaterAdvice,
                 CaseLifecycleGate,
                 CaseLogClassify,
                 CaseSessionLogClear,
@@ -1315,6 +1316,33 @@ namespace StereoSplitter
             int dropped = g.TrimGroup(drop, keep);
             Check("两路都有余量 → 组级削峰成功 (" + dropped + " 帧)", dropped > 0);
             Check("成功削峰后信号清零", g.TrimBlockedMs == 0 && p1.TrimBlockedMs == 0);
+        }
+
+        /// <summary>
+        /// 批182: 用户实证 "23ms / 目标 80ms (低于 30%)" 只报现象不给办法。低水位告警必须自带
+        /// **分档改善建议**: 非标准档调高缓冲 (标准 100ms 为最稳), 已是标准档查设备链路;
+        /// 同时钉死"偶发可忽略"避免用户为启动瞬间的一条日志折腾设备。
+        /// 建议文案集中在 provider 静态函数, 不打开音频端点即可断言。
+        /// </summary>
+        static void CaseLowWaterAdvice()
+        {
+            Begin("批182 低水位告警改善建议: 分档文案 + 分级不变");
+            string m80 = DriftCorrectingProvider.LowWaterMessage(23, 80);
+            Check("80ms 档保留数值/目标/风险说明",
+                m80.Contains("调节水位 23ms / 目标 80ms") && m80.Contains("低于 30%") && m80.Contains("欠载断音"));
+            Check("80ms 档给出调高档位建议", m80.Contains("从「低」调高到「标准 100ms」"));
+            Check("80ms 档提示 USB/蓝牙换有线", m80.Contains("USB/蓝牙声卡优先换有线输出"));
+            Check("偶发可忽略/反复才处理", m80.Contains("偶发一次可忽略"));
+            string m65 = DriftCorrectingProvider.LowWaterMessage(15, 65);
+            Check("65ms 档给出低/标准建议", m65.Contains("从「极低」调高到「低 80ms」或「标准 100ms」"));
+            string m60 = DriftCorrectingProvider.LowWaterMessage(12, 60);
+            Check("60ms 档给出调高档位建议", m60.Contains("低 80ms") && m60.Contains("标准 100ms"));
+            string m100 = DriftCorrectingProvider.LowWaterMessage(28, 100);
+            Check("100ms 档不再建议调档, 改查链路",
+                m100.Contains("已是最稳的「标准 100ms」档") && m100.Contains("USB/蓝牙链路"));
+            Check("告警分级仍 Warning (写盘/染色不受建议影响)",
+                SessionLog.Classify(m80) == LogLevel.Warning &&
+                LogTextBox.KindFor(m80) == LogTextBox.LogKind.Warning);
         }
 
         /// <summary>

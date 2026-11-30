@@ -447,8 +447,7 @@ namespace StereoSplitter
                 if (!lowWarned && WarnAllowed(ref lastLowWarnTick))
                 {
                     lowWarned = true;
-                    Report("[警告] 缓冲水位偏低: 调节水位 " + smoothedMs + "ms / 目标 " + MsOf(targetSamples, sr) +
-                        "ms (低于 30%)，可能出现欠载断音");
+                    Report(LowWaterMessage(smoothedMs, MsOf(targetSamples, sr)));
                 }
             }
             else if (lowWarned && st >= targetSamples * 0.6)
@@ -475,6 +474,33 @@ namespace StereoSplitter
         static int MsOf(double frames, int sr)
         {
             return sr > 0 ? (int)(frames * 1000 / sr) : 0;
+        }
+
+        /// <summary>
+        /// 批182: 低水位告警只说"偏低"不够 —— 用户实证 23ms/目标80ms 仍不知道该怎么办。
+        /// 按目标 ms 反推当前档位 (标准100/低80/极低65/超低·极限60, 见 AudioEngine.DriftTargetMs),
+        /// 给出**下一步具体动作**: 非标准档先调高档位给缓冲留余量, 已是标准档则查设备链路。
+        /// 文案集中在静态函数里, selftest / 探针可直接断言, 不用打开音频端点。
+        /// </summary>
+        internal static string LowWaterAdvice(int targetMs)
+        {
+            const string wired = "USB/蓝牙声卡优先换有线输出";
+            if (targetMs >= 100)
+                return "已是最稳的「标准 100ms」档，请检查 USB/蓝牙链路：" + wired
+                    + "，避开同一 USB 总线上的高占用设备";
+            if (targetMs >= 80)
+                return "把「设置 → 延迟档位」从「低」调高到「标准 100ms」；" + wired;
+            if (targetMs >= 65)
+                return "把「设置 → 延迟档位」从「极低」调高到「低 80ms」或「标准 100ms」；" + wired;
+            return "把「设置 → 延迟档位」调高到「低 80ms」或「标准 100ms」；" + wired;
+        }
+
+        /// <summary>低水位告警全文。前缀保持 "[警告] …:" 不变, 不影响分级与去重键。</summary>
+        internal static string LowWaterMessage(int smoothedMs, int targetMs)
+        {
+            return "[警告] 缓冲水位偏低: 调节水位 " + smoothedMs + "ms / 目标 " + targetMs +
+                "ms (低于 30%)，可能出现欠载断音；改善建议：" + LowWaterAdvice(targetMs) +
+                "；偶发一次可忽略，反复出现或伴随欠载再处理";
         }
 
         /// <summary>

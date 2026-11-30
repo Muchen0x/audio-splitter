@@ -5839,6 +5839,23 @@ namespace StereoSplitter
                     + ((nestedWarn && nestedErrZero && clsOk) ? "OK" : "FAIL<<<"));
                 clearBtn156.PerformClick();
 
+                // (b2c) LOWADVICE 批182: 用户实证 "23ms / 目标 80ms" 告警只有现象没有办法。
+                // 分档建议直接在 provider 静态函数生成 (不打开声卡), 这里钉住两点: ① 80ms 档
+                // 必须指向「标准 100ms」+ 有线输出; ② 带 [[5]] 嵌套路标记时仍是 WARNING,
+                // 别让改善建议被当成 INFO 染灰 (批181 已修, 这里顺手防回退)。
+                string lowMsg80 = DriftCorrectingProvider.LowWaterMessage(23, 80);
+                string lowMsg100 = DriftCorrectingProvider.LowWaterMessage(28, 100);
+                bool lowAdvice80 = lowMsg80.Contains("目标 80ms") && lowMsg80.Contains("从「低」调高到「标准 100ms」")
+                    && lowMsg80.Contains("USB/蓝牙声卡优先换有线输出") && lowMsg80.Contains("偶发一次可忽略");
+                bool lowAdvice100 = lowMsg100.Contains("已是最稳的「标准 100ms」档")
+                    && lowMsg100.Contains("USB/蓝牙链路");
+                string nestedLow = "[[5]] " + lowMsg80;
+                bool lowCatOk = Infrastructure.SessionLog.Classify(nestedLow) == Infrastructure.LogLevel.Warning
+                    && LogTextBox.KindFor(nestedLow) == LogTextBox.LogKind.Warning;
+                Console.Out.WriteLine("LOWADVICE 80=" + lowAdvice80 + " 100=" + lowAdvice100
+                    + " nestedCat=" + lowCatOk + " verdict="
+                    + ((lowAdvice80 && lowAdvice100 && lowCatOk) ? "OK" : "FAIL<<<"));
+
                 // (b3) RUNWATER 批156g/156j: 规格行状态字两拍交替 (有水位: 数值↔判定词,
                 // 不显示「运行中」拍) —— 判定阈值/逐路条目文案 (静态函数, 不依赖引擎) +
                 // 交替计时器 (存在/5s/Ready 不跑) + RunStateTipText 讲交替与「运行中」兜底。
