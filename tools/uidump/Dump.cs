@@ -542,6 +542,85 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批189: 覆盖保存确认框 —— 与「保存当前配置」同款自绘弹窗, 落点在主窗口中心。
+            if (args.Length >= 1 && args[0] == "confirm189")
+            {
+                var anchor189 = new Rectangle(120, 100, 900, 620);
+                using (var dlg189 = new SpecConfirmDialog(
+                    SpecConfirmDialog.ConfirmMessage("配置甲"),
+                    SpecConfirmDialog.ConfirmHint, "保存当前配置", anchor189))
+                {
+                    dlg189.Show();
+                    dlg189.Activate();
+                    for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                    var yes189 = Field(dlg189, "btnYes") as RoundButton;
+                    var no189 = Field(dlg189, "btnNo") as RoundButton;
+                    var close189 = Field(dlg189, "titleClose") as CaptionButton;
+                    Control msg189 = null, warn189 = null;
+                    foreach (Control c189 in dlg189.Controls)
+                    {
+                        if (!(c189 is Label)) continue;
+                        string t189 = ((Label)c189).Text;
+                        if (t189 == SpecConfirmDialog.ConfirmMessage("配置甲")) msg189 = c189;
+                        else if (t189 == SpecConfirmDialog.ConfirmHint) warn189 = c189;
+                    }
+                    bool style189 = dlg189.Text == "保存当前配置"
+                        && dlg189.FormBorderStyle == FormBorderStyle.None
+                        && close189 != null && close189.Visible
+                        && close189.Top == 0 && close189.Height == Dpi.S(32)
+                        && close189.Right <= dlg189.ClientSize.Width;
+                    bool text189 = msg189 != null && warn189 != null
+                        && msg189.Bottom <= warn189.Top
+                        && msg189.Left == Dpi.S(16) && warn189.Left == msg189.Left
+                        && warn189.ForeColor == Color.FromArgb(124, 130, 138);
+                    bool buttons189 = yes189 != null && no189 != null
+                        && yes189.Text == "是" && no189.Text == "否"
+                        && yes189.Top == no189.Top && yes189.Right < no189.Left
+                        && yes189.Outline && no189.Outline
+                        && warn189 != null && warn189.Bottom <= yes189.Top;
+                    Rectangle work189 = Screen.FromRectangle(anchor189).WorkingArea;
+                    Point expected189 = SpecConfirmDialog.CenterOver(anchor189, dlg189.Size, work189);
+                    bool centered189 = Math.Abs(dlg189.Location.X - expected189.X) <= 2
+                        && Math.Abs(dlg189.Location.Y - expected189.Y) <= 2;
+                    Console.Out.WriteLine("CONFIRM189 style copy=" + style189 + " text=" + text189
+                        + " buttons=" + buttons189 + " centered=" + centered189
+                        + " loc=" + dlg189.Location + " expected=" + expected189
+                        + " verdict=" + (style189 && text189 && buttons189 && centered189 ? "OK" : "FAIL<<<"));
+
+                    // 实拍一张, 对照「保存当前配置」截图检查标题栏/按钮观感。
+                    string shot189 = "confirm189.png";
+                    using (var bmp = new Bitmap(dlg189.Width, dlg189.Height))
+                    {
+                        using (var g = Graphics.FromImage(bmp))
+                            g.CopyFromScreen(dlg189.Location, Point.Empty, dlg189.Size);
+                        bmp.Save(shot189, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    Console.Out.WriteLine("CONFIRM189 shot -> " + shot189);
+                }
+
+                string repo189 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string cfg189 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo189, "src", "UI", "MainForm.Config.cs"));
+                string dlgSrc189 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo189, "src", "UI", "SpecConfirmDialog.cs"));
+                int start189 = cfg189.IndexOf("void OverwriteSpecProfile(string id)");
+                int end189 = start189 >= 0 ? cfg189.IndexOf("/// <summary>", start189 + 1) : -1;
+                string method189 = start189 >= 0 && end189 > start189
+                    ? cfg189.Substring(start189, end189 - start189) : "";
+                bool wired189 = method189.Contains("ShowConfigConfirm(")
+                    && method189.Contains("SpecConfirmDialog.ConfirmMessage(name)")
+                    && method189.Contains("SpecConfirmDialog.ConfirmHint")
+                    && !method189.Contains("MessageBoxButtons.YesNo")
+                    && cfg189.Contains("new SpecConfirmDialog(message, hint, caption, Bounds)")
+                    && dlgSrc189.Contains("CaptionButton(CaptionGlyph.Close)")
+                    && dlgSrc189.Contains("RoundButton")
+                    && dlgSrc189.Contains("CenterOver(parentBounds");
+                Console.Out.WriteLine("CONFIRM189 wire=" + wired189
+                    + " verdict=" + (wired189 ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             if (args.Length >= 1 && args[0] == "subpickdiag")
             {
                 string dpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),

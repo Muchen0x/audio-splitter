@@ -56,6 +56,7 @@ namespace StereoSplitter
                 CaseValidateWarnings,
                 CaseLaneSettingsCodecBounds,
                 CaseSpecProfileStore,
+                CaseSpecConfirmDialog,
                 CaseCompileUsesFreshSinkVolume,
                 CaseCommandLineParsing,
                 CaseTrimWindowWatchdog,
@@ -736,6 +737,32 @@ namespace StereoSplitter
                 try { if (File.Exists(livePath)) File.Delete(livePath); } catch { }
                 try { if (File.Exists(profilePath)) File.Delete(profilePath); } catch { }
             }
+        }
+
+        /// <summary>
+        /// 批189: 右键覆盖确认框的文案与居中几何。UI 实例化与按钮命中交给 uidump 探针,
+        /// 这里只跑纯函数 —— selftest 必须能在无声卡/CI 下运行。
+        /// </summary>
+        static void CaseSpecConfirmDialog()
+        {
+            Begin("覆盖保存确认框文案与居中 (批189)");
+            Check("主提示文案", SpecConfirmDialog.ConfirmMessage("配置甲")
+                == "确定把当前设置覆盖保存到「配置甲」？");
+            Check("警告文案", SpecConfirmDialog.ConfirmHint == "原有内容将被替换，不可撤销。");
+
+            var work = new System.Drawing.Rectangle(0, 0, 1920, 1040);
+            var size = new System.Drawing.Size(330, 170);
+            var p = SpecConfirmDialog.CenterOver(
+                new System.Drawing.Rectangle(100, 120, 900, 600), size, work);
+            Check("落在主窗口中心", p.X == 385 && p.Y == 335);
+
+            var leftTop = SpecConfirmDialog.CenterOver(
+                new System.Drawing.Rectangle(-800, -600, 900, 600), size, work);
+            Check("越界夹到工作区左上", leftTop.X == work.Left && leftTop.Y == work.Top);
+            var rightBottom = SpecConfirmDialog.CenterOver(
+                new System.Drawing.Rectangle(3000, 2000, 900, 600), size, work);
+            Check("越界夹到工作区右下",
+                rightBottom.X == work.Right - size.Width && rightBottom.Y == work.Bottom - size.Height);
         }
 
         /// <summary>

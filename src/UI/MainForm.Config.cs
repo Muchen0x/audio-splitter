@@ -53,6 +53,27 @@ namespace StereoSplitter
             }
         }
 
+        /// <summary>
+        /// 批189: 右键覆盖保存的二次确认改用与「保存当前配置」同一套自绘弹窗 (见 SpecConfirmDialog),
+        /// 位置按主窗口 Bounds 居中 —— 原生 MessageBox 加 1px 锚点窗在浮层未收时看着偏在左上。
+        /// 浮层按批186约定临时移出屏幕, 关框后恢复, 不因弹框收起父浮层。
+        /// </summary>
+        DialogResult ShowConfigConfirm(string message, string hint, string caption)
+        {
+            bool suspended = settingsFlyout != null && !settingsFlyout.IsDisposed;
+            if (suspended) settingsFlyout.SuspendForModal();
+            using (var dlg = new SpecConfirmDialog(message, hint, caption, Bounds))
+            {
+                try { return dlg.ShowDialog(this); }
+                finally
+                {
+                    if (suspended && settingsFlyout != null && !settingsFlyout.IsDisposed)
+                        settingsFlyout.RestoreFromModal();
+                    try { Activate(); } catch { }
+                }
+            }
+        }
+
         /// <summary>只在停止态可加载/删除: 运行中切设备/规格会撞上正在跑的引擎。</summary>
         bool CanEditSpecProfiles()
         {
@@ -145,17 +166,18 @@ namespace StereoSplitter
 
         /// <summary>
         /// 批188: 右键配置项 → 把当前设置覆盖保存到该项 (不弹名称框, 沿用该项名字与 id)。
-        /// 覆盖不可撤销, 先二次确认; 底层走 specStore.Save(name, snap, id) 的覆盖分支,
-        /// 与原 SaveSpecProfile 同源抓快照, 因此 Active 也会切到被覆盖项 (与保存新配置一致)。
+        /// 覆盖不可撤销, 先二次确认; 批189 确认框换成与「保存当前配置」同款的自绘弹窗,
+        /// 文案拆成主提示 + 灰字警告两行, 在主窗口正中弹出, 选「是」才覆盖。
+        /// 底层走 specStore.Save(name, snap, id) 的覆盖分支, 与原 SaveSpecProfile 同源抓快照,
+        /// 因此 Active 也会切到被覆盖项 (与保存新配置一致)。
         /// </summary>
         void OverwriteSpecProfile(string id)
         {
             if (specStore == null || string.IsNullOrEmpty(id)) return;
             string name = specStore.NameOf(id);
             if (name == null) return;
-            if (ShowConfigMessageBox(
-                    "确定把当前设置覆盖保存到「" + name + "」？原有内容将被替换，不可撤销。",
-                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if (ShowConfigConfirm(SpecConfirmDialog.ConfirmMessage(name),
+                    SpecConfirmDialog.ConfirmHint, Text) != DialogResult.Yes)
                 return;
 
             if (!SyncSettingsDict())
