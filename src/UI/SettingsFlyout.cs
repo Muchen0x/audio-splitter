@@ -123,18 +123,37 @@ namespace StereoSplitter
         /// </summary>
         Point modalSavedLocation;
         bool modalHidden;
+
+        // 批191: 不能直接给**可见的** ToolStripDropDown 赋 Location —— WinForms 会把
+        // 负坐标钳到 (0,0) (诊断实测: 原位置 492,196 → 赋值 -30000,-30000 → 得到 0,0),
+        // 于是"临时移出屏幕"变成"浮窗飘到屏幕左上角"。直接走 Win32 SetWindowPos 移动
+        // 顶层窗口, 绕开 ToolStripDropDown 的位置钳制; 不 Close / 不 Visible=false ——
+        // 那两条路都会进 Closed, 把借来的控件还回主界面并释放浮层, 弹完框回不来。
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint uFlags);
+        const uint SWP_NOSIZE = 0x0001, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010;
+        const uint ModalMoveFlags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        const int ModalOffscreen = -30000;
+
+        static void MoveModal(IntPtr hwnd, Point p)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try { SetWindowPos(hwnd, IntPtr.Zero, p.X, p.Y, 0, 0, ModalMoveFlags); } catch { }
+        }
+
         internal void SuspendForModal()
         {
             if (IsDisposed || modalHidden) return;
             modalSavedLocation = Location;
             modalHidden = true;
-            try { Location = new Point(-30000, -30000); } catch { }
+            if (IsHandleCreated) MoveModal(Handle, new Point(ModalOffscreen, ModalOffscreen));
         }
         internal void RestoreFromModal()
         {
             if (!modalHidden || IsDisposed) return;
             modalHidden = false;
-            try { Location = modalSavedLocation; } catch { }
+            if (IsHandleCreated) MoveModal(Handle, modalSavedLocation);
         }
 
         /// <summary>屏幕点是否落在本弹层 / 任一子菜单 (含条目说明气泡) 内 —— 「点外部」判定。</summary>

@@ -42,6 +42,77 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 批191: 右键覆盖保存时「更多」浮层飘到屏幕左上角。根因是给**可见**的
+            // ToolStripDropDown 赋负 Location 被 WinForms 钳到 (0,0), 批186 的
+            // SuspendForModal 没能把浮层移出屏幕。这里走真实 OpenSettings 路径,
+            // 断言移出/移回全程浮层不关闭、借来的控件不归还。
+            if (args.Length >= 1 && args[0] == "flypos191")
+            {
+                string fpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-fp-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(fpDir);
+                Type apFp = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setFp = (fn, v) =>
+                    apFp.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setFp("dataDir", fpDir); setFp("portable", true);
+                setFp("resolved", true); setFp("resolveNote", null);
+                var mfFp = new MainForm();
+                mfFp.StartPosition = FormStartPosition.Manual;
+                mfFp.Location = new Point(360, 160);
+                mfFp.Show(); mfFp.Activate();
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                mfFp.GetType().GetMethod("OpenSettings", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(mfFp, null);
+                for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                var flyFp = Field(mfFp, "settingsFlyout") as SettingsFlyout;
+                Point openFp = flyFp != null ? flyFp.Location : Point.Empty;
+                bool openedFp = flyFp != null && flyFp.Visible && openFp.X > 0 && openFp.Y > 0;
+
+                // 模拟子菜单打开: AutoClose=false —— 模态框期间浮层应保持这个状态
+                if (flyFp != null) flyFp.AutoClose = false;
+                if (flyFp != null) flyFp.SuspendForModal();
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                Point suspendFp = flyFp != null ? flyFp.Location : Point.Empty;
+                bool offscreenFp = suspendFp.X < -10000 && suspendFp.Y < -10000;
+                bool keptFp = flyFp != null && flyFp.Visible && !flyFp.IsDisposed
+                    && Field(mfFp, "settingsFlyout") == flyFp && flyFp.Controls.Count > 0;
+
+                // 模态框夺焦点时浮层仍须停在外面 (以前被钳到 0,0 就露在左上角)
+                using (var dlgFp = new Form())
+                {
+                    dlgFp.StartPosition = FormStartPosition.Manual;
+                    dlgFp.Location = new Point(500, 300);
+                    dlgFp.Show(mfFp); dlgFp.Activate();
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                }
+                bool stillOffFp = flyFp != null && flyFp.Location.X < -10000 && flyFp.Visible;
+
+                if (flyFp != null) flyFp.RestoreFromModal();
+                for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+                Point backFp = flyFp != null ? flyFp.Location : Point.Empty;
+                bool restoredFp = backFp == openFp && flyFp != null && flyFp.Visible
+                    && !flyFp.IsDisposed && Field(mfFp, "settingsFlyout") == flyFp
+                    && flyFp.Controls.Count > 0;
+                Console.Out.WriteLine("FLYPOS191 open=" + openFp + " suspend=" + suspendFp
+                    + " back=" + backFp + " opened=" + openedFp + " offscreen=" + offscreenFp
+                    + " kept=" + keptFp + " stillOff=" + stillOffFp + " restored=" + restoredFp
+                    + " verdict=" + (openedFp && offscreenFp && keptFp && stillOffFp && restoredFp
+                        ? "OK" : "FAIL<<<"));
+
+                string repoFp = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string flySrcFp = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repoFp, "src", "UI", "SettingsFlyout.cs"));
+                bool setWinPosFp = flySrcFp.Contains("SetWindowPos(hwnd, IntPtr.Zero, p.X, p.Y")
+                    && !flySrcFp.Contains("Location = new Point(-30000, -30000)");
+                Console.Out.WriteLine("FLYPOS191 wire=" + setWinPosFp
+                    + " verdict=" + (setWinPosFp ? "OK" : "FAIL<<<"));
+
+                if (flyFp != null) flyFp.Dismiss();
+                mfFp.Close();
+                try { System.IO.Directory.Delete(fpDir, true); } catch { }
+                Environment.Exit(0);
+            }
+
             // 批172: 多声道卡片的 +/− 探针。+/− 在「×」正下方那一列, 分别增删声道行;
             // 行数写进 Out*.RowCountOverride, 规范化不再把它拉回设备物理声道数。
             if (args.Length >= 1 && args[0] == "rowadd")
