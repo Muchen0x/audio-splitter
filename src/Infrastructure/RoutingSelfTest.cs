@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
+using StereoSplitter.Devices;
 using StereoSplitter.Infrastructure;
 using StereoSplitter.Model;
 
@@ -78,6 +79,7 @@ namespace StereoSplitter
                 CaseSuggestionQuality,
                 CaseCalibrationRefresh,
                 CaseAppStateMachine,
+                CaseDefaultOutputOwnership,
                 CaseCardGrid
             };
 
@@ -2151,6 +2153,60 @@ namespace StereoSplitter
         {
             if (!ok) failed++;
             sb.AppendLine((ok ? "   ok   " : "   FAIL ") + what);
+        }
+
+        /// <summary>批200: 默认输出只能由实际修改它的那轮分流恢复。</summary>
+        static void CaseDefaultOutputOwnership()
+        {
+            Begin("默认输出恢复所有权 (未切换不恢复 / 外部接管不覆盖)");
+
+            var c = new DefaultOutputCoordinator();
+            c.BeginSession();
+            string target;
+            Check("未修改默认输出 → 不恢复",
+                c.EvaluateRestore("dev-a", out target) == DefaultRestoreAction.None && target == null);
+
+            c.RecordApplied("dev-a", "dev-a");
+            Check("目标原本就是默认 → 不产生所有权",
+                !c.HasOwnership && c.EvaluateRestore("dev-a", out target) == DefaultRestoreAction.None);
+
+            c.RecordApplied("dev-a", "dev-b");
+            Check("本程序 A→B 且当前仍 B → 恢复 A",
+                c.EvaluateRestore("dev-b", out target) == DefaultRestoreAction.Restore && target == "dev-a");
+            Check("设备 ID 比较沿用系统的不分大小写规则",
+                c.EvaluateRestore("DEV-B", out target) == DefaultRestoreAction.Restore && target == "dev-a");
+            Check("用户已切到 C → 不恢复 A",
+                c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.None && target == null);
+
+            c.RecordApplied("dev-b", "dev-c");
+            Check("同轮 A→B→C → 原始目标仍为 A",
+                c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.Restore && target == "dev-a");
+            c.RecordApplied("dev-c", "dev-a");
+            Check("同轮 A→B→A → 已回到原设备, 不做无效恢复",
+                c.EvaluateRestore("dev-a", out target) == DefaultRestoreAction.None && target == null);
+
+            c.EndSession();
+            Check("结束本轮后 → 不重复恢复",
+                !c.HasOwnership && c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.None);
+
+            c.BeginSession();
+            c.RecordApplied("dev-b", "dev-c");
+            Check("新一轮 B→C → 恢复 B, 不继承上一轮 A",
+                c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.Restore && target == "dev-b");
+
+            c.AbandonExternalChange();
+            Check("外部接管后 → 放弃恢复",
+                !c.HasOwnership && c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.None);
+            c.AbandonExternalChange();
+            c.EndSession();
+            Check("重复放弃/结束保持幂等",
+                c.EvaluateRestore("dev-c", out target) == DefaultRestoreAction.None && target == null);
+
+            c.BeginSession();
+            c.RecordApplied("", "dev-b");
+            c.RecordApplied("dev-a", "");
+            Check("空设备 ID 不产生恢复责任",
+                !c.HasOwnership && c.EvaluateRestore("dev-b", out target) == DefaultRestoreAction.None);
         }
 
         /// <summary>

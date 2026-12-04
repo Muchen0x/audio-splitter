@@ -39,8 +39,8 @@ namespace StereoSplitter
                 return;
             }
 
-            // 记录点开始时的系统默认输出 (启动失败时回滚 AutoConfigure 的修改)
-            preStartDefaultId = catalog.DefaultRenderId();
+            // 每次开始都是独立所有权轮次; 只有 AutoConfigure 成功切换后才记录恢复责任。
+            defaultOutputCoordinator.BeginSession();
 
             SetAppState(AppState.Starting);
             // 按钮是独立 HWND, 窗体的 Update() 不会重绘它 —— 这里单点一次, 让"启动中…"
@@ -539,8 +539,8 @@ namespace StereoSplitter
             warnedLostIds.Clear();
             autoRestartCount = 0;
             restarting = false;
-            // 停止后还原系统默认输出: 不还原的话默认还挂在虚拟声卡上, 全系统无声
-            // (退出路径有自己的 restoreDefaultId 还原, 这里跳过避免二次切换)
+            // 只恢复本轮由本程序修改且仍保持在本程序目标上的默认输出。
+            // 退出路径会统一恢复一次, 这里跳过避免重复切换。
             if (!exiting) RestoreDefaultOutput("停止分流");
         }
 

@@ -229,9 +229,8 @@ namespace StereoSplitter
 
         volatile bool volSyncing = false;
         bool loadingDevices = false;
-        string restoreDefaultId = null;
-        // 点开始分流时的系统默认输出, 启动失败时回滚 (AutoConfigure 会改默认)
-        string preStartDefaultId = null;
+        // 默认输出按“本轮是否真的由本程序改过”取得恢复责任; 未启动/未切换不得恢复。
+        readonly DefaultOutputCoordinator defaultOutputCoordinator = new DefaultOutputCoordinator();
         // 系统默认输出监听: 切走→解绑还原, 切回→自动重绑
         DefaultChangeWatcher defaultWatcher;
         string expectCaptureId = null;
@@ -2287,7 +2286,6 @@ namespace StereoSplitter
                 try { catalog.Enumerator.RegisterEndpointNotificationCallback(defaultWatcher); }
                 catch (Exception ex) { Log("[警告] 注册默认输出监听失败: " + ex.Message); }
                 RefreshDevices();
-                RecordRestoreTarget();
                 ApplyIniVolumeOverrides();
                 // 初始分割位置: 让日志区保持 110 高 (与去掉 Panel2MinSize 之前的默认观感一致)。
                 // 现在两个面板都没有下限, WinForms 不会帮着夹取, 必须按真实客户区高度反算一次;
@@ -2424,35 +2422,6 @@ namespace StereoSplitter
             btnMuteMaster.Muted = uiMm;
             chkMuteCapture.Checked = uiMc;
             volSyncing = false;
-        }
-
-        void RecordRestoreTarget()
-        {
-            // 记录进入时的默认输出，退出时恢复
-            try
-            {
-                string defId = catalog.DefaultRenderId();
-                string defName = catalog.DefaultRenderName();
-                restoreDefaultId = defId;
-
-                if (DeviceCatalog.IsVirtualName(defName))
-                {
-                    // 默认是虚拟设备(如安装器切成 CABLE): 选真实扬声器作恢复目标
-                    foreach (var d in Devices)
-                    {
-                        if (!d.IsVirtual)
-                        {
-                            restoreDefaultId = d.ID;
-                            break;
-                        }
-                    }
-                    Log("[初始化] 当前默认输出是虚拟设备，退出时将恢复到: " + FindNameById(restoreDefaultId));
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("[错误] 记录默认输出失败: " + ex.Message);
-            }
         }
 
         void BindDefaultVolumeSync(string stage)
@@ -2715,7 +2684,8 @@ namespace StereoSplitter
             try
             {
                 // 1. 设为系统默认输出 (已经是默认就跳过: 每次重设都会让系统音频重新协商一次)
-                if (catalog.DefaultRenderId() == dev.ID)
+                string beforeDefaultId = catalog.DefaultRenderId();
+                if (beforeDefaultId == dev.ID)
                 {
                     Log("[配置] 1/4 已是系统默认输出，跳过切换 → [" + cmbDefault.SelectedIndex + "] " + dev.FriendlyName);
                 }
@@ -2733,6 +2703,8 @@ namespace StereoSplitter
                         if (idx1 >= 0) cmbDefault.SelectedIndex = idx1;
                         return false;
                     }
+                    // TrySetDefault 已回读确认 Console/Multimedia 均为目标, 此刻才取得恢复责任。
+                    defaultOutputCoordinator.RecordApplied(beforeDefaultId, dev.ID);
                     // R-12: 通信角色是系统级副作用 (通话/会议走哪台), 必须让用户在日志里看见
                     Log("[配置] 1/4 设置系统默认输出 → [" + cmbDefault.SelectedIndex + "] " + dev.FriendlyName + " 成功" +
                         (commSwitched ? "（通信设备一并切换：通话/会议声音也会走这台）" : "（通信设备未跟着切换）"));
@@ -2922,27 +2894,67 @@ namespace StereoSplitter
             RestoreDefaultOutput("启动失败");
         }
 
-        /// <summary>把系统默认输出还原为本次启动前的设备 (停止/失败/启动失败共用)。
-        /// 不还原的话默认仍挂在虚拟声卡上 → 应用声音全部无声, 直到下次启动才被纠正。
-        /// 优先还原到 restoreDefaultId (程序初始化时检测到的"真正原始默认"):
-        ///   启动时若默认已是虚拟设备(CABLE), preStartDefaultId=CABLE, 用它判"当前==preStart"会
-        ///   误判为"无需还原" → 系统卡在 CABLE 无声。restoreDefaultId 才是真正该还原到的物理设备。</summary>
+        /// <summary>停止、启动失败和退出共用的默认输出恢复入口。</summary>
         void RestoreDefaultOutput(string reason)
         {
-            string target = restoreDefaultId ?? preStartDefaultId;
-            if (target == null || catalog == null) return;
+            if (catalog == null)
+            {
+                defaultOutputCoordinator.EndSession();
+                return;
+            }
+            try { RestoreDefaultOutput(reason, catalog.DefaultRenderId(), SystemDefaultPolicy.TrySetDefault); }
+            catch (Exception ex)
+            {
+                defaultOutputCoordinator.EndSession();
+                Log("[错误] 恢复默认输出异常(" + reason + "): " + AudioErrors.Describe(ex));
+            }
+        }
+
+        internal delegate bool DefaultSetHandler(string deviceId, out string error, out bool commRoleSwitched);
+
+        /// <summary>
+        /// 可注入设备读取/写入的恢复核心。无论是否恢复，调用结束都关闭本轮所有权，
+        /// 防止停止、失败、关窗重复恢复，或下一轮启动继承陈旧快照。
+        /// </summary>
+        internal DefaultRestoreAction RestoreDefaultOutput(
+            string reason, string currentId, DefaultSetHandler setDefault)
+        {
             try
             {
-                if (catalog.DefaultRenderId() != target)
+                bool hadOwnership = defaultOutputCoordinator.HasOwnership;
+                string appliedId = defaultOutputCoordinator.AppliedId;
+                string target;
+                DefaultRestoreAction action = defaultOutputCoordinator.EvaluateRestore(currentId, out target);
+                if (action == DefaultRestoreAction.None)
                 {
-                    string err;
-                    if (SystemDefaultPolicy.TrySetDefault(target, out err, out _))
-                        Log("[恢复] " + reason + "，默认输出 → " + FindNameById(target));
-                    else
-                        Log("[错误] 恢复默认输出失败(" + reason + "): " + err);
+                    if (hadOwnership && !string.Equals(currentId, appliedId, StringComparison.OrdinalIgnoreCase))
+                        Log("[恢复] " + reason + "：默认输出已被外部切换，放弃自动恢复");
+                    return DefaultRestoreAction.None;
                 }
+
+                string err = null;
+                bool commSwitched = false;
+                if (setDefault != null && setDefault(target, out err, out commSwitched))
+                {
+                    string name = FindNameById(target);
+                    Log("[恢复] " + reason + "，默认输出 → " + (string.IsNullOrEmpty(name) ? target : name));
+                }
+                else
+                {
+                    Log("[错误] 恢复默认输出失败(" + reason + "): " +
+                        (setDefault == null ? "设备写入接口不可用" : err));
+                }
+                return DefaultRestoreAction.Restore;
             }
-            catch (Exception ex) { Log("[错误] 恢复默认输出异常(" + reason + "): " + AudioErrors.Describe(ex)); }
+            catch (Exception ex)
+            {
+                Log("[错误] 恢复默认输出异常(" + reason + "): " + AudioErrors.Describe(ex));
+                return DefaultRestoreAction.None;
+            }
+            finally
+            {
+                defaultOutputCoordinator.EndSession();
+            }
         }
 
         // 把 UI 当前音量值写入已绑定端点 (点开始分流时, UI 为唯一权威源)
@@ -3190,23 +3202,8 @@ namespace StereoSplitter
             // 避免它们的回调在窗体销毁途中碰到已重置的 UI 状态。超时不阻塞关窗。
             if (!sinkRestartFinished.IsSet) sinkRestartFinished.Wait(2000);
 
-            // 恢复默认输出
-            try
-            {
-                if (restoreDefaultId != null && catalog != null)
-                {
-                    if (catalog.DefaultRenderId() != restoreDefaultId)
-                    {
-                        string err;
-                        if (SystemDefaultPolicy.TrySetDefault(restoreDefaultId, out err, out _))
-                            Log("[恢复] 默认输出 → " + FindNameById(restoreDefaultId));
-                        else
-                            Log("[错误] 恢复默认输出失败: " + err);
-                    }
-                }
-            }
-            // 这一步失败 = 默认输出还挂在虚拟声卡上(整机无声), 必须留痕 (内层 TrySetDefault 的错误已有日志, 这里兜的是它之外的意外)
-            catch (Exception ex) { Log("[错误] 恢复默认输出异常: " + ex.Message); }
+            // 与停止/启动失败共用同一所有权判断; 未由本程序切换或用户已切走时不得恢复。
+            RestoreDefaultOutput("退出");
 
             SaveSettings();
             FlushSettings(); // 退出前立即落最后一次 (debounce 不再等)

@@ -55,6 +55,83 @@ namespace StereoSplitter
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // 批200: 默认输出恢复必须绑定本轮实际修改所有权。全部设备写入均为假实现,
+            // 不触碰测试机当前默认输出; 源码接线断言确保真实退出/启动路径使用同一核心。
+            if (args.Length >= 1 && args[0] == "defaultowner200")
+            {
+                bool all200 = true;
+                Action<string, bool> check200 = (name, ok) =>
+                {
+                    all200 &= ok;
+                    Console.Out.WriteLine("DEFAULTOWNER200 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                var mf200 = new MainForm();
+                var owner200 = (DefaultOutputCoordinator)Field(mf200, "defaultOutputCoordinator");
+                var calls200 = new List<string>();
+                MainForm.DefaultSetHandler set200 = delegate(string id, out string err, out bool comm)
+                {
+                    calls200.Add(id); err = null; comm = false; return true;
+                };
+
+                owner200.BeginSession();
+                DefaultRestoreAction action200 = mf200.RestoreDefaultOutput("未启动退出", "dev-a", set200);
+                check200("未修改默认输出时退出不调用系统切换",
+                    action200 == DefaultRestoreAction.None && calls200.Count == 0);
+
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-b");
+                action200 = mf200.RestoreDefaultOutput("正常停止", "dev-b", set200);
+                DefaultRestoreAction repeat200 = mf200.RestoreDefaultOutput("重复关窗", "dev-b", set200);
+                check200("A→B 后恢复 A 且停止/关窗不重复",
+                    action200 == DefaultRestoreAction.Restore && repeat200 == DefaultRestoreAction.None
+                    && calls200.Count == 1 && calls200[0] == "dev-a");
+
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-b");
+                action200 = mf200.RestoreDefaultOutput("用户接管", "dev-c", set200);
+                check200("用户切到 C 后不覆盖用户选择",
+                    action200 == DefaultRestoreAction.None && calls200.Count == 1 && !owner200.HasOwnership);
+
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-b");
+                owner200.RecordApplied("dev-b", "dev-c");
+                action200 = mf200.RestoreDefaultOutput("同轮多次切换", "dev-c", set200);
+                check200("同轮 A→B→C 仍恢复最初 A",
+                    action200 == DefaultRestoreAction.Restore && calls200.Count == 2 && calls200[1] == "dev-a");
+
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-b");
+                owner200.RecordApplied("dev-b", "dev-a");
+                action200 = mf200.RestoreDefaultOutput("同轮回到原设备", "dev-a", set200);
+                check200("同轮 A→B→A 不重复切换当前设备",
+                    action200 == DefaultRestoreAction.None && calls200.Count == 2 && !owner200.HasOwnership);
+
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-a");
+                action200 = mf200.RestoreDefaultOutput("目标原本为默认", "dev-a", set200);
+                check200("未发生实际切换不产生恢复责任",
+                    action200 == DefaultRestoreAction.None && calls200.Count == 2);
+
+                MainForm.DefaultSetHandler fail200 = delegate(string id, out string err, out bool comm)
+                {
+                    calls200.Add("fail:" + id); err = "injected"; comm = false; return false;
+                };
+                owner200.BeginSession(); owner200.RecordApplied("dev-a", "dev-b");
+                action200 = mf200.RestoreDefaultOutput("恢复失败", "dev-b", fail200);
+                repeat200 = mf200.RestoreDefaultOutput("失败后关窗", "dev-b", set200);
+                check200("恢复失败留一次尝试且不污染后续关窗",
+                    action200 == DefaultRestoreAction.Restore && repeat200 == DefaultRestoreAction.None
+                    && calls200.Count == 3 && calls200[2] == "fail:dev-a");
+
+                string repo200 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string main200 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo200, "src", "UI", "MainForm.cs"));
+                string engine200 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo200, "src", "UI", "MainForm.Engine.cs"));
+                bool wired200 = !main200.Contains("restoreDefaultId") && !main200.Contains("RecordRestoreTarget")
+                    && main200.Contains("defaultOutputCoordinator.RecordApplied(beforeDefaultId, dev.ID)")
+                    && main200.Contains("RestoreDefaultOutput(\"退出\")")
+                    && engine200.Contains("defaultOutputCoordinator.BeginSession()")
+                    && engine200.Contains("RestoreDefaultOutput(\"停止分流\")");
+                check200("真实启动/停止/退出路径统一接线", wired200);
+                mf200.Dispose();
+                Console.Out.WriteLine("DEFAULTOWNER200 TOTAL verdict=" + (all200 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all200 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。
