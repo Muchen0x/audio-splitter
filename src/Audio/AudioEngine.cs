@@ -298,9 +298,12 @@ namespace StereoSplitter
 
             loopback = new WasapiLoopbackCapture(captureDev);
             var wf = loopback.WaveFormat;
+            // UI 已在任何系统副作用之前预检; 这里再按真实回环客户端的格式校验一次，
+            // 覆盖预检后用户改格式/换设备的竞态，也让自动重建走同一道格式门。
+            var captureDecoder = CaptureFormat.Parse(wf);
             sampleRate = wf.SampleRate;
             captureChannels = wf.Channels;
-            log("[启动] 格式: " + wf.SampleRate + "Hz / " + wf.Encoding + " / " + wf.BitsPerSample + "bit / " + wf.Channels + "ch");
+            log("[启动] 格式: " + captureDecoder.Description);
 
             // 端点传输类型: 蓝牙 A2DP 自成一条链路, 偶发"咔哒"多出在链路层而不是缓冲层
             var transports = new string[devs.Count];

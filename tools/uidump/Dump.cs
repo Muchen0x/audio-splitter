@@ -132,6 +132,68 @@ namespace StereoSplitter
                 Environment.Exit(all200 ? 0 : 1);
             }
 
+            // 批201: 捕获格式门与共享解码。全部使用内存样本，不打开端点、不改默认输出或音量；
+            // 启动副作用顺序用真实源码接线断言固定，防止以后重构把预检挪回 AutoConfigure 后面。
+            if (args.Length >= 1 && args[0] == "captureformat201")
+            {
+                bool all201 = true;
+                Action<string, bool> check201 = (name, ok) =>
+                {
+                    all201 &= ok;
+                    Console.Out.WriteLine("CAPTUREFORMAT201 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                var normal201 = CaptureFormat.Parse(new NAudio.Wave.WaveFormat(48000, 24, 2));
+                var extensible201 = CaptureFormat.Parse(new NAudio.Wave.WaveFormatExtensible(48000, 32, 2));
+                check201("普通 PCM24 与 NAudio Extensible float32 均识别",
+                    normal201.Kind == CaptureSampleKind.Pcm24 &&
+                    extensible201.Kind == CaptureSampleKind.Float32 && extensible201.IsExtensible);
+
+                // 两声道一帧: L=-8388608, R=8388607。负数若没做 24bit 符号扩展会立即变成正值。
+                var pcm24Bytes201 = new byte[] { 0x00, 0x00, 0x80, 0xff, 0xff, 0x7f };
+                var decoded201 = new float[2];
+                normal201.Decode(pcm24Bytes201, 0, 1, decoded201);
+                check201("PCM24 双声道已知样本与符号扩展",
+                    decoded201[0] == -1f && Math.Abs(decoded201[1] - 8388607f / 8388608f) < 1e-7f);
+
+                string unsupported201 = null;
+                try { CaptureFormat.Parse(new NAudio.Wave.WaveFormat(8000, 8, 1)); }
+                catch (AudioDeviceException ex) { unsupported201 = ex.Message; }
+                check201("不支持格式明确报错并列出支持范围",
+                    unsupported201 != null && unsupported201.Contains("不支持的捕获格式") &&
+                    unsupported201.Contains("PCM 16/24/32bit") && unsupported201.Contains("float32"));
+
+                string repo201 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ui201 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo201,
+                    "src", "UI", "MainForm.Engine.cs"));
+                string engine201 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo201,
+                    "src", "Audio", "AudioEngine.cs"));
+                string sink201 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo201,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string calib201 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo201,
+                    "src", "Audio", "MicLatencyProbe.cs"));
+                int preflight201 = ui201.IndexOf("var preflightFormat = ValidateCaptureFormatBeforeStart();",
+                    StringComparison.Ordinal);
+                int ownership201 = ui201.IndexOf("defaultOutputCoordinator.BeginSession();", StringComparison.Ordinal);
+                int configure201 = ui201.IndexOf("try { cfgOk = AutoConfigure(); }", StringComparison.Ordinal);
+                int volume201 = ui201.IndexOf("WriteUIValuesToDevice();", StringComparison.Ordinal);
+                check201("格式预检早于所有权轮次、默认输出切换和端点音量写入",
+                    preflight201 >= 0 && preflight201 < ownership201 && ownership201 < configure201 &&
+                    configure201 < volume201 && ui201.Contains("CaptureFormat.Parse(probe.WaveFormat)"));
+                int secondCheck201 = engine201.IndexOf("var captureDecoder = CaptureFormat.Parse(wf);",
+                    StringComparison.Ordinal);
+                int sinkBuild201 = engine201.IndexOf("var sink = new SinkRuntime", StringComparison.Ordinal);
+                int recording201 = engine201.IndexOf("loopback.StartRecording();", StringComparison.Ordinal);
+                check201("引擎真实格式二次校验早于管线装配与录制",
+                    secondCheck201 >= 0 && secondCheck201 < sinkBuild201 && sinkBuild201 < recording201);
+                check201("主分流与校准共用格式门且不再静默清零",
+                    sink201.Contains("captureDecoder.Decode(data, offset, frames, srcF)") &&
+                    !sink201.Contains("Array.Clear(dst") && calib201.Contains("CaptureFormat.Parse(f).Kind"));
+
+                Console.Out.WriteLine("CAPTUREFORMAT201 TOTAL verdict=" + (all201 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all201 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

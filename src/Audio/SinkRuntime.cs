@@ -19,8 +19,8 @@ namespace StereoSplitter
     {
         readonly Action<string> log;
         readonly WaveFormat captureFormat;
-        readonly int srcCh, srcBps, srcFrame;
-        readonly bool srcIsFloat, srcIsFloat32, srcIs16;
+        readonly CaptureFormat captureDecoder;
+        readonly int srcCh, srcFrame;
         readonly string label;
 
         // ---- 重建管线所需的原始参数: 单路重建时按原样重新装配, 不再向引擎/UI 要 ----
@@ -134,12 +134,9 @@ namespace StereoSplitter
             this.log = log;
             this.label = spec.Label;
             this.captureFormat = captureFormat;
-            this.srcCh = captureFormat.Channels;
-            this.srcBps = captureFormat.BitsPerSample / 8;
-            this.srcFrame = srcBps * srcCh;
-            this.srcIsFloat = captureFormat.Encoding == WaveFormatEncoding.IeeeFloat;
-            this.srcIsFloat32 = srcIsFloat && captureFormat.BitsPerSample == 32;
-            this.srcIs16 = captureFormat.BitsPerSample == 16;
+            this.captureDecoder = CaptureFormat.Parse(captureFormat);
+            this.srcCh = captureDecoder.Channels;
+            this.srcFrame = captureDecoder.BlockAlign;
             this.OutCh = Math.Max(1, spec.OutChannels);
             this.DelayMs = Math.Max(0, spec.DelayMs);
             this.driftTargetSamples = Math.Max(1, driftTargetSamples);
@@ -402,7 +399,7 @@ namespace StereoSplitter
             int frames = bytes / srcFrame;
             int total = frames * srcCh;
             if (srcF == null || srcF.Length < total) srcF = new float[total];
-            Decode(data, offset, frames, srcF);
+            captureDecoder.Decode(data, offset, frames, srcF);
 
             int oc = OutCh;
             int need = frames * oc;
@@ -533,34 +530,6 @@ namespace StereoSplitter
         internal static float CosineWeight(int f, int k)
         {
             return 0.5f - 0.5f * (float)Math.Cos(Math.PI * (f + 1) / (k + 1));
-        }
-
-        /// <summary>捕获字节 → 交错 float。快路径 (32bit 浮点) 整块 BlockCopy, 与逐样本结果一致。</summary>
-        void Decode(byte[] data, int offset, int frames, float[] dst)
-        {
-            int ch = srcCh;
-            int bps = srcBps;
-            int frame = srcFrame;
-            if (srcIsFloat32)
-            {
-                System.Buffer.BlockCopy(data, offset, dst, 0, frames * ch * 4);
-            }
-            else if (srcIs16)
-            {
-                for (int f = 0; f < frames; f++)
-                    for (int c = 0; c < ch; c++)
-                        dst[f * ch + c] = BitConverter.ToInt16(data, offset + f * frame + c * bps) / 32768f;
-            }
-            else if (srcIsFloat)
-            {
-                for (int f = 0; f < frames; f++)
-                    for (int c = 0; c < ch; c++)
-                        dst[f * ch + c] = BitConverter.ToSingle(data, offset + f * frame + c * bps);
-            }
-            else
-            {
-                Array.Clear(dst, 0, frames * ch);
-            }
         }
 
         int lastOverflowWarnTick;

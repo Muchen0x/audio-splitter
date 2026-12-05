@@ -39,6 +39,22 @@ namespace StereoSplitter
                 return;
             }
 
+            // 格式门必须早于 AutoConfigure / WriteUIValuesToDevice: 不支持的捕获格式
+            // 不得先改系统默认输出、通信角色或任何端点音量。这里只读选中设备的混音格式。
+            try
+            {
+                var preflightFormat = ValidateCaptureFormatBeforeStart();
+                Log("[预检] 捕获格式: " + preflightFormat.Description);
+            }
+            catch (Exception ex)
+            {
+                string reason = AudioErrors.Describe(ex);
+                Log("[错误] 捕获格式预检未通过，未更改系统默认输出或端点音量: " + reason);
+                MessageBox.Show("捕获格式预检未通过，已中止启动；系统默认输出和端点音量均未更改。\n\n" + reason,
+                    "启动中止");
+                return;
+            }
+
             // 每次开始都是独立所有权轮次; 只有 AutoConfigure 成功切换后才记录恢复责任。
             defaultOutputCoordinator.BeginSession();
 
@@ -141,6 +157,38 @@ namespace StereoSplitter
                 Log("[错误] 启动失败: " + ex.Message);
                 StartFailed();
                 MessageBox.Show("启动失败: " + ex.Message, "错误");
+            }
+        }
+
+        /// <summary>
+        /// 只读选中捕获端点的真实 WASAPI 混音格式。绝不在这里设置默认输出或绑定/写入音量。
+        /// 引擎启动时还会再校验一次，防止预检与后台装配之间格式发生变化。
+        /// </summary>
+        CaptureFormat ValidateCaptureFormatBeforeStart()
+        {
+            string id = DeviceIdAt(cmbDefault.SelectedIndex);
+            string name = Devices[cmbDefault.SelectedIndex].FriendlyName;
+            MMDevice device = null;
+            WasapiLoopbackCapture probe = null;
+            try
+            {
+                device = catalog.Open(id);
+                if (device == null)
+                    throw new AudioDeviceException("捕获设备 [" + cmbDefault.SelectedIndex + "] " + name +
+                        " 不可用，请刷新设备后重试");
+                probe = new WasapiLoopbackCapture(device);
+                return CaptureFormat.Parse(probe.WaveFormat);
+            }
+            catch (AudioDeviceException) { throw; }
+            catch (Exception ex)
+            {
+                throw new AudioDeviceException("无法读取捕获设备 [" + cmbDefault.SelectedIndex + "] " + name +
+                    " 的格式: " + AudioErrors.Describe(ex), ex);
+            }
+            finally
+            {
+                if (probe != null) { try { probe.Dispose(); } catch { } }
+                if (device != null) { try { device.Dispose(); } catch { } }
             }
         }
 

@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using NAudio.Wave;
 using StereoSplitter.Devices;
 using StereoSplitter.Infrastructure;
 using StereoSplitter.Model;
@@ -80,6 +82,7 @@ namespace StereoSplitter
                 CaseCalibrationRefresh,
                 CaseAppStateMachine,
                 CaseDefaultOutputOwnership,
+                CaseCaptureFormat,
                 CaseCardGrid
             };
 
@@ -2207,6 +2210,114 @@ namespace StereoSplitter
             c.RecordApplied("dev-a", "");
             Check("空设备 ID 不产生恢复责任",
                 !c.HasOwnership && c.EvaluateRestore("dev-b", out target) == DefaultRestoreAction.None);
+        }
+
+        /// <summary>批201: 捕获格式识别与已知样本解码，不打开任何真实音频端点。</summary>
+        static void CaseCaptureFormat()
+        {
+            Begin("捕获格式识别与解码 (PCM16/24/32 / float32 / Extensible)");
+
+            var pcm16 = CaptureFormat.Parse(new WaveFormat(48000, 16, 1));
+            var pcm24 = CaptureFormat.Parse(new WaveFormat(48000, 24, 1));
+            var pcm32 = CaptureFormat.Parse(new WaveFormat(48000, 32, 1));
+            var float32 = CaptureFormat.Parse(WaveFormat.CreateIeeeFloatWaveFormat(48000, 1));
+            Check("普通 PCM16/24/32 与 float32 全部识别",
+                pcm16.Kind == CaptureSampleKind.Pcm16 && pcm24.Kind == CaptureSampleKind.Pcm24 &&
+                pcm32.Kind == CaptureSampleKind.Pcm32 && float32.Kind == CaptureSampleKind.Float32);
+
+            var ext16 = CaptureFormat.Parse(ExtensibleWaveFormat(48000, 1, 16,
+                new Guid("00000001-0000-0010-8000-00aa00389b71")));
+            var ext24 = CaptureFormat.Parse(ExtensibleWaveFormat(48000, 1, 24,
+                new Guid("00000001-0000-0010-8000-00aa00389b71")));
+            var ext32 = CaptureFormat.Parse(ExtensibleWaveFormat(48000, 1, 32,
+                new Guid("00000001-0000-0010-8000-00aa00389b71")));
+            var extFloat = CaptureFormat.Parse(ExtensibleWaveFormat(48000, 1, 32,
+                new Guid("00000003-0000-0010-8000-00aa00389b71")));
+            Check("Extensible 按完整 SubFormat 识别四种支持格式",
+                ext16.Kind == CaptureSampleKind.Pcm16 && ext24.Kind == CaptureSampleKind.Pcm24 &&
+                ext32.Kind == CaptureSampleKind.Pcm32 && extFloat.Kind == CaptureSampleKind.Float32 &&
+                ext16.IsExtensible && extFloat.IsExtensible);
+
+            var values16 = new short[] { -32768, -1, 0, 32767 };
+            var bytes16 = new byte[values16.Length * 2];
+            Buffer.BlockCopy(values16, 0, bytes16, 0, bytes16.Length);
+            var expected16 = new[] { -1f, -1f / 32768f, 0f, 32767f / 32768f };
+            CheckDecoded(pcm16, bytes16, expected16, "PCM16 已知样本");
+            CheckDecoded(ext16, bytes16, expected16, "Extensible PCM16 已知样本");
+
+            var values24 = new[] { -8388608, -1, 0, 8388607 };
+            var bytes24 = new byte[values24.Length * 3];
+            for (int i = 0; i < values24.Length; i++)
+            {
+                bytes24[i * 3] = (byte)(values24[i] & 0xff);
+                bytes24[i * 3 + 1] = (byte)((values24[i] >> 8) & 0xff);
+                bytes24[i * 3 + 2] = (byte)((values24[i] >> 16) & 0xff);
+            }
+            var expected24 = new[] { -1f, -1f / 8388608f, 0f, 8388607f / 8388608f };
+            CheckDecoded(pcm24, bytes24, expected24, "PCM24 小端与负值符号扩展");
+            CheckDecoded(ext24, bytes24, expected24, "Extensible PCM24 已知样本");
+
+            var values32 = new[] { int.MinValue, -1, 0, int.MaxValue };
+            var bytes32 = new byte[values32.Length * 4];
+            Buffer.BlockCopy(values32, 0, bytes32, 0, bytes32.Length);
+            var expected32 = new[] { -1f, -1f / 2147483648f, 0f, int.MaxValue / 2147483648f };
+            CheckDecoded(pcm32, bytes32, expected32, "PCM32 已知样本");
+            CheckDecoded(ext32, bytes32, expected32, "Extensible PCM32 已知样本");
+
+            var expectedFloat = new[] { -1f, -0.5f, 0f, 0.75f };
+            var bytesFloat = new byte[expectedFloat.Length * 4];
+            Buffer.BlockCopy(expectedFloat, 0, bytesFloat, 0, bytesFloat.Length);
+            CheckDecoded(float32, bytesFloat, expectedFloat, "float32 原值直通");
+            CheckDecoded(extFloat, bytesFloat, expectedFloat, "Extensible float32 原值直通");
+
+            Check("拒绝 PCM8", RejectsCapture(new WaveFormat(8000, 8, 1)));
+            Check("拒绝 PCM64", RejectsCapture(new WaveFormat(48000, 64, 1)));
+            Check("拒绝 Extensible float64", RejectsCapture(ExtensibleWaveFormat(48000, 1, 64,
+                new Guid("00000003-0000-0010-8000-00aa00389b71"))));
+            Check("拒绝仅 Data1 相同、尾部错误的伪 PCM SubFormat",
+                RejectsCapture(ExtensibleWaveFormat(48000, 1, 16,
+                    new Guid("00000001-0000-0010-8000-00aa00389b72"))));
+            Check("拒绝空格式", RejectsCapture(null));
+        }
+
+        static void CheckDecoded(CaptureFormat format, byte[] bytes, float[] expected, string name)
+        {
+            var actual = new float[expected.Length];
+            format.Decode(bytes, 0, expected.Length / format.Channels, actual);
+            bool ok = true;
+            for (int i = 0; i < expected.Length; i++)
+                if (Math.Abs(actual[i] - expected[i]) > 1e-7f) ok = false;
+            Check(name, ok);
+        }
+
+        static bool RejectsCapture(WaveFormat format)
+        {
+            try { CaptureFormat.Parse(format); return false; }
+            catch (AudioDeviceException) { return true; }
+        }
+
+        /// <summary>从真实 40 字节 WAVEFORMATEXTENSIBLE 结构构造 NAudio 对象，避免依赖测试用反射改私有字段。</summary>
+        static WaveFormat ExtensibleWaveFormat(int rate, int channels, int bits, Guid subFormat)
+        {
+            int align = channels * bits / 8;
+            var raw = new byte[40];
+            Array.Copy(BitConverter.GetBytes((ushort)0xfffe), 0, raw, 0, 2);
+            Array.Copy(BitConverter.GetBytes((ushort)channels), 0, raw, 2, 2);
+            Array.Copy(BitConverter.GetBytes(rate), 0, raw, 4, 4);
+            Array.Copy(BitConverter.GetBytes(rate * align), 0, raw, 8, 4);
+            Array.Copy(BitConverter.GetBytes((ushort)align), 0, raw, 12, 2);
+            Array.Copy(BitConverter.GetBytes((ushort)bits), 0, raw, 14, 2);
+            Array.Copy(BitConverter.GetBytes((ushort)22), 0, raw, 16, 2);
+            Array.Copy(BitConverter.GetBytes((ushort)bits), 0, raw, 18, 2);
+            Array.Copy(BitConverter.GetBytes(0), 0, raw, 20, 4);   // 单声道测试无需声道掩码
+            Array.Copy(subFormat.ToByteArray(), 0, raw, 24, 16);
+            IntPtr native = Marshal.AllocHGlobal(raw.Length);
+            try
+            {
+                Marshal.Copy(raw, 0, native, raw.Length);
+                return WaveFormat.MarshalFromPtr(native);
+            }
+            finally { Marshal.FreeHGlobal(native); }
         }
 
         /// <summary>

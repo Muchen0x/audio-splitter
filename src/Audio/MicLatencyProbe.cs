@@ -598,24 +598,20 @@ namespace StereoSplitter
 
         static SampleKind KindOf(WaveFormat f)
         {
-            if (f == null) return SampleKind.Unsupported;
-            WaveFormatEncoding enc = f.Encoding;
-            if (enc == WaveFormatEncoding.Extensible)
+            // 与主分流共用格式门: 尤其不能只取 Extensible.SubFormat.Data1 就放行，
+            // 必须同时核对标准 PCM/IEEE-float GUID 的完整值与帧对齐。
+            try
             {
-                // WAVE_FORMAT_EXTENSIBLE 的真实编码在 SubFormat GUID 的 Data1 里
-                var we = f as WaveFormatExtensible;
-                if (we == null) return SampleKind.Unsupported;
-                try { enc = (WaveFormatEncoding)BitConverter.ToInt32(we.SubFormat.ToByteArray(), 0); }
-                catch { return SampleKind.Unsupported; }
+                switch (CaptureFormat.Parse(f).Kind)
+                {
+                    case CaptureSampleKind.Float32: return SampleKind.Float32;
+                    case CaptureSampleKind.Pcm16: return SampleKind.Pcm16;
+                    case CaptureSampleKind.Pcm24: return SampleKind.Pcm24;
+                    case CaptureSampleKind.Pcm32: return SampleKind.Pcm32;
+                    default: return SampleKind.Unsupported;
+                }
             }
-            if (enc == WaveFormatEncoding.IeeeFloat) return f.BitsPerSample == 32 ? SampleKind.Float32 : SampleKind.Unsupported;
-            if (enc == WaveFormatEncoding.Pcm)
-            {
-                if (f.BitsPerSample == 16) return SampleKind.Pcm16;
-                if (f.BitsPerSample == 24) return SampleKind.Pcm24;
-                if (f.BitsPerSample == 32) return SampleKind.Pcm32;
-            }
-            return SampleKind.Unsupported;
+            catch { return SampleKind.Unsupported; }
         }
 
         /// <summary>
