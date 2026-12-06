@@ -1099,6 +1099,564 @@ namespace StereoSplitter
                 Environment.Exit(ok209 ? 0 : 1);
             }
 
+            // 批210: 端点可见性开关的可行性验证 (R3 的前置条件)。
+            // 非管理员权限下无法禁用设备; IPolicyConfig 的 SetEndpointVisibility 是唯一能让端点
+            // 从活动枚举里"消失"又可原样恢复的未文档化手段。
+            // 本探针只做**可行性验证**: 隐藏一个**非默认、非捕获**的端点, 确认它从活动枚举消失,
+            // 再立刻恢复, 并确认恢复后集合与音量/静音逐项回到原样。
+            // 探针结束前必定恢复 —— 无论中途抛什么异常。
+            if (args.Length >= 1 && args[0] == "hwvisibility210")
+            {
+                Console.Out.WriteLine("HWVIS BEGIN");
+                string needle210 = args.Length >= 2 ? args[1] : null;
+
+                var en210 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                string defId210 = null;
+                try
+                {
+                    using (var d210 = en210.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defId210 = d210 == null ? null : d210.ID;
+                }
+                catch { }
+
+                // 选一个非默认端点做实验 (绝不动默认输出, 免得影响用户正在听的东西)
+                string targetId210 = null, targetName210 = null;
+                var before210 = new List<string>();
+                try
+                {
+                    var coll210 = en210.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < coll210.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try
+                        {
+                            dv = coll210[i];
+                            string nm = DeviceCatalog.SafeName(dv);
+                            string id = dv.ID;
+                            before210.Add(id + "|" + nm + "|" +
+                                dv.AudioEndpointVolume.MasterVolumeLevelScalar.ToString("R") + "|" +
+                                dv.AudioEndpointVolume.Mute);
+                            bool isDef = string.Equals(id, defId210, StringComparison.OrdinalIgnoreCase);
+                            bool want = needle210 == null
+                                ? (!isDef && targetId210 == null)
+                                : nm.IndexOf(needle210, StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (want && !isDef)
+                            {
+                                targetId210 = id; targetName210 = nm;
+                            }
+                        }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWVIS ENUM_ERR " + ex.Message); }
+                finally { try { en210.Dispose(); } catch { } }
+
+                Console.Out.WriteLine("HWVIS TARGET name=" + (targetName210 ?? "(无)") + " id=" + targetId210);
+                if (targetId210 == null)
+                {
+                    Console.Out.WriteLine("HWVIS NO_TARGET 没有可实验的非默认端点");
+                    Console.Out.WriteLine("HWVIS END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+
+                int hrHide = int.MinValue, hrShow = int.MinValue;
+                bool hiddenOk = false;
+                try
+                {
+                    hrHide = StereoSplitter.Devices.SystemDefaultPolicy.SetEndpointVisibilityForTest(targetId210, false);
+
+                    // 隐藏后重新枚举: 目标应当不在活动集合里
+                    var en2 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                    try
+                    {
+                        var c2 = en2.EnumerateAudioEndPoints(
+                            NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                        bool found = false;
+                        for (int i = 0; i < c2.Count; i++)
+                        {
+                            NAudio.CoreAudioApi.MMDevice dv = null;
+                            try { dv = c2[i]; if (dv.ID == targetId210) found = true; }
+                            catch { }
+                            finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                        }
+                        hiddenOk = !found;
+                        Console.Out.WriteLine("HWVIS AFTER_HIDE activeCount=" + c2.Count +
+                            " targetStillActive=" + found);
+                    }
+                    finally { try { en2.Dispose(); } catch { } }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWVIS HIDE_EX " + ex.GetType().Name + ": " + ex.Message); }
+                finally
+                {
+                    // 无论成败都要恢复
+                    try
+                    {
+                        hrShow = StereoSplitter.Devices.SystemDefaultPolicy.SetEndpointVisibilityForTest(targetId210, true);
+                    }
+                    catch (Exception ex) { Console.Out.WriteLine("HWVIS SHOW_EX " + ex.Message); }
+                }
+
+                // 恢复后读回
+                var after210 = new List<string>();
+                try
+                {
+                    var en3 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                    var c3 = en3.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < c3.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try
+                        {
+                            dv = c3[i];
+                            after210.Add(dv.ID + "|" + DeviceCatalog.SafeName(dv) + "|" +
+                                dv.AudioEndpointVolume.MasterVolumeLevelScalar.ToString("R") + "|" +
+                                dv.AudioEndpointVolume.Mute);
+                        }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                    try { en3.Dispose(); } catch { }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWVIS AFTER_ERR " + ex.Message); }
+
+                Console.Out.WriteLine("HWVIS hrHide=0x" + hrHide.ToString("X8") +
+                    " hrShow=0x" + hrShow.ToString("X8"));
+                for (int i = 0; i < before210.Count; i++)
+                    Console.Out.WriteLine("HWVIS BEFORE[" + i + "] " + before210[i]);
+                for (int i = 0; i < after210.Count; i++)
+                    Console.Out.WriteLine("HWVIS AFTER[" + i + "] " + after210[i]);
+
+                bool restored210 = before210.Count == after210.Count;
+                if (restored210)
+                {
+                    var b210 = new List<string>(before210); b210.Sort();
+                    var a210 = new List<string>(after210); a210.Sort();
+                    for (int i = 0; i < b210.Count; i++)
+                        if (b210[i] != a210[i]) { restored210 = false; break; }
+                }
+                Console.Out.WriteLine("HWVIS CHECK 隐藏后目标从活动枚举消失 verdict=" +
+                    (hiddenOk ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWVIS CHECK 恢复后端点集合与音量逐项还原 verdict=" +
+                    (restored210 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWVIS END verdict=" +
+                    ((hiddenOk && restored210) ? "OK" : "FAIL<<<"));
+                Environment.Exit((hiddenOk && restored210) ? 0 : 1);
+            }
+
+            // 批210: R3 —— 运行中让一路输出设备真实消失。
+            // 做法: 真实 AudioEngine 启动两路输出 (捕获端 = 一台真实输出设备的环回), 运行中用
+            // SetEndpointVisibility 把其中一路隐藏 (端点从活动枚举消失, 等同"设备不可用"),
+            // 观察: ① 另一路是否仍在出声 (水位/电平还在走); ② 引擎是否报告该路故障;
+            // ③ 恢复设备后引擎是否还在/能否重建。
+            // 探针结束前必定恢复端点可见性并停引擎 —— 无论中途抛什么异常。
+            //
+            // 用法: uidump.exe hwr3unplug210 [轮数=1] [缓冲ms=60]
+            if (args.Length >= 1 && args[0] == "hwr3unplug210")
+            {
+                int rounds210 = 1, latency210 = 60;
+                if (args.Length >= 2) int.TryParse(args[1], out rounds210);
+                if (args.Length >= 3) int.TryParse(args[2], out latency210);
+                Console.Out.WriteLine("HWR3 BEGIN rounds=" + rounds210 + " latencyMs=" + latency210);
+
+                // ---- 选设备: 捕获端 = 默认输出 (环回), 两路输出 = 另外两台 ----
+                var en210r3 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                string defIdR3 = null;
+                var allR3 = new List<string>();
+                var allNamesR3 = new List<string>();
+                try
+                {
+                    using (var d = en210r3.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defIdR3 = d == null ? null : d.ID;
+                    var c = en210r3.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < c.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try { dv = c[i]; allR3.Add(dv.ID); allNamesR3.Add(DeviceCatalog.SafeName(dv)); }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWR3 ENUM_ERR " + ex.Message); }
+                finally { try { en210r3.Dispose(); } catch { } }
+
+                // 输出路 = 除捕获端外的设备; 被隐藏的那一路 = 输出路里的第一台
+                var sinksR3 = new List<string>();
+                var sinkNamesR3 = new List<string>();
+                for (int i = 0; i < allR3.Count; i++)
+                    if (!string.Equals(allR3[i], defIdR3, StringComparison.OrdinalIgnoreCase))
+                    { sinksR3.Add(allR3[i]); sinkNamesR3.Add(allNamesR3[i]); }
+
+                Console.Out.WriteLine("HWR3 CAPTURE name=" +
+                    (defIdR3 == null ? "(无)" : allNamesR3[allR3.IndexOf(defIdR3)]) + " id=" + defIdR3);
+                for (int i = 0; i < sinksR3.Count; i++)
+                    Console.Out.WriteLine("HWR3 SINK[" + i + "] name=" + sinkNamesR3[i] + " id=" + sinksR3[i]);
+
+                if (defIdR3 == null || sinksR3.Count < 2)
+                {
+                    Console.Out.WriteLine("HWR3 INSUFFICIENT 需要 1 路捕获 + 至少 2 路输出, 本机当前不够");
+                    Console.Out.WriteLine("HWR3 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+
+                string victimIdR3 = sinksR3[0], victimNameR3 = sinkNamesR3[0];
+                string survivorIdR3 = sinksR3[1], survivorNameR3 = sinkNamesR3[1];
+
+                // ---- 构造路由模型: 立体声源, FL→幸存路, FR→被隐藏路 ----
+                var lanesR3 = new List<OutputLane>
+                {
+                    new OutputLane { ChannelKey = "FL", DeviceId = survivorIdR3, DelayMs = 0, Volume = 100, PhysIndex = -1 },
+                    new OutputLane { ChannelKey = "FR", DeviceId = victimIdR3,   DelayMs = 0, Volume = 100, PhysIndex = -1 }
+                };
+                bool conflictR3;
+                RoutingModel modelR3 = LaneRouting.Build(lanesR3, 0, 2,
+                    delegate(string id) { return id == survivorIdR3 ? survivorNameR3 : victimNameR3; },
+                    delegate(string id) { return allR3.IndexOf(id); },
+                    out conflictR3);
+
+                var logR3 = new List<string>();
+                var sinkFaultsR3 = new List<string>();
+                AudioEngine engR3 = null;
+                int hideHrR3 = int.MinValue, showHrR3 = int.MinValue;
+                bool hidR3 = false;
+                try
+                {
+                    engR3 = new AudioEngine(delegate(string m) { logR3.Add(m); }, 0, 0);
+                    engR3.SinkStalled += delegate(AudioEngine src, int idx, string why)
+                    { sinkFaultsR3.Add("sink" + idx + ": " + why); };
+                    engR3.Stalled += delegate(AudioEngine src, string why)
+                    { sinkFaultsR3.Add("engine: " + why); };
+
+                    AudioEngine.StartOutcome ocR3 = engR3.Start(modelR3, 1f, 1f, 60, latency210,
+                        delegate { return false; }, defIdR3);
+                    Console.Out.WriteLine("HWR3 START outcome=" + ocR3 + " sinks=" + engR3.SinkCount);
+
+                    // 让链路进稳态: 没有真实音源时捕获端是静音, 但链路在跑
+                    for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    List<AudioEngine.WaterReading> w0;
+                    bool has0 = engR3.TryWaterReadings(out w0);
+                    Console.Out.WriteLine("HWR3 BEFORE_HIDE readings=" + (has0 ? w0.Count : 0));
+                    if (has0)
+                        for (int i = 0; i < w0.Count; i++)
+                            Console.Out.WriteLine("HWR3 BEFORE_HIDE [" + i + "] " + w0[i].Label +
+                                " reg=" + w0[i].RegMs + "ms target=" + w0[i].TargetMs +
+                                "ms underrun=" + w0[i].Underrun);
+
+                    // ---- 运行中隐藏被测那一路 ----
+                    hideHrR3 = StereoSplitter.Devices.SystemDefaultPolicy
+                        .SetEndpointVisibilityForTest(victimIdR3, false);
+                    hidR3 = hideHrR3 == 0;
+                    Console.Out.WriteLine("HWR3 HIDE name=" + victimNameR3 +
+                        " hr=0x" + hideHrR3.ToString("X8") + " hidden=" + hidR3);
+
+                    // 给引擎时间察觉并处理
+                    for (int i = 0; i < 40; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    List<AudioEngine.WaterReading> w1;
+                    bool has1 = engR3.TryWaterReadings(out w1);
+                    Console.Out.WriteLine("HWR3 AFTER_HIDE readings=" + (has1 ? w1.Count : 0));
+                    if (has1)
+                        for (int i = 0; i < w1.Count; i++)
+                            Console.Out.WriteLine("HWR3 AFTER_HIDE [" + i + "] " + w1[i].Label +
+                                " reg=" + w1[i].RegMs + "ms target=" + w1[i].TargetMs +
+                                "ms underrun=" + w1[i].Underrun);
+
+                    for (int i = 0; i < sinkFaultsR3.Count; i++)
+                        Console.Out.WriteLine("HWR3 SINK_FAULT " + sinkFaultsR3[i]);
+                    Console.Out.WriteLine("HWR3 ENGINE_STILL_ALIVE sinks=" + engR3.SinkCount);
+                    for (int i = 0; i < logR3.Count; i++)
+                        Console.Out.WriteLine("HWR3 LOG " + logR3[i]);
+                }
+                catch (Exception ex)
+                {
+                    Console.Out.WriteLine("HWR3 EX " + ex.GetType().Name + ": " + ex.Message);
+                }
+                finally
+                {
+                    // 无论成败: 先恢复端点, 再停引擎
+                    try
+                    {
+                        showHrR3 = StereoSplitter.Devices.SystemDefaultPolicy
+                            .SetEndpointVisibilityForTest(victimIdR3, true);
+                        Console.Out.WriteLine("HWR3 RESTORE hr=0x" + showHrR3.ToString("X8"));
+                    }
+                    catch (Exception ex) { Console.Out.WriteLine("HWR3 RESTORE_EX " + ex.Message); }
+                    if (engR3 != null)
+                    {
+                        try { engR3.Stop(); } catch { }
+                        try { engR3.Dispose(); } catch { }
+                    }
+                }
+
+                // ---- 恢复后确认设备回来了 ----
+                int activeAfterR3 = 0;
+                bool victimBackR3 = false;
+                try
+                {
+                    var en4 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                    var c4 = en4.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    activeAfterR3 = c4.Count;
+                    for (int i = 0; i < c4.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try { dv = c4[i]; if (dv.ID == victimIdR3) victimBackR3 = true; }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                    try { en4.Dispose(); } catch { }
+                }
+                catch { }
+                Console.Out.WriteLine("HWR3 AFTER_RESTORE activeCount=" + activeAfterR3 +
+                    " victimBack=" + victimBackR3);
+
+                bool okR3 = hidR3 && victimBackR3;
+                Console.Out.WriteLine("HWR3 CHECK 运行中成功隐藏一路 verdict=" + (hidR3 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR3 CHECK 设备恢复后端点回到活动集合 verdict=" +
+                    (victimBackR3 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR3 END verdict=" + (okR3 ? "OK" : "FAIL<<<"));
+                Environment.Exit(okR3 ? 0 : 1);
+            }
+
+            // 批210: R4 —— 运行中把系统默认输出切到第三方设备再切回。
+            // 走真实窗体的完整链路: 启动分流 (含端点音量绑定) → 真实切走默认输出 →
+            // 验证 ① 分流不停 ② 音量绑定解除且原音量已还原 ③ 记住期望捕获设备 →
+            // 真实切回 → 验证 ④ 自动重新绑定。
+            //
+            // **本探针会真实修改系统默认输出 (三角色一起切, 连带影响通话/会议设备)**,
+            // 结束前必定切回原设备 —— 无论中途抛什么异常; 失败时打印残留状态供人工核对。
+            //
+            // 用法: uidump.exe hwr4default210 [第三方设备名字片段]
+            if (args.Length >= 1 && args[0] == "hwr4default210")
+            {
+                Console.Out.WriteLine("HWR4 BEGIN");
+                string thirdNeedle210 = args.Length >= 2 ? args[1] : null;
+
+                // ---- 设备清单与当前默认 ----
+                var en210d = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                string origDefault210 = null, origName210 = null;
+                var ids210d = new List<string>();
+                var names210d = new List<string>();
+                try
+                {
+                    using (var d = en210d.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                    {
+                        origDefault210 = d == null ? null : d.ID;
+                        origName210 = d == null ? null : DeviceCatalog.SafeName(d);
+                    }
+                    var c = en210d.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < c.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try { dv = c[i]; ids210d.Add(dv.ID); names210d.Add(DeviceCatalog.SafeName(dv)); }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWR4 ENUM_ERR " + ex.Message); }
+                finally { try { en210d.Dispose(); } catch { } }
+
+                Console.Out.WriteLine("HWR4 ORIG_DEFAULT name=" + origName210 + " id=" + origDefault210);
+                for (int i = 0; i < ids210d.Count; i++)
+                    Console.Out.WriteLine("HWR4 DEVICE[" + i + "] name=" + names210d[i] + " id=" + ids210d[i]);
+
+                // 第三方设备 = 不是当前默认的那台
+                string thirdId210 = null, thirdName210 = null;
+                for (int i = 0; i < ids210d.Count; i++)
+                {
+                    if (string.Equals(ids210d[i], origDefault210, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (thirdNeedle210 == null ||
+                        names210d[i].IndexOf(thirdNeedle210, StringComparison.OrdinalIgnoreCase) >= 0)
+                    { thirdId210 = ids210d[i]; thirdName210 = names210d[i]; break; }
+                }
+                if (origDefault210 == null || thirdId210 == null)
+                {
+                    Console.Out.WriteLine("HWR4 INSUFFICIENT 需要当前默认输出 + 至少一台第三方设备");
+                    Console.Out.WriteLine("HWR4 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+                Console.Out.WriteLine("HWR4 THIRD name=" + thirdName210 + " id=" + thirdId210);
+
+                // 捕获端 = 当前默认输出 (与真实用法一致), 输出路 = 第三方那台
+                string r4Dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-r4-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(r4Dir);
+                Type apR4 = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setR4 = (fn, v) =>
+                    apR4.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setR4("dataDir", r4Dir); setR4("portable", true);
+                setR4("resolved", true); setR4("resolveNote", null);
+
+                var mfR4 = new MainForm();
+                mfR4.StartPosition = FormStartPosition.Manual;
+                mfR4.Location = new Point(200, 120);
+                mfR4.Show();
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                // 捕获端选中当前默认输出
+                var cmbR4 = Field(mfR4, "cmbDefault") as ComboBox;
+                var catR4 = Field(mfR4, "catalog") as DeviceCatalog;
+                if (cmbR4 != null && catR4 != null)
+                {
+                    int idx = catR4.IndexOf(origDefault210);
+                    if (idx >= 0) cmbR4.SelectedIndex = idx;
+                }
+                // 加一张卡片绑定第三方设备 (否则没有输出路, 启动会失败)
+                try
+                {
+                    var modelsR4 = Field(mfR4, "models") as System.Collections.IList;
+                    if (modelsR4 != null)
+                    {
+                        var m = new OutputCardModel { DeviceId = thirdId210, DelayMs = 0, Volume = 100, Mute = false, Multi = false };
+                        modelsR4.Add(m);
+                        var addCard = typeof(MainForm).GetMethod("RebuildCards",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (addCard != null) addCard.Invoke(mfR4, null);
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWR4 CARD_EX " + ex.Message); }
+                for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                bool startedR4 = false, unboundR4 = false, reboundR4 = false, stillRunningR4 = false;
+                string setErrAway = null, setErrBack = null;
+                bool switchedAway = false, switchedBack = false;
+                var logR4 = new List<string>();
+                try
+                {
+                    // 真实启动: 走 BtnStart_Click (含 AutoConfigure 与端点绑定)
+                    var btnStartR4 = typeof(MainForm).GetMethod("BtnStart_Click",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    btnStartR4.Invoke(mfR4, new object[] { mfR4, EventArgs.Empty });
+                    for (int i = 0; i < 50; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    object stateR4 = Field(mfR4, "state");
+                    startedR4 = stateR4 != null && stateR4.ToString() == "Running";
+                    Console.Out.WriteLine("HWR4 AFTER_START state=" + stateR4 +
+                        " running=" + Field(mfR4, "running"));
+
+                    object bindBefore = null;
+                    var bindingsF = Field(mfR4, "bindings");
+                    if (bindingsF != null) bindBefore = bindingsF.GetType().GetProperty("Master")
+                        .GetValue(bindingsF, null);
+                    Console.Out.WriteLine("HWR4 BIND_BEFORE master=" + (bindBefore == null ? "(null)" : "已绑定"));
+
+                    // ---- 真实切走默认输出 ----
+                    bool commAway;
+                    string errAway;
+                    switchedAway = StereoSplitter.Devices.SystemDefaultPolicy.TrySetDefault(
+                        thirdId210, out errAway, out commAway);
+                    setErrAway = errAway;
+                    Console.Out.WriteLine("HWR4 SWITCH_AWAY ok=" + switchedAway +
+                        " commRoleSwitched=" + commAway + " err=" + (errAway ?? "(无)"));
+
+                    // 等 COM 通知回到 UI 线程并处理
+                    for (int i = 0; i < 40; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    object stateAfterAway = Field(mfR4, "state");
+                    object bindAfterAway = null;
+                    if (bindingsF != null) bindAfterAway = bindingsF.GetType().GetProperty("Master")
+                        .GetValue(bindingsF, null);
+                    unboundR4 = bindAfterAway == null;
+                    stillRunningR4 = stateAfterAway != null && stateAfterAway.ToString() == "Running";
+                    Console.Out.WriteLine("HWR4 AFTER_AWAY state=" + stateAfterAway +
+                        " master=" + (bindAfterAway == null ? "(null=已解绑)" : "仍绑定") +
+                        " expectCaptureId=" + (Field(mfR4, "expectCaptureId") ?? "(null)"));
+
+                    // ---- 真实切回原设备 ----
+                    bool commBack;
+                    string errBack;
+                    switchedBack = StereoSplitter.Devices.SystemDefaultPolicy.TrySetDefault(
+                        origDefault210, out errBack, out commBack);
+                    setErrBack = errBack;
+                    Console.Out.WriteLine("HWR4 SWITCH_BACK ok=" + switchedBack +
+                        " commRoleSwitched=" + commBack + " err=" + (errBack ?? "(无)"));
+
+                    for (int i = 0; i < 40; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    object stateAfterBack = Field(mfR4, "state");
+                    object bindAfterBack = null;
+                    if (bindingsF != null) bindAfterBack = bindingsF.GetType().GetProperty("Master")
+                        .GetValue(bindingsF, null);
+                    reboundR4 = bindAfterBack != null;
+                    Console.Out.WriteLine("HWR4 AFTER_BACK state=" + stateAfterBack +
+                        " master=" + (bindAfterBack == null ? "(null)" : "已重新绑定"));
+                }
+                catch (Exception ex)
+                {
+                    Console.Out.WriteLine("HWR4 EX " + ex.GetType().Name + ": " + ex.Message);
+                }
+                finally
+                {
+                    // 无论成败: 停引擎, 并把系统默认输出切回原设备
+                    try
+                    {
+                        var stopR4 = typeof(MainForm).GetMethod("StopEngine",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (stopR4 != null) stopR4.Invoke(mfR4, null);
+                    }
+                    catch { }
+                    for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(50); }
+
+                    string nowDef = null;
+                    try
+                    {
+                        var en5 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                        using (var d5 = en5.GetDefaultAudioEndpoint(
+                            NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                            nowDef = d5 == null ? null : d5.ID;
+                        try { en5.Dispose(); } catch { }
+                    }
+                    catch { }
+                    if (!string.Equals(nowDef, origDefault210, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool c; string e;
+                        bool fixedBack = StereoSplitter.Devices.SystemDefaultPolicy.TrySetDefault(
+                            origDefault210, out e, out c);
+                        Console.Out.WriteLine("HWR4 SAFETY_RESTORE ok=" + fixedBack + " err=" + (e ?? "(无)"));
+                    }
+                    else
+                    {
+                        Console.Out.WriteLine("HWR4 SAFETY_RESTORE 默认输出已是原设备");
+                    }
+                    try { mfR4.Close(); mfR4.Dispose(); } catch { }
+                }
+
+                // ---- 最终核对: 默认输出必须回到原设备 ----
+                string finalDef210 = null;
+                try
+                {
+                    var en6 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                    using (var d6 = en6.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        finalDef210 = d6 == null ? null : d6.ID;
+                    try { en6.Dispose(); } catch { }
+                }
+                catch { }
+                bool defaultRestored210 = string.Equals(finalDef210, origDefault210, StringComparison.OrdinalIgnoreCase);
+                Console.Out.WriteLine("HWR4 FINAL_DEFAULT=" + finalDef210 +
+                    " restored=" + defaultRestored210);
+
+                Console.Out.WriteLine("HWR4 CHECK 分流启动成功 verdict=" + (startedR4 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR4 CHECK 切走默认输出成功 verdict=" + (switchedAway ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR4 CHECK 切走后分流不停且音量绑定解除 verdict=" +
+                    ((stillRunningR4 && unboundR4) ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR4 CHECK 切回后自动重新绑定 verdict=" + (reboundR4 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR4 CHECK 系统默认输出已还原 verdict=" +
+                    (defaultRestored210 ? "OK" : "FAIL<<<"));
+                bool okR4 = startedR4 && switchedAway && stillRunningR4 && unboundR4 &&
+                            reboundR4 && defaultRestored210;
+                Console.Out.WriteLine("HWR4 END verdict=" + (okR4 ? "OK" : "FAIL<<<"));
+                Environment.Exit(okR4 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

@@ -143,6 +143,40 @@ namespace StereoSplitter.Devices
             return false;
         }
 
+        /// <summary>
+        /// 批210 (仅供硬件探针使用): 设端点可见性, 返回 HRESULT。
+        /// <para><b>为什么放在产品代码里而不是探针里</b>: IPolicyConfig 是未文档化接口, 它的
+        /// vtable 布局只有在这份声明里才是可靠的 —— 探针自己再声明一份, 一旦方法顺序或 IID 配错,
+        /// 手工算 vtable 偏移会直接崩或调到错误的方法。这里复用同一份接口声明, 与
+        /// <see cref="TrySetDefault"/> 走完全相同的实例化路径。</para>
+        /// <para>非管理员权限下这是唯一能让端点从活动枚举里"消失"又可原样恢复的手段,
+        /// 硬件探针靠它模拟"运行中设备被拔掉"。<b>产品运行路径不调用它。</b></para>
+        /// </summary>
+        internal static int SetEndpointVisibilityForTest(string deviceId, bool visible)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return unchecked((int)0x80070057);   // E_INVALIDARG
+            int last = unchecked((int)0x80004002);                                   // E_NOINTERFACE
+            for (int i = 0; i < ClientClsids.Length; i++)
+            {
+                try
+                {
+                    Type t = Type.GetTypeFromCLSID(ClientClsids[i]);
+                    if (t == null) continue;
+                    object obj = Activator.CreateInstance(t);
+                    var cfg = (IPolicyConfigVista)obj;
+                    int hr = cfg.SetEndpointVisibility(deviceId, visible);
+                    if (hr == 0) return 0;
+                    last = hr;
+                }
+                catch (Exception ex)
+                {
+                    last = unchecked((int)0x80004005);
+                    System.Diagnostics.Debug.WriteLine("SetEndpointVisibilityForTest: " + ex.Message);
+                }
+            }
+            return last;
+        }
+
         /// <summary>经系统枚举 API 读取某角色当前默认端点 ID; 失败/无默认返回 null。</summary>
         static string ReadDefault(Role role)
         {
