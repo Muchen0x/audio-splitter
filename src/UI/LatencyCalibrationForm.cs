@@ -28,6 +28,13 @@ namespace StereoSplitter
         /// 基准取 max、不生成建议值 —— 基准路若读数抖, 其余各路的建议会全部继承它的误差。
         /// </summary>
         public string QualityNote;
+        /// <summary>
+        /// 批211: 离散度守卫是否判定这一路已收敛 (false = 预热不足, 链路仍在收敛, 读数不可信)。
+        /// 不收敛的路不参与基准取 max、不生成建议值 —— 蓝牙冷启动的假读数正是靠它拦下的。
+        /// </summary>
+        public bool Converged = true;
+        /// <summary>批211: 守卫说明 (null = 正常)。丢弃过预热残留段时是提示, 不收敛时是拒判原因。</summary>
+        public string DispersionNote;
         /// <summary>批166: 这一路测过但没收到有效音 (如被音乐盖住/设备无声) —— 状态列据此写"未收到音"。</summary>
         public bool NoSignal;
         /// <summary>每次采到的延迟 (毫秒)。多轮取中位数, 单次抖动不左右结果。</summary>
@@ -63,9 +70,11 @@ namespace StereoSplitter
         // 批118: 标题栏不再画应用图标 (与添加设备弹窗同批115的处理), 也没有 titleBarIcon 字段了。
 
         /// <summary>
-        /// 每一路测几段。这些段在**同一个播放流**里连着走 (前面另有 2 段预热不计),
+        /// 每一路测几段。这些段在**同一个播放流**里连着走 (前面另有预热段、后面另有备用段, 都不计),
         /// 取中位数。不再按"轮次 × 路"交替: 交替意味着每测一次就要重开一次流,
         /// 而蓝牙端点每次重开都要重新建链, 那是在测冷启动延迟。
+        /// <para>批211: 预热/备用段数统一读 <see cref="MicLatencyProbe"/> 的常量, 不在这里另写一份 ——
+        /// 过去"2 段预热"在窗体里硬编码了 6 处, 与探针各写各的。</para>
         /// </summary>
         const int Takes = 3;
 
@@ -146,6 +155,9 @@ namespace StereoSplitter
         double chainMeasuredMs = double.NaN;
         /// <summary>批165: 合测读数的置信度与极差 —— 写进「分流总延迟」行的状态列。</summary>
         double chainConfidence, chainSpreadMs;
+        /// <summary>批211: 合测读数是否已收敛 (预热不足时为 false) 与守卫说明。</summary>
+        bool chainConverged = true;
+        string chainDispersionNote;
         /// <summary>批199: 建议值未生成的原因 (null = 正常生成或尚未测); 供 ReportSuggestions 说明。</summary>
         string suggestSkipNote;
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
@@ -949,9 +961,11 @@ namespace StereoSplitter
         void AppendIntro()
         {
             Append("把麦克风放在你实际听音的位置（两只音箱中间）。程序会逐路播放 120ms 测试音" +
-                "（每路预热 2 秒后测 3 次），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
+                "（每路预热 " + MicLatencyProbe.WarmupSegments + " 秒后测 " + Takes + " 次，另有 " +
+                MicLatencyProbe.ReserveSegments + " 段备用），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
-                "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。");
+                "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。" +
+                "若某一路刚被唤醒、读数还在收敛，程序会直接判「预热不足」并要求重测，不会把假读数算进去。");
             Append("两个按钮各管一件事：「开始校准」逐路直接向目标设备放测试音（就是上面说的校准），" +
                 "测完给出建议值；「分流延迟测量」按下去就直接测 —— 把测试音送回环源、走真实分流链路，" +
                 "所有路一起发声一次测完，只报整条链路的到达总延迟（纯测量，不生成建议值、" +
@@ -1039,6 +1053,8 @@ namespace StereoSplitter
                     f.SuggestedMs = o.SuggestedMs;
                     f.HasSuggestion = o.HasSuggestion;
                     f.QualityNote = o.QualityNote;
+                    f.Converged = o.Converged;
+                    f.DispersionNote = o.DispersionNote;
                     f.Samples.Clear();
                     for (int k = 0; k < o.Samples.Count; k++) f.Samples.Add(o.Samples[k]);
                     break;
@@ -1154,6 +1170,9 @@ namespace StereoSplitter
             // 批166: 测过但没收到有效音 —— 和"还没测"要分开, 否则用户以为这一路漏了。
             if (l.NoSignal) return "未收到音";
             if (double.IsNaN(l.MeasuredMs)) return "待测";
+            // 批211: 预热不足先说 —— 这时候读数本身是假的 (蓝牙冷启动能偏 250ms 以上),
+            // 再谈极差没有意义。文案保持短: 默认 400 宽下状态列只有 80~90px。
+            if (!l.Converged) return "预热不足";
             // 极差门槛 10ms: 音乐环境下本来就比纯扫频环境抖, 若放到 18ms,
             // "三段各偏一点、中位数看着正常"的情况会被当成好数据收下。
             // 文案保持短: 默认 400 宽下状态列只有 80~90px, 长句会被省略号吃掉。
@@ -1186,6 +1205,7 @@ namespace StereoSplitter
         string ChainStateText()
         {
             if (double.IsNaN(chainMeasuredMs)) return "待测";
+            if (!chainConverged) return "预热不足";
             if (chainSpreadMs > MaxSuggestSpreadMs) return "不稳 " + chainSpreadMs.ToString("0") + "ms";
             return "r=" + chainConfidence.ToString("0.00");
         }
@@ -1224,9 +1244,9 @@ namespace StereoSplitter
             }
             else
             {
-                // 每路 = 2 段预热 + Takes 段测量, 每段 1 秒, 再加开流/分析开销
+                // 每路 = 预热 + Takes 段测量 + 备用, 每段 1 秒, 再加开流/分析开销
                 lblState.Text = "「开始校准」逐路测直连延迟并给建议值（约 " +
-                    (int)Math.Ceiling(lanes.Count * 5.5) + " 秒）；" +
+                    (int)Math.Ceiling(lanes.Count * (MicLatencyProbe.TotalSegments(Takes) + 0.5)) + " 秒）；" +
                     "「分流延迟测量」按一次直接测整条分流链路的总延迟（需分流运行）。";
                 btnApply.Enabled = false;
             }
@@ -1345,6 +1365,8 @@ namespace StereoSplitter
             chainMeasuredMs = double.NaN;
             chainConfidence = 0;
             chainSpreadMs = 0;
+            chainConverged = true;
+            chainDispersionNote = null;
 
             for (int i = 0; i < lanes.Count; i++)
             {
@@ -1354,6 +1376,8 @@ namespace StereoSplitter
                 lanes[i].Confidence = 0;
                 lanes[i].SpreadMs = 0;
                 lanes[i].QualityNote = null;
+                lanes[i].Converged = true;
+                lanes[i].DispersionNote = null;
                 lanes[i].Samples.Clear();
             }
             applied = false;
@@ -1391,7 +1415,8 @@ namespace StereoSplitter
                 PostRun(gen, delegate
                 {
                     Append("采集采样率 " + probe.CaptureRate + " Hz；按 " + outLatencyMs + "ms 缓冲测量 (" +
-                        Takes + " 段/路, 预热 2 段)。");
+                        Takes + " 段/路, 预热 " + MicLatencyProbe.WarmupSegments + " 段, 备用 " +
+                        MicLatencyProbe.ReserveSegments + " 段)。");
                     Append("扫频 " + (MicLatencyProbe.ChirpSeconds * 1000).ToString("0") +
                         "ms, 可测上限 " + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms；" +
                         "测试音叠在正在播放的音乐上。");
@@ -1411,6 +1436,8 @@ namespace StereoSplitter
                     lane.MeasuredMs = m.LatencyMs;
                     lane.Confidence = m.Confidence;
                     lane.SpreadMs = m.SpreadMs;
+                    lane.Converged = m.Converged;
+                    lane.DispersionNote = m.DispersionNote;
                     lane.Samples.Clear();
                     lane.Samples.AddRange(m.Samples);
                     measured++;
@@ -1421,6 +1448,13 @@ namespace StereoSplitter
                             lane.Display, m.LatencyMs, m.Confidence,
                             m.Psr, m.SpreadMs, m.Takes));
                         Append("各段: " + JoinMs(m.Samples));
+                        // 批211: 守卫丢弃了前导预热残留段时必须说清楚 —— 否则"各段"里前几段
+                        // 明显偏大, 用户会以为是程序算错了。
+                        if (m.DroppedWarmup > 0 && m.Converged)
+                            Append("采用第 " + (m.UsedFrom + 1) + "~" + (m.UsedFrom + m.UsedCount) +
+                                " 段；" + m.DispersionNote);
+                        if (!m.Converged)
+                            Append("[预热不足] " + lane.Display + ": " + m.DispersionNote);
                         // 批206: 播放条件必须写进日志 —— 校准读数只有在"与真实输出同一条件"下才可直接采用。
                         if (!string.IsNullOrEmpty(m.RenderUsed)) Append("播放条件: " + m.RenderUsed);
                         if (!string.IsNullOrEmpty(m.RenderNote))
@@ -1435,7 +1469,7 @@ namespace StereoSplitter
                     PostRun(gen, delegate
                     {
                         lblState.Text = "分流延迟测量中…（所有路一起发声，" + Takes + " 段，约 " +
-                            (Takes + 2) + " 秒）";
+                            MicLatencyProbe.TotalSegments(Takes) + " 秒）";
                         for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
                             lv.Items[i].SubItems[4].Text = "测量中…";
                         UpdateChainRow("测量中…");
@@ -1448,12 +1482,19 @@ namespace StereoSplitter
                         chainMeasuredMs = m.LatencyMs;
                         chainConfidence = m.Confidence;
                         chainSpreadMs = m.SpreadMs;
+                        chainConverged = m.Converged;
+                        chainDispersionNote = m.DispersionNote;
                         measured = 1;
                         PostRun(gen, delegate
                         {
                         Append(string.Format("分流链路总延迟: {0:0.0} ms  (r={1:0.00}, PSR {2:0.0}, 极差 {3:0.0}ms, {4} 段)",
                             m.LatencyMs, m.Confidence, m.Psr, m.SpreadMs, m.Takes));
                         Append("各段: " + JoinMs(m.Samples));
+                        if (m.DroppedWarmup > 0 && m.Converged)
+                            Append("采用第 " + (m.UsedFrom + 1) + "~" + (m.UsedFrom + m.UsedCount) +
+                                " 段；" + m.DispersionNote);
+                        if (!m.Converged)
+                            Append("[预热不足] 分流链路: " + m.DispersionNote);
                         if (!string.IsNullOrEmpty(m.RenderUsed)) Append("播放条件: " + m.RenderUsed);
                         });
                     }
@@ -1478,7 +1519,7 @@ namespace StereoSplitter
                         PostRun(gen, delegate
                         {
                             lblState.Text = "测量中… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
-                                lane.Display + "（预热 2s + 测 " + Takes + " 次）";
+                                lane.Display + "（预热 " + MicLatencyProbe.WarmupSegments + "s + 测 " + Takes + " 次）";
                             if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
                         });
 
@@ -1622,6 +1663,16 @@ namespace StereoSplitter
         /// <summary>质量门: 该路读数是否可信到能生成建议值/参与基准。NaN 一律不可信。</summary>
         internal static bool SuggestionQualityOk(double confidence, double spreadMs)
         {
+            return SuggestionQualityOk(confidence, spreadMs, true);
+        }
+
+        /// <summary>
+        /// 批211: 带上离散度守卫的收敛判定。<paramref name="converged"/> = false (预热不足) 时
+        /// 一律不可信 —— 这时读数本身是假的, r 与极差再漂亮也不能采信。
+        /// </summary>
+        internal static bool SuggestionQualityOk(double confidence, double spreadMs, bool converged)
+        {
+            if (!converged) return false;
             if (double.IsNaN(confidence) || double.IsNaN(spreadMs)) return false;
             return confidence >= MinSuggestConfidence && spreadMs <= MaxSuggestSpreadMs;
         }
@@ -1667,9 +1718,13 @@ namespace StereoSplitter
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs)) continue;
                 measured++;
-                if (!SuggestionQualityOk(l.Confidence, l.SpreadMs))
+                if (!SuggestionQualityOk(l.Confidence, l.SpreadMs, l.Converged))
                 {
-                    l.QualityNote = SuggestionQualityNote(l.Confidence, l.SpreadMs);
+                    // 批211: 预热不足时用守卫给的原因 (它说清了"链路还在收敛"和怎么补救),
+                    // 其余情况仍按 r/极差给原因。
+                    l.QualityNote = (!l.Converged && !string.IsNullOrEmpty(l.DispersionNote))
+                        ? l.DispersionNote
+                        : SuggestionQualityNote(l.Confidence, l.SpreadMs);
                     flaky++;
                     continue;
                 }
@@ -1714,6 +1769,10 @@ namespace StereoSplitter
                 chainMeasuredMs, chainConfidence, chainSpreadMs));
             Append("分流总延迟 " + chainMeasuredMs.ToString("0.0") + " ms，已写入表格末尾「" +
                 ChainRowName + "」一行的「实测」列。");
+            // 批211: 预热不足时这个数不能当结论用 —— 明确写出来, 免得被当成可信读数抄走。
+            if (!chainConverged)
+                Append("[预热不足] " + (chainDispersionNote ?? "链路仍在收敛") +
+                    " —— 上面的数字偏大, 不可采信; 请先让分流出声活动几十秒后重测。");
             Append("本模式为纯测量，不生成建议值、不改动任何卡片设置，也不会临时静音任何一路。" +
                 "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
         }

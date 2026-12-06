@@ -29,6 +29,28 @@ namespace StereoSplitter
         /// <summary>本次每一段的实测值 (毫秒), 供界面逐条打印, 便于判断是整体偏还是单段离群。</summary>
         public readonly List<double> Samples = new List<double>();
         /// <summary>
+        /// 批211: 离散度守卫丢弃的前导段数 (预热残留)。0 = 一段没丢。
+        /// </summary>
+        public int DroppedWarmup;
+        /// <summary>
+        /// 批211: 离散度守卫判定的"采用窗口起始下标" (在 <see cref="Samples"/> 里)。
+        /// </summary>
+        public int UsedFrom;
+        /// <summary>批211: 采用窗口的段数 (正常 = 请求的 takes; 段数不足时更少)。</summary>
+        public int UsedCount;
+        /// <summary>
+        /// 批211: 是否已收敛到可信窗口。false = 预热不足, 链路仍在收敛, 读数不可信 ——
+        /// 调用方必须拒判 (不生成建议值), 不能只看 <see cref="LatencyMs"/>。
+        /// </summary>
+        public bool Converged = true;
+        /// <summary>批211: 守卫看到的"首段偏慢量" (毫秒)。</summary>
+        public double DriftMs;
+        /// <summary>
+        /// 批211: 守卫说明。null = 正常; Converged=true 时是"丢了前几段"的提示,
+        /// false 时是拒判原因。
+        /// </summary>
+        public string DispersionNote;
+        /// <summary>
         /// 批206: 本次播放实际用的条件 (一行描述)。写进校准日志, 便于和真实输出的配置逐项对照。
         /// </summary>
         public string RenderUsed = "";
@@ -84,7 +106,7 @@ namespace StereoSplitter
         const float PlayGain = 0.35f;
         /// <summary>
         /// 扫频之前的静音: 让 WASAPI 缓冲先排满, 保证 Play() 到出声的路径是稳态。
-        /// <para>100ms 而不是更长: 前面已有 2 段预热, 端点早就是稳态了, 前导在这里只剩
+        /// <para>100ms 而不是更长: 前面已有 <see cref="WarmupSegments"/> 段预热, 端点早就是稳态了, 前导在这里只剩
         /// "给扫频让出一点位置"的作用, 缩短它直接换成可测延迟量程。</para>
         /// </summary>
         const double LeadInSeconds = 0.100;
@@ -101,8 +123,37 @@ namespace StereoSplitter
         /// 最后的 +50ms 是容差: 扫频被窗边截掉一小截时, 峰值位置仍在窗内, 结果依然可用。</para>
         /// </summary>
         const double MaxMeasurableSeconds = SegmentSeconds - 0.05 - LeadInSeconds - ChirpSeconds + 0.05;
-        /// <summary>正式测量前的预热段数。2 段 ≈ 2 秒: 足够让蓝牙建链、编码器起振、功放退出待机。</summary>
-        const int WarmupSegments = 2;
+        /// <summary>
+        /// 正式测量前的预热段数。
+        /// <para>批211: 2 段 → 3 段。批210 实机测到蓝牙端点从休眠唤醒后首轮给出 560~650ms 的假读数,
+        /// 热链路才回到约 300ms —— 2 秒预热覆盖不了 A2DP 建链。3 段只是把"猜的预热"加长一档,
+        /// 真正兜底的是 <see cref="CalibrationDispersionGuard"/>: 预热够不够由读数本身判定。</para>
+        /// <para>提为 public 是因为校准窗的文案/耗时估算过去把 "2" 硬编码了 6 处, 与这里各写各的 ——
+        /// 改一处忘另一处就出现"日志说预热 2 段、实际跑 3 段"这种对不上的说明。</para>
+        /// </summary>
+        public const int WarmupSegments = 3;
+        /// <summary>
+        /// 批211: 测量段之后**同一个播放流里**再多播的备用段数。
+        /// <para>为什么需要: 守卫判定"前几段仍在预热"时, 只能把窗口往后滑 —— 滑出去的格位得真有
+        /// 测量段可读, 否则守卫只能拒判。备用段在同一次播放里早就播完了, 分析是纯计算, 不需要重新
+        /// 开流 (重开流等于重新冷启动, 正是要避免的事)。</para>
+        /// <para>代价是每路多响 2 秒; 换来的是"预热差一口气"能从拒判变成正确读数。</para>
+        /// </summary>
+        public const int ReserveSegments = 2;
+
+        /// <summary>一路总共要播几段 (预热 + 测量 + 备用)。校准窗的耗时估算与它同源。</summary>
+        public static int TotalSegments(int takes)
+        {
+            if (takes < 1) takes = 1;
+            return WarmupSegments + takes + ReserveSegments;
+        }
+
+        /// <summary>一路要分析几段 (测量 + 备用; 预热段不参与统计)。</summary>
+        public static int MeasurementSegments(int takes)
+        {
+            if (takes < 1) takes = 1;
+            return takes + ReserveSegments;
+        }
 
         /// <summary>
         /// 峰显著度下限 (主峰 / 相关序列均方根)。
@@ -164,7 +215,7 @@ namespace StereoSplitter
 
         /// <summary>
         /// 外部取消钩子: 返回 true 表示"立刻停下"。
-        /// <para>为什么要传进来而不是只在上层两路之间检查: 一路要放 2 段预热 + 3 段测量 ≈ 5 秒,
+        /// <para>为什么要传进来而不是只在上层两路之间检查: 一路要放 预热 + 测量 + 备用 ≈ 8 秒,
         /// 只在外层检查的话点「停止」后还要再响 5 秒才停, 用户会以为没反应。
         /// 这里在播放等待 (50ms 一片) 和分析逐段之间都会问一次, 停下来的延迟 ≈ 50ms。</para>
         /// <para>它只做"中止", 不做清理 —— 清理仍在 <see cref="Stop"/>/<see cref="Dispose"/>。</para>
@@ -288,9 +339,10 @@ namespace StereoSplitter
 
         /// <summary>
         /// 测量某一路输出设备的端到端延迟。
-        /// <para>一次打开播放流, 里面连续走「<see cref="WarmupSegments"/> 段预热 + <paramref name="takes"/> 段测量」。
-        /// 预热段不参与统计, 只用来把端点从空闲推到稳态 (蓝牙要建链、功放要退待机);
-        /// 测量段取中位数, 极差反映稳定性。</para>
+        /// <para>一次打开播放流, 里面连续走「<see cref="WarmupSegments"/> 段预热 + <paramref name="takes"/> 段测量
+        /// + <see cref="ReserveSegments"/> 段备用」。预热段不参与统计, 只用来把端点从空闲推到稳态
+        /// (蓝牙要建链、功放要退待机); 测量段由 <see cref="CalibrationDispersionGuard"/> 选窗后取中位数,
+        /// 极差反映稳定性。</para>
         /// <para>批206: <paramref name="outChannels"/> = 被测那张卡片的输出声道数 (与真实分流一致)。
         /// 传 0 = 不知道卡片声道数, 退回端点完整 <c>MixFormat</c> 声道数, 并在结果里记下这处差异。</para>
         /// </summary>
@@ -323,7 +375,12 @@ namespace StereoSplitter
             finally { if (dev != null) { try { dev.Dispose(); } catch { } } }
         }
 
-        /// <summary>各段读数 → 单路结果: 取最差 PSR、最大相关、中位数延迟与极差。</summary>
+        /// <summary>
+        /// 各段读数 → 单路结果: 取最差 PSR、最大相关, 再由离散度守卫选窗取中位数与极差。
+        /// <para>批211: 读数不再"全段取中位数"。守卫先判前导段是否仍在预热 (首段明显偏慢),
+        /// 是就把窗口往后滑; 滑不动 (预热不足) 时 <see cref="LaneMeasurement.Converged"/> = false,
+        /// 由上层拒判 —— 这正是批210 实测到的蓝牙冷启动假读数 (560~650ms vs 热链路 300ms) 的兜底。</para>
+        /// </summary>
         static LaneMeasurement FinishMeasurement(List<double> latencies, List<double> confidences,
             List<double> psrs, List<string> errors, int takes)
         {
@@ -343,17 +400,23 @@ namespace StereoSplitter
                 if (errors != null && errors.Count > 0) throw new InvalidOperationException(errors[0]);
                 throw new InvalidOperationException("测量失败 (未取到有效样本)");
             }
-            // 中位数: 单段离群 (系统调度、突发噪声) 不应该把结果拖走
-            var sorted = new List<double>(result.Samples);
-            sorted.Sort();
-            result.LatencyMs = sorted[sorted.Count / 2];
-            result.SpreadMs = sorted[sorted.Count - 1] - sorted[0];
+
+            // 批211: 离散度守卫选窗。Samples 保留**全部**实测段 (含被丢弃的预热残留), 便于界面逐条打印。
+            DispersionVerdict verdict = CalibrationDispersionGuard.Evaluate(result.Samples, takes);
+            result.UsedFrom = verdict.Start;
+            result.UsedCount = verdict.Count;
+            result.DroppedWarmup = verdict.Start;
+            result.Converged = verdict.Converged;
+            result.DriftMs = verdict.DriftMs;
+            result.DispersionNote = verdict.Note;
+            result.LatencyMs = verdict.LatencyMs;
+            result.SpreadMs = verdict.SpreadMs;
             result.Takes = result.Samples.Count;
             return result;
         }
 
         /// <summary>
-        /// 在**同一个播放流**里连播 预热段 + 测量段, 再逐段定位扫频。
+        /// 在**同一个播放流**里连播 预热段 + 测量段 + 备用段, 再逐段定位扫频。
         ///
         /// <para><b>为什么要一个流</b>: 每次新建 WasapiOut 都会让端点重新激活 —— 蓝牙 A2DP 建链、
         /// USB 声卡退出省电, 首包要晚几十到几百毫秒, 而且每次都不同。逐次新建流测出来的是
@@ -364,6 +427,9 @@ namespace StereoSplitter
         /// 所以第 k 段的起点 = t0 + (预热段数 + k) × 段长。t0 是调用 Play() 的时刻, 它到真正出声
         /// 还有一段固定延迟 (预填充 + 端点缓冲), 这段被算进结果里 —— 这正是运行时分流也要付的成本,
         /// 而且两路同源可比。</para>
+        ///
+        /// <para>批211: 测量段之后多播 <see cref="ReserveSegments"/> 段备用 —— 播放是一次性排好的,
+        /// 守卫要把窗口往后滑时直接分析这些段即可, 不必重开流。</para>
         /// </summary>
         void PlayRun(MMDevice dev, int takes, int outChannels, out List<double> latencies, out List<double> confidences,
             out List<double> psrs, out List<string> errors, out string renderUsed, out string renderNote)
@@ -380,7 +446,8 @@ namespace StereoSplitter
             if (kind == SampleKind.Unsupported)
                 throw new InvalidOperationException("输出设备格式不支持: " + fmt);
 
-            int segments = WarmupSegments + takes;
+            int segments = TotalSegments(takes);
+            int measureSegments = MeasurementSegments(takes);
 
             // 批206: 与真实分流输出走同一个配置对象 —— 事件回调 + 卡片输出声道数 + 同一个缓冲请求 + float32。
             // 旧实现这里用轮询回调和端点完整 MixFormat, 链路差异会被直接算进读数。
@@ -416,7 +483,7 @@ namespace StereoSplitter
                 t0 = clock.Elapsed.TotalSeconds;
                 player.Play();
                 // 等待这段播完。切成 50ms 一片是为了让「停止」能马上生效:
-                // 一觉睡 5 秒的话, 用户点了停止还要听满 5 秒的扫频。
+                // 一觉睡 8 秒的话, 用户点了停止还要听满 8 秒的扫频。
                 for (int waited = 0; waited < waitMs; waited += 50)
                 {
                     if (Canceled) break;
@@ -427,7 +494,7 @@ namespace StereoSplitter
             }
 
             if (Canceled) return;
-            for (int k = 0; k < takes; k++)
+            for (int k = 0; k < measureSegments; k++)
             {
                 if (stopping || Canceled) return;
                 double segT0 = t0 + (WarmupSegments + k) * SegmentSeconds;

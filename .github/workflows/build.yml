@@ -74,7 +74,8 @@ jobs:
             'baseline204',       # 端点还原基线保留
             'hotupdate205',      # 热更新与延迟两阶段提交
             'rendercfg206',      # 校准与真实输出同一播放配置
-            'release207'         # 资源释放 / 受控关停 / 配置事务 / 日志回退
+            'release207',        # 资源释放 / 受控关停 / 配置事务 / 日志回退
+            'dispguard211'       # 校准预热 3 段 + 离散度守卫 (蓝牙冷启动假读数兜底)
           )
           $failed = 0
           foreach ($p in $probes) {

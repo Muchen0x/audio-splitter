@@ -1657,6 +1657,242 @@ namespace StereoSplitter
                 Environment.Exit(okR4 ? 0 : 1);
             }
 
+            // 批211: 校准预热 2 段 → 3 段 + 离散度守卫。批210 实机发现蓝牙端点从休眠唤醒后首轮给出
+            // 560~650ms 假读数 (热链路约 300ms), 固定 2 段预热覆盖不了 A2DP 建链。
+            // 纯逻辑由自检第 54 组覆盖; 这里再固定真实接线 —— 防止以后某处又写死段数、或绕开守卫
+            // 直接对全部段取中位数 (那正是假读数混进建议值的路径)。
+            if (args.Length >= 1 && args[0] == "dispguard211")
+            {
+                bool all211 = true;
+                Action<string, bool> check211 = (name, ok) =>
+                {
+                    all211 &= ok;
+                    Console.Out.WriteLine("DISPGUARD211 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 守卫 ----
+                var cold211 = new List<double> { 650.0, 560.0, 300.0, 300.0, 298.0 };
+                DispersionVerdict c211 = CalibrationDispersionGuard.Evaluate(cold211, 3);
+                check211("冷启动残留: 滑窗丢弃前 2 段并回到热链路读数",
+                    c211.Converged && c211.Start == 2 && Math.Abs(c211.LatencyMs - 300.0) < 0.01);
+                var warm211 = new List<double> { 650.0, 560.0, 480.0, 400.0, 350.0 };
+                DispersionVerdict w211 = CalibrationDispersionGuard.Evaluate(warm211, 3);
+                check211("预热不足: 拒判并给出原因与补救",
+                    !w211.Converged && w211.Note != null && w211.Note.Contains("预热不足") &&
+                    w211.Note.Contains("重测"));
+                var stable211 = new List<double> { 300.0, 302.0, 298.0, 301.0, 300.0 };
+                DispersionVerdict s211 = CalibrationDispersionGuard.Evaluate(stable211, 3);
+                check211("稳定序列: 一段不丢且无说明", s211.Converged && s211.Start == 0 && s211.Note == null);
+                var jitter211 = new List<double> { 300.0, 340.0, 295.0, 302.0, 300.0 };
+                DispersionVerdict j211 = CalibrationDispersionGuard.Evaluate(jitter211, 3);
+                check211("无方向抖动: 不当预热残留, 极差如实反映",
+                    j211.Converged && j211.Start == 0 && Math.Abs(j211.SpreadMs - 45.0) < 0.01);
+                check211("质量门: 不收敛一律不可信 (r/极差再漂亮也不行)",
+                    !LatencyCalibrationForm.SuggestionQualityOk(0.95, 1.0, false) &&
+                    LatencyCalibrationForm.SuggestionQualityOk(0.95, 1.0, true));
+
+                // ---- 源码接线 ----
+                string repo211 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string probeSrc211 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo211,
+                    "src", "Audio", "MicLatencyProbe.cs"));
+                string guardSrc211 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo211,
+                    "src", "Audio", "CalibrationDispersionGuard.cs"));
+                string calibSrc211 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo211,
+                    "src", "UI", "LatencyCalibrationForm.cs"));
+                string ci211 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo211,
+                    ".github", "workflows", "build.yml"));
+
+                check211("预热 3 段、备用 2 段, 且提为 public 常量供窗体同源",
+                    probeSrc211.Contains("public const int WarmupSegments = 3;") &&
+                    probeSrc211.Contains("public const int ReserveSegments = 2;") &&
+                    probeSrc211.Contains("public static int TotalSegments(int takes)"));
+                check211("播放流一次播完 预热+测量+备用, 并分析全部测量段",
+                    probeSrc211.Contains("int segments = TotalSegments(takes);") &&
+                    probeSrc211.Contains("int measureSegments = MeasurementSegments(takes);") &&
+                    probeSrc211.Contains("for (int k = 0; k < measureSegments; k++)"));
+                check211("单路结果经守卫选窗, 不再全段取中位数",
+                    probeSrc211.Contains("CalibrationDispersionGuard.Evaluate(result.Samples, takes)") &&
+                    probeSrc211.Contains("result.Converged = verdict.Converged;") &&
+                    !probeSrc211.Contains("result.LatencyMs = sorted[sorted.Count / 2];"));
+                check211("守卫只丢偏慢的前导段, 且不自己另卡一套极差门槛",
+                    guardSrc211.Contains("public const double DriftToleranceMs = 25.0;") &&
+                    guardSrc211.Contains("if (drift <= DriftToleranceMs)") &&
+                    !guardSrc211.Contains("MaxSuggestSpreadMs"));
+                check211("校准窗不再硬编码预热段数, 全部读探针常量",
+                    calibSrc211.Contains("MicLatencyProbe.WarmupSegments") &&
+                    calibSrc211.Contains("MicLatencyProbe.ReserveSegments") &&
+                    calibSrc211.Contains("MicLatencyProbe.TotalSegments(Takes)") &&
+                    !calibSrc211.Contains("预热 2 段") && !calibSrc211.Contains("预热 2s"));
+                check211("建议值质量门带收敛判据, 预热不足的路不参与基准也不产建议",
+                    calibSrc211.Contains("SuggestionQualityOk(l.Confidence, l.SpreadMs, l.Converged)") &&
+                    calibSrc211.Contains("l.QualityNote = (!l.Converged && !string.IsNullOrEmpty(l.DispersionNote))"));
+                check211("状态列与合测模式都标出预热不足",
+                    calibSrc211.Contains("if (!l.Converged) return \"预热不足\";") &&
+                    calibSrc211.Contains("if (!chainConverged) return \"预热不足\";"));
+                check211("CI 已登记本探针", ci211.Contains("dispguard211"));
+
+                Console.Out.WriteLine("DISPGUARD211 TOTAL verdict=" + (all211 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all211 ? 0 : 1);
+            }
+
+            // 批211: 蓝牙冷启动假读数实机复验 —— **会真实发声并真实录音**。
+            // 每轮先静默 N 秒让链路回到冷态, 再做一次完整测量, 打印守卫判定 (丢弃段数 / 是否收敛 /
+            // 偏慢量) 与读数; 最后再紧跟一次不静默的"热链路对照"。
+            // 这不是断言式探针: 声学测量没有标准答案, 它只负责把真实读数如实打出来。
+            //
+            // 用法: uidump.exe hwguard211 [轮数=2] [缓冲ms=60] [录音端名字片段] [输出端名字片段] [卡片声道数=2] [静默秒数=20]
+            if (args.Length >= 1 && args[0] == "hwguard211")
+            {
+                int rounds211h = 2, latency211h = 60, outCh211h = 2, quiet211h = 20;
+                string micNeedle211h = null, outNeedle211h = null;
+                if (args.Length >= 2) int.TryParse(args[1], out rounds211h);
+                if (args.Length >= 3) int.TryParse(args[2], out latency211h);
+                if (args.Length >= 4) micNeedle211h = args[3];
+                if (args.Length >= 5) outNeedle211h = args[4];
+                if (args.Length >= 6) int.TryParse(args[5], out outCh211h);
+                if (args.Length >= 7) int.TryParse(args[6], out quiet211h);
+                if (rounds211h < 1) rounds211h = 1;
+                if (rounds211h > 5) rounds211h = 5;
+                if (quiet211h < 0) quiet211h = 0;
+                if (quiet211h > 120) quiet211h = 120;
+
+                Console.Out.WriteLine("HWGUARD211 BEGIN rounds=" + rounds211h + " latencyMs=" + latency211h +
+                    " outChannels=" + outCh211h + " quietSeconds=" + quiet211h +
+                    " warmupSegments=" + MicLatencyProbe.WarmupSegments +
+                    " reserveSegments=" + MicLatencyProbe.ReserveSegments);
+
+                var mics211h = MicLatencyProbe.ListDevices();
+                if (mics211h.Count == 0)
+                {
+                    Console.Out.WriteLine("HWGUARD211 NO_CAPTURE_DEVICE 本机无录音端, 无法做声学校准");
+                    Console.Out.WriteLine("HWGUARD211 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+                // 批209 实测: 录音端枚举顺序在两次运行间会变 → 按名字片段选, 绝不按序号。
+                int micPick211h = -1;
+                if (!string.IsNullOrEmpty(micNeedle211h))
+                    for (int i = 0; i < mics211h.Count; i++)
+                        if (mics211h[i].Name.IndexOf(micNeedle211h, StringComparison.OrdinalIgnoreCase) >= 0)
+                        { micPick211h = i; break; }
+                if (micPick211h < 0) micPick211h = 0;
+                string micId211h = mics211h[micPick211h].Id;
+                Console.Out.WriteLine("HWGUARD211 MIC name=" + mics211h[micPick211h].Name +
+                    " (picked index " + micPick211h + ")");
+
+                string devId211h = null, devName211h = null;
+                var en211h = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                try
+                {
+                    var coll211h = en211h.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < coll211h.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice d211h = null;
+                        try
+                        {
+                            d211h = coll211h[i];
+                            string nm211h = DeviceCatalog.SafeName(d211h);
+                            if (string.IsNullOrEmpty(outNeedle211h) ||
+                                nm211h.IndexOf(outNeedle211h, StringComparison.OrdinalIgnoreCase) >= 0)
+                            { devId211h = d211h.ID; devName211h = nm211h; break; }
+                        }
+                        catch { }
+                        finally { if (d211h != null) { try { d211h.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWGUARD211 RENDER_ENUM_ERR " + ex.Message); }
+                finally { try { en211h.Dispose(); } catch { } }
+
+                if (devId211h == null)
+                {
+                    Console.Out.WriteLine("HWGUARD211 NO_RENDER_TARGET 没有选中输出端点");
+                    Console.Out.WriteLine("HWGUARD211 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+                Console.Out.WriteLine("HWGUARD211 TARGET name=" + devName211h);
+
+                int converged211h = 0, dropped211h = 0, failed211h = 0;
+                // 批211 实测暴露的盲区: 守卫只能抓"流内还在收敛" (前段慢后段快), 抓不住
+                // "整轮都是冷态" —— 冷轮 5 段彼此一致 → 判收敛, 但整轮比热链路偏慢上百毫秒。
+                // 所以探针必须拿冷轮读数与热轮对照, 不能只数 failed。
+                var coldLat211h = new List<double>();
+                double hotLat211h = double.NaN;
+                for (int r = 0; r <= rounds211h; r++)
+                {
+                    bool hot211h = r == rounds211h;   // 最后一轮不静默 = 热链路对照
+                    if (!hot211h && quiet211h > 0)
+                    {
+                        Console.Out.WriteLine("HWGUARD211   quiet " + quiet211h + "s (让链路回冷)…");
+                        System.Threading.Thread.Sleep(quiet211h * 1000);
+                    }
+                    MicLatencyProbe probe211h = null;
+                    try
+                    {
+                        probe211h = new MicLatencyProbe();
+                        probe211h.OutLatencyMs = latency211h;
+                        probe211h.Start(micId211h);
+                        LaneMeasurement m211h = probe211h.MeasureLane(devId211h, 3, outCh211h);
+                        string samples211h = "";
+                        for (int s = 0; s < m211h.Samples.Count; s++)
+                            samples211h += (s > 0 ? "," : "") + m211h.Samples[s].ToString("0.0");
+                        if (m211h.Converged) converged211h++;
+                        if (m211h.DroppedWarmup > 0) dropped211h++;
+                        if (hot211h) hotLat211h = m211h.LatencyMs;
+                        else coldLat211h.Add(m211h.LatencyMs);
+                        Console.Out.WriteLine("HWGUARD211   " + (hot211h ? "HOT " : "COLD") + " round=" + (r + 1) +
+                            " latencyMs=" + m211h.LatencyMs.ToString("0.0") +
+                            " spreadMs=" + m211h.SpreadMs.ToString("0.0") +
+                            " converged=" + m211h.Converged +
+                            " droppedWarmup=" + m211h.DroppedWarmup +
+                            " usedFrom=" + m211h.UsedFrom + " usedCount=" + m211h.UsedCount +
+                            " driftMs=" + m211h.DriftMs.ToString("0.0") +
+                            " conf=" + m211h.Confidence.ToString("0.000") +
+                            " psr=" + m211h.Psr.ToString("0.0") +
+                            " samples=[" + samples211h + "]" +
+                            (m211h.DispersionNote == null ? "" : " note=" + m211h.DispersionNote));
+                    }
+                    catch (Exception ex)
+                    {
+                        failed211h++;
+                        Console.Out.WriteLine("HWGUARD211   " + (hot211h ? "HOT " : "COLD") + " round=" + (r + 1) +
+                            " FAILED " + ex.GetType().Name + ": " + ex.Message);
+                    }
+                    finally { if (probe211h != null) { try { probe211h.Dispose(); } catch { } } }
+                }
+
+                Console.Out.WriteLine("HWGUARD211 SUMMARY rounds=" + (rounds211h + 1) +
+                    " converged=" + converged211h + " droppedWarmupRounds=" + dropped211h +
+                    " failed=" + failed211h);
+
+                // 冷轮 vs 热轮对照: 守卫"判收敛"不等于"读数可信"。
+                // 冷轮被判收敛却比热链路偏慢超过容差 = 守卫漏判 (整轮冷态), 读数会被当真值写进延迟补偿。
+                bool guardMissed211h = false;
+                double worstColdBias211h = 0;
+                if (!double.IsNaN(hotLat211h) && coldLat211h.Count > 0)
+                {
+                    for (int i = 0; i < coldLat211h.Count; i++)
+                    {
+                        double bias = coldLat211h[i] - hotLat211h;
+                        if (bias > worstColdBias211h) worstColdBias211h = bias;
+                    }
+                    // 容差取 50ms: 远大于正常环境抖动 (<10ms), 又能拦住蓝牙建链级别的假读数。
+                    guardMissed211h = worstColdBias211h > 50.0;
+                    Console.Out.WriteLine("HWGUARD211 COLD-vs-HOT hotMs=" + hotLat211h.ToString("0.0") +
+                        " worstColdBiasMs=" + worstColdBias211h.ToString("0.0") +
+                        " toleranceMs=50 guardMissed=" + guardMissed211h);
+                }
+                else
+                {
+                    Console.Out.WriteLine("HWGUARD211 COLD-vs-HOT 无对照 (缺热轮或冷轮读数)");
+                }
+                // verdict 三态: FAILED=测量本身没跑成; MISSED=跑成了但守卫漏判整轮冷态;
+                // OK=跑成且冷轮与热链路一致 (或守卫成功滑窗救回)。
+                string verdict211h = failed211h > 0 ? "FAILED"
+                    : (guardMissed211h ? "MISSED" : "OK");
+                Console.Out.WriteLine("HWGUARD211 END verdict=" + verdict211h);
+                Environment.Exit(0);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

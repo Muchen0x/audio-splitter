@@ -2,12 +2,18 @@
 setlocal
 cd /d "%~dp0"
 
+rem Batch 211: prefer the SDK unpacked inside the project (.dotnet\dotnet.exe) so a build
+rem does not depend on a machine-wide install. Falls back to PATH dotnet when absent.
+set "DOTNET=dotnet"
+if exist "%~dp0.dotnet\dotnet.exe" set "DOTNET=%~dp0.dotnet\dotnet.exe"
+echo using dotnet: %DOTNET%
+
 echo [1/4] restore...
-dotnet restore StereoSplitter.csproj --nologo
+"%DOTNET%" restore StereoSplitter.csproj --nologo
 if errorlevel 1 goto :fail
 
 echo [2/4] build Release...
-dotnet build StereoSplitter.csproj -c Release --nologo --no-restore
+"%DOTNET%" build StereoSplitter.csproj -c Release --nologo --no-restore
 if errorlevel 1 goto :fail
 
 rem Exe name is Chinese; resolve it by wildcard so this .cmd stays pure ASCII

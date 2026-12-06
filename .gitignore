@@ -4,6 +4,11 @@ obj/
 dist/
 *.pdb
 
+# 本地构建工具链 (批211: .NET SDK 解压在项目内, 不依赖机器全局安装)。
+# 用法见 guide/本地构建工具链.md —— 体积数百 MB, 绝不入库。
+/.dotnet/
+/.workbuddy/tmp/dotnet-sdk-*.zip
+
 # 根目录分发的二进制（由 build.cmd 生成）
 /*.exe
 /*.dll

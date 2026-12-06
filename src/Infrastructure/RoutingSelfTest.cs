@@ -79,6 +79,7 @@ namespace StereoSplitter
                 CaseMicChirpMatch,
                 CaseCalibrationSuggestion,
                 CaseSuggestionQuality,
+                CaseCalibrationDispersionGuard,
                 CaseCalibrationRefresh,
                 CaseAppStateMachine,
                 CaseDefaultOutputOwnership,
@@ -2094,6 +2095,81 @@ namespace StereoSplitter
             string s2 = LatencyCalibrationForm.SuggestSkipNoteText(3, 2);
             Check("全不稳: 说'重测'并带路数",
                 s2.Contains("可信读数不足 2 路") && s2.Contains("2 路读数不稳") && s2.Contains("重测"));
+        }
+
+        /// <summary>
+        /// 批211: 校准离散度守卫。批210 实机测到蓝牙端点从休眠唤醒后首轮给出 560~650ms 假读数、
+        /// 热链路才回到约 300ms —— 固定预热段数是猜的, 猜不准时假读数会混进中位数。
+        /// 守卫改为"看读数有没有收敛": 前导段明显偏慢就往后滑窗, 滑不动就拒判。
+        /// 钉死: ① 稳定序列不丢段; ② 冷启动残留能滑窗救回; ③ 预热不足必须拒判;
+        /// ④ 无方向的抖动不算预热残留 (交给极差门槛); ⑤ 首段偏快不是残留; ⑥ 边界输入;
+        /// ⑦ 与建议值质量门联动; ⑧ 预热/备用段数常量。
+        /// </summary>
+        static void CaseCalibrationDispersionGuard()
+        {
+            Begin("批211 校准离散度守卫: 预热残留滑窗 + 预热不足拒判");
+
+            // —— ① 稳定序列: 一段不丢 ——
+            var stable = new List<double> { 300.0, 302.0, 298.0, 301.0, 300.0 };
+            DispersionVerdict v1 = CalibrationDispersionGuard.Evaluate(stable, 3);
+            Check("稳定: 收敛且不丢段", v1.Converged && v1.Start == 0 && v1.Count == 3);
+            Check("稳定: 读数取窗口中位数 (300)", Math.Abs(v1.LatencyMs - 300.0) < 0.01);
+            Check("稳定: 极差按窗口算 (4ms)", Math.Abs(v1.SpreadMs - 4.0) < 0.01);
+            Check("稳定: 无说明文案", v1.Note == null);
+
+            // —— ② 蓝牙冷启动残留: 前两段偏慢 → 滑到第 3 段起 ——
+            var cold = new List<double> { 650.0, 560.0, 300.0, 300.0, 298.0 };
+            DispersionVerdict v2 = CalibrationDispersionGuard.Evaluate(cold, 3);
+            Check("冷启动: 丢弃前 2 段", v2.Converged && v2.Start == 2 && v2.Count == 3);
+            Check("冷启动: 读数回到热链路 (300) 且极差 ≤ 10ms",
+                Math.Abs(v2.LatencyMs - 300.0) < 0.01 && v2.SpreadMs <= 10.0);
+            Check("冷启动: 说明写明丢了前几段与偏慢量",
+                v2.Note != null && v2.Note.Contains("前 2 段") && v2.Note.Contains("偏慢"));
+            // 偏慢量 = 窗口首段 - 其余各段的中位数 (其余只有 2 段时取上中位, 与读数取中位数同一规则)。
+            // s=0: 650 - 中位(560,300)=650-560=90; s=1: 560 - 中位(300,300)=260; s=2 收敛。
+            // 报给用户的是"丢弃过程中见过的最大一次", 即 260 —— 不是 650-300=350
+            // (那把被丢弃段自己当成了基准, 恰好是守卫要避免的算法)。
+            Check("冷启动: 偏慢量取最大一次 (260)", Math.Abs(v2.DriftMs - 260.0) < 0.01);
+
+            // —— ③ 预热不足: 每一窗首段都还在收敛 → 拒判 ——
+            var warming = new List<double> { 650.0, 560.0, 480.0, 400.0, 350.0 };
+            DispersionVerdict v3 = CalibrationDispersionGuard.Evaluate(warming, 3);
+            Check("预热不足: 不收敛", !v3.Converged);
+            Check("预热不足: 文案点明原因与补救",
+                v3.Note != null && v3.Note.Contains("预热不足") && v3.Note.Contains("重测"));
+
+            // —— ④ 环境抖动 (无方向): 不当预热残留, 交给极差门槛 ——
+            var jitter = new List<double> { 300.0, 340.0, 295.0, 302.0, 300.0 };
+            DispersionVerdict v4 = CalibrationDispersionGuard.Evaluate(jitter, 3);
+            Check("抖动: 首段不偏慢 → 不丢段", v4.Converged && v4.Start == 0);
+            Check("抖动: 极差如实反映 (45ms)", Math.Abs(v4.SpreadMs - 45.0) < 0.01);
+
+            // —— ⑤ 首段偏快不是预热残留 (冷链路只会更慢) ——
+            var fast = new List<double> { 280.0, 300.0, 300.0, 301.0, 299.0 };
+            DispersionVerdict v5 = CalibrationDispersionGuard.Evaluate(fast, 3);
+            Check("首段偏快: 不丢段", v5.Converged && v5.Start == 0);
+
+            // —— ⑥ 边界输入 ——
+            DispersionVerdict v6 = CalibrationDispersionGuard.Evaluate(new List<double> { 310.0 }, 3);
+            Check("单段: 无从判趋势, 采信且极差 0", v6.Converged && v6.Count == 1 && v6.SpreadMs == 0);
+            DispersionVerdict v7 = CalibrationDispersionGuard.Evaluate(new List<double>(), 3);
+            Check("空序列: 不收敛并说明", !v7.Converged && v7.Note != null);
+            DispersionVerdict v8 = CalibrationDispersionGuard.Evaluate(
+                new List<double> { 300.0, double.NaN, 300.0, 300.0, 300.0 }, 3);
+            Check("含无效读数: 不收敛", !v8.Converged);
+
+            // —— ⑦ 与建议值质量门联动 ——
+            Check("质量门: 不收敛 → 不可信 (哪怕 r/极差漂亮)",
+                !LatencyCalibrationForm.SuggestionQualityOk(0.95, 1.0, false));
+            Check("质量门: 收敛时仍按 r/极差判",
+                LatencyCalibrationForm.SuggestionQualityOk(0.95, 1.0, true) &&
+                !LatencyCalibrationForm.SuggestionQualityOk(0.95, 30.0, true));
+
+            // —— ⑧ 预热/备用段数常量 (窗体文案与耗时估算都读它) ——
+            Check("预热 3 段 + 备用 2 段", MicLatencyProbe.WarmupSegments == 3 &&
+                MicLatencyProbe.ReserveSegments == 2);
+            Check("一路总段数 = 预热 + 测量 + 备用 (3 段测量 → 8 段 / 分析 5 段)",
+                MicLatencyProbe.TotalSegments(3) == 8 && MicLatencyProbe.MeasurementSegments(3) == 5);
         }
 
         /// <summary>
