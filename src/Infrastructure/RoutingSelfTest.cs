@@ -83,6 +83,7 @@ namespace StereoSplitter
                 CaseAppStateMachine,
                 CaseDefaultOutputOwnership,
                 CaseCaptureFormat,
+                CaseStartupFaultRelay,
                 CaseCardGrid
             };
 
@@ -2278,6 +2279,72 @@ namespace StereoSplitter
                 RejectsCapture(ExtensibleWaveFormat(48000, 1, 16,
                     new Guid("00000001-0000-0010-8000-00aa00389b72"))));
             Check("拒绝空格式", RejectsCapture(null));
+        }
+
+        /// <summary>批202: Start 期间的停流先暂存，提交当前引擎后再进入原有恢复链。</summary>
+        static void CaseStartupFaultRelay()
+        {
+            Begin("启动故障继电器 (启动期暂存 / 提交后实时 / 边界不重复)");
+
+            var source = new AudioEngine(null, 0, 0);
+            int captureCalls = 0, sinkCalls = 0, sinkIndex = -1;
+            AudioEngine captureSource = null, sinkSource = null;
+            string captureWhy = null, sinkWhy = null;
+            var relay = new StartupFaultRelay(
+                delegate(AudioEngine src, string why)
+                {
+                    captureCalls++; captureSource = src; captureWhy = why;
+                },
+                delegate(AudioEngine src, int index, string why)
+                {
+                    sinkCalls++; sinkSource = src; sinkIndex = index; sinkWhy = why;
+                });
+
+            relay.PublishCapture(source, "预缓冲捕获停流");
+            relay.PublishSink(source, 2, "随后的输出停流");
+            Check("Start 返回前两类事件均不重入恢复回调",
+                captureCalls == 0 && sinkCalls == 0);
+            Check("启动期只保留第一条故障，避免启动线程重入重建",
+                relay.Commit() == "预缓冲捕获停流" && captureCalls == 0 && sinkCalls == 0);
+            Check("重复提交不再次取出同一条启动故障", relay.Commit() == null);
+
+            relay.PublishCapture(source, "提交后的捕获停流");
+            Check("提交后捕获故障原路实时上报并保留来源",
+                captureCalls == 1 && ReferenceEquals(captureSource, source) && captureWhy == "提交后的捕获停流");
+            relay.PublishSink(source, 2, "提交后的输出停流");
+            Check("提交后单路故障保留路下标并走单路恢复入口",
+                sinkCalls == 1 && ReferenceEquals(sinkSource, source) && sinkIndex == 2 &&
+                sinkWhy == "提交后的输出停流");
+
+            int abandonedCalls = 0;
+            var abandoned = new StartupFaultRelay(
+                delegate(AudioEngine src, string why) { abandonedCalls++; },
+                delegate(AudioEngine src, int index, string why) { abandonedCalls++; });
+            abandoned.PublishCapture(source, "启动失败后的迟到事件");
+            abandoned.PublishSink(source, 0, "旧代次的迟到事件");
+            Check("启动失败或旧代次不提交时，迟到故障不会误触发新链路",
+                abandonedCalls == 0);
+
+            // 单个事件与 Commit 并发时，只允许二选一：被 Commit 取走，或直接实时上报。
+            // 重复多轮覆盖锁边界，防止同一事件既暂存又回调，或在两条路径之间丢失。
+            bool raceJoined = true, raceExactlyOnce = true;
+            for (int i = 0; i < 64; i++)
+            {
+                int liveCalls = 0;
+                var racing = new StartupFaultRelay(
+                    delegate(AudioEngine src, string why) { Interlocked.Increment(ref liveCalls); },
+                    delegate(AudioEngine src, int index, string why) { Interlocked.Increment(ref liveCalls); });
+                var publisher = new Thread((ThreadStart)delegate { racing.PublishCapture(source, "竞争故障"); });
+                publisher.IsBackground = true;
+                publisher.Start();
+                string pending = racing.Commit();
+                raceJoined &= publisher.Join(1000);
+                int delivered = (pending == "竞争故障" ? 1 : 0) + Interlocked.CompareExchange(ref liveCalls, 0, 0);
+                if (delivered != 1) raceExactlyOnce = false;
+            }
+            Check("Commit 与音频事件并发时全部线程按时退出", raceJoined);
+            Check("提交边界上的每个故障恰好交付一次，不丢失也不双报", raceExactlyOnce);
+            source.Dispose();
         }
 
         static void CheckDecoded(CaptureFormat format, byte[] bytes, float[] expected, string name)

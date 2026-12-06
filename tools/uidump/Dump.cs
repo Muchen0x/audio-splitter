@@ -194,6 +194,74 @@ namespace StereoSplitter
                 Environment.Exit(all201 ? 0 : 1);
             }
 
+            // 批202: Start 前订阅停流，但启动装配期间不得重入恢复。故障注入只走内存继电器，
+            // 不打开音频端点；真实 MainForm 接线顺序用源码断言固定，防止以后把订阅挪回 Start 后。
+            if (args.Length >= 1 && args[0] == "startupfault202")
+            {
+                bool all202 = true;
+                Action<string, bool> check202 = (name, ok) =>
+                {
+                    all202 &= ok;
+                    Console.Out.WriteLine("STARTUPFAULT202 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                var source202 = new AudioEngine(null, 0, 0);
+                int captureCalls202 = 0, sinkCalls202 = 0, liveIndex202 = -1;
+                string liveWhy202 = null;
+                var relay202 = new StartupFaultRelay(
+                    delegate(AudioEngine src, string why)
+                    {
+                        if (ReferenceEquals(src, source202)) captureCalls202++;
+                        liveWhy202 = why;
+                    },
+                    delegate(AudioEngine src, int index, string why)
+                    {
+                        if (ReferenceEquals(src, source202)) sinkCalls202++;
+                        liveIndex202 = index; liveWhy202 = why;
+                    });
+                relay202.PublishCapture(source202, "预缓冲捕获停流");
+                relay202.PublishSink(source202, 1, "启动期后续输出停流");
+                check202("Start 期间故障只暂存且不重建",
+                    captureCalls202 == 0 && sinkCalls202 == 0);
+                string pending202 = relay202.Commit();
+                check202("运行态提交后只取出首条启动故障",
+                    pending202 == "预缓冲捕获停流" && relay202.Commit() == null &&
+                    captureCalls202 == 0 && sinkCalls202 == 0);
+                relay202.PublishSink(source202, 1, "提交后的输出停流");
+                check202("提交后事件恢复原实时单路上报",
+                    sinkCalls202 == 1 && liveIndex202 == 1 && liveWhy202 == "提交后的输出停流");
+
+                string repo202 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ui202 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo202,
+                    "src", "UI", "MainForm.Engine.cs"));
+                int launchBegin202 = ui202.IndexOf("void LaunchEngine(", StringComparison.Ordinal);
+                int launchEnd202 = launchBegin202 >= 0
+                    ? ui202.IndexOf("void StopEngine()", launchBegin202, StringComparison.Ordinal) : -1;
+                string launch202 = launchBegin202 >= 0 && launchEnd202 > launchBegin202
+                    ? ui202.Substring(launchBegin202, launchEnd202 - launchBegin202) : "";
+                int attach202 = launch202.IndexOf("startupFaults.Attach(eng);", StringComparison.Ordinal);
+                int start202 = launch202.IndexOf("AudioEngine.StartOutcome outcome = eng.Start(", StringComparison.Ordinal);
+                int assign202 = launch202.IndexOf("engine = eng;", StringComparison.Ordinal);
+                int running202 = launch202.IndexOf("SetAppState(AppState.Running);", StringComparison.Ordinal);
+                int ready202 = launch202.IndexOf("if (autoRestart) restarting = false;", StringComparison.Ordinal);
+                int commit202 = launch202.IndexOf("string startupFault = startupFaults.Commit();", StringComparison.Ordinal);
+                int recover202 = launch202.IndexOf("OnEngineStalled(\"启动期间\" + startupFault);", StringComparison.Ordinal);
+                int volumes202 = launch202.IndexOf("ApplyVolumes();", StringComparison.Ordinal);
+                check202("真实启动链先订阅后 Start，提交运行态后才恢复",
+                    attach202 >= 0 && attach202 < start202 && start202 < assign202 &&
+                    assign202 < running202 && running202 < ready202 && ready202 < commit202 &&
+                    commit202 < recover202 && recover202 < volumes202);
+                check202("实时回调保留旧引擎引用校验且无 Start 后补订阅",
+                    launch202.Contains("new StartupFaultRelay(OnEngineStalledFromAudio, OnSinkStalledFromAudio)") &&
+                    !launch202.Contains("eng.Stalled += OnEngineStalledFromAudio") &&
+                    !launch202.Contains("eng.SinkStalled += OnSinkStalledFromAudio") &&
+                    ui202.Contains("if (!ReferenceEquals(src, engine)) return;"));
+
+                source202.Dispose();
+                Console.Out.WriteLine("STARTUPFAULT202 TOTAL verdict=" + (all202 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all202 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

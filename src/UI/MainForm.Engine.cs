@@ -484,6 +484,9 @@ namespace StereoSplitter
                     if (startAbort) throw new OperationCanceledException("启动已取消");
                     // 设备全部写在 p.Model 里 (每台设备一路 sink), 引擎不再单独接收左右 ID
                     eng = new AudioEngine(Log, p.Mode, p.FixedPpm);
+                    // 必须先订阅再 Start: 预缓冲/刚起播的停流由 relay 暂存, 不能在 Start 内重入重建。
+                    var startupFaults = new StartupFaultRelay(OnEngineStalledFromAudio, OnSinkStalledFromAudio);
+                    startupFaults.Attach(eng);
                     AudioEngine.StartOutcome outcome = eng.Start(p.Model, p.Gain, p.Master, p.PreMs, p.OutMs,
                         delegate { return startAbort; }, expectCap);
 
@@ -497,9 +500,6 @@ namespace StereoSplitter
                         if (exiting || gen != Volatile.Read(ref engineGeneration))
                         { try { eng.Dispose(); } catch { } return; }
                         engine = eng;
-                        // 订阅放在赋值之后: 处理函数会按引用校验"还是不是当前引擎", 防止旧引擎的迟到事件触发二次重建
-                        eng.Stalled += OnEngineStalledFromAudio;
-                        eng.SinkStalled += OnSinkStalledFromAudio;
                         // CaptureId getter 在 COM 对象失效时会 catch 后返回 null —— 不能让 null 覆盖
                         // 启动时已知的正确值 (103 行), 否则断流自动重建会因 runCaptureId 为空而放弃
                         string startedCap = eng.CaptureId;
@@ -511,6 +511,17 @@ namespace StereoSplitter
                         sinkRestarting = new bool[0];
                         runSinceTick = Environment.TickCount;
                         SetAppState(AppState.Running);
+                        if (autoRestart) restarting = false;
+
+                        // 到这一刻 engine/Running/restarting 均已提交, 才能安全接管 Start 期间的停流。
+                        // Commit 后到的事件由 relay 直接走原实时回调; 旧引擎引用校验仍会丢弃迟到事件。
+                        string startupFault = startupFaults.Commit();
+                        if (startupFault != null)
+                        {
+                            OnEngineStalled("启动期间" + startupFault);
+                            return;
+                        }
+
                         ApplyVolumes();
                         Log("[启动] 端点绑定: 主=" + DevInfo(bindings.Master) + SinkSummary());
                         Log("[启动] 分流已启动 " + eng.SinkCount + " 路 (增益 " + p.GainPct + "%)" +
@@ -518,11 +529,7 @@ namespace StereoSplitter
                         // 捕获格式只有启动后才知道: 拿到真实声道数就重建一次模型并热替换矩阵,
                         // 否则"按立体声建抽头"的假设会让真 5.1 源的中置/低音/环绕全部取错
                         ApplyRoutingHot("启动校源");
-                        if (autoRestart)
-                        {
-                            restarting = false;
-                            Log("[恢复] 自动重建完成，分流继续");
-                        }
+                        if (autoRestart) Log("[恢复] 自动重建完成，分流继续");
                     }));
                 }
                 catch (Exception ex)

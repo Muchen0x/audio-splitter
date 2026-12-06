@@ -1,0 +1,18 @@
+批202: 启动期停流故障暂存后恢复 (审查P1-3)
+
+AudioEngine.Start 的预缓冲阶段可能上报 Stalled/SinkStalled。旧代码在 Start 返回、
+engine 字段提交之后才订阅，启动期故障会丢失，链路停留在 Running 但已经无声。
+不能把订阅简单前移：音频回调会在启动线程装配端点时重入自动重建。
+
+- 新增 StartupFaultRelay：Start 前接管两类停流事件，启动期只暂存首条故障，
+  不在音频回调里重入恢复；UI 提交 engine、Running 与 restarting 后 Commit
+- Commit 后的事件继续走原有实时捕获/单路恢复入口，旧引擎引用校验保持不变
+- 启动失败或被新代次取代时不 Commit，迟到故障不会误触发后续链路
+- 启动期暂存故障取出后走整链路恢复；提交边界由锁保证每个事件只交付一次
+
+验证：临时 .NET 8 SDK 真实重建主程序与 uidump，均 0 警告/0 错误；
+selftest 46 项全过（新增继电器 8 断言，含 64 轮 Commit/事件竞态）；
+startupfault202、defaultowner200、captureformat201 专项探针全过；
+31 个窗口场景完成回归。adddlg/calib/cardshell/seamend/specprofile 的既有
+断言失败已用 HEAD 干净源码同机复现，不是本批新增回归。
+真实声卡预缓冲停流仍需硬件复现，本批验证使用内存故障注入与真实启动链接线断言。
