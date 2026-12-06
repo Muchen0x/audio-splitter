@@ -374,6 +374,8 @@ namespace StereoSplitter
                 sink.SetMaster(master);
                 // 单路重建时管线会被整体换掉, 所以订阅挂在 SinkRuntime 上 (只订一次), 而不是挂在 WasapiOut 实例上
                 sink.OutputStopped += OnSinkOutputStopped;
+                // 批203: 延迟线下游连续失败 → 复用同一套单路恢复门 (去重由 stallNotified 负责)
+                sink.LineFaulted += OnSinkLineFaulted;
             }
             if (anyBt && outLatencyMs < 20)
                 log("[提示] 蓝牙端点使用 " + outLatencyMs + "ms 输出缓冲偏紧；若链路上偶发\"咔哒\"，把「延迟」档位调到 25ms/20ms 或更高");
@@ -768,6 +770,22 @@ namespace StereoSplitter
             string why = "输出" + side + "已停止";
             if (e != null && e.Exception != null) why += ": " + e.Exception.Message;
             else why += "（设备休眠/被独占/已移除）";
+            RaiseSinkStalled(idx, why);
+        }
+
+        /// <summary>
+        /// 批203: 某一路延迟线下游 (混音 → 缓冲) 连续投递失败 (捕获线程调用)。
+        /// 与输出停流走同一个单路恢复入口: 连续失败说明这一路的缓冲/provider 已经不可用,
+        /// 只重建这一路即可, 没必要把整条链路拆掉。
+        /// </summary>
+        void OnSinkLineFaulted(SinkRuntime rt, Exception ex)
+        {
+            if (stopping) return;
+            int idx = sinks.IndexOf(rt);
+            if (idx < 0) return;
+            string side = rt != null && rt.Spec != null ? rt.Spec.Label : "第" + (idx + 1) + "路";
+            string why = "输出" + side + "数据链路连续写入失败";
+            if (ex != null) why += ": " + ex.Message;
             RaiseSinkStalled(idx, why);
         }
 

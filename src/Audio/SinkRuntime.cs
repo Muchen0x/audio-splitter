@@ -62,6 +62,12 @@ namespace StereoSplitter
         /// <summary>输出线程停止 (设备休眠/被独占/拔出)。重建期间自身触发的不上报。</summary>
         public event Action<SinkRuntime, StoppedEventArgs> OutputStopped;
 
+        /// <summary>
+        /// 批203: 延迟线下游 (混音 → 缓冲) 连续投递失败达到阈值。
+        /// 在捕获线程触发, 订阅方须自行回 UI 线程; 上层据此走单路恢复。
+        /// </summary>
+        public event Action<SinkRuntime, Exception> LineFaulted;
+
         public SinkSpec Spec { get; private set; }
         public MMDevice Device { get; private set; }
         public WaveFormat OutFormat { get; private set; }
@@ -179,7 +185,8 @@ namespace StereoSplitter
                 output.Init(p.Provider);
 
                 // 延迟线: 输入是交错多声道原始字节, 按 blockAlign(整帧) 算目标字节才天然对齐
-                p.Line = new DelayLine(BytesOf(captureFormat, DelayMs), Consume);
+                // 批203: 下游连续失败要能上报到引擎 (走现有单路恢复), 不能只在音频线程里静默丢块
+                p.Line = new DelayLine(BytesOf(captureFormat, DelayMs), Consume, OnLineFaulted, LogLineError);
                 return p;
             }
             catch
@@ -226,6 +233,26 @@ namespace StereoSplitter
             var h = OutputStopped;
             if (h == null) return;
             try { h(this, e); } catch { }
+        }
+
+        /// <summary>
+        /// 批203: 延迟线判定"下游连续失败"后的上报入口 (捕获线程)。
+        /// 双重拦截: 重建/停止期间 (paused/closed) 不报; 旧管线的迟到故障用引用比对识别 ——
+        /// 与 <see cref="OnPlaybackStopped"/> 同一套判据, 避免拆掉的管线误触发新链路重建。
+        /// </summary>
+        void OnLineFaulted(DelayLine line, Exception ex)
+        {
+            if (closed || paused) return;
+            if (!ReferenceEquals(line, Line)) return;
+            var h = LineFaulted;
+            if (h == null) return;
+            try { h(this, ex); } catch { }
+        }
+
+        void LogLineError(string msg)
+        {
+            if (log == null) return;
+            try { log("[警告] " + label + " " + msg); } catch { }
         }
 
         /// <summary>

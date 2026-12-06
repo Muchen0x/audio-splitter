@@ -262,6 +262,83 @@ namespace StereoSplitter
                 Environment.Exit(all202 ? 0 : 1);
             }
 
+            // 批203: 延迟线下游异常必须可观测并接入现有单路恢复。故障注入只走内存延迟线,
+            // 不打开音频端点；真实接线 (SinkRuntime → AudioEngine) 用源码断言固定, 防止以后
+            // 又把快路径改回裸 emit, 或把订阅挪到起录之后。
+            if (args.Length >= 1 && args[0] == "delayfault203")
+            {
+                bool all203 = true;
+                Action<string, bool> check203 = (name, ok) =>
+                {
+                    all203 &= ok;
+                    Console.Out.WriteLine("DELAYFAULT203 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                int faults203 = 0, logs203 = 0;
+                bool fail203 = true;
+                Exception why203 = null;
+                var block203 = new byte[16];
+                var line203 = new DelayLine(0,
+                    delegate(byte[] data, int off, int len)
+                    {
+                        if (fail203) throw new InvalidOperationException("探针注入失败");
+                    },
+                    delegate(DelayLine src, Exception ex) { faults203++; why203 = ex; },
+                    delegate(string msg) { logs203++; });
+
+                bool threw203 = false;
+                try { line203.Write(block203, block203.Length); } catch { threw203 = true; }
+                check203("零延迟快路径异常不冒泡且只计数",
+                    !threw203 && line203.ConsecutiveErrors == 1 && faults203 == 0);
+                line203.Write(block203, block203.Length);
+                line203.Write(block203, block203.Length);
+                check203("连续失败达阈值才通知一次并带原因",
+                    faults203 == 1 && why203 != null && why203.Message == "探针注入失败");
+                line203.Write(block203, block203.Length);
+                check203("同一代不重复通知且日志限流", faults203 == 1 && logs203 == 1);
+                fail203 = false;
+                line203.Write(block203, block203.Length);
+                check203("成功一次即复位连续失败计数",
+                    line203.ConsecutiveErrors == 0 && line203.TotalErrors == 4);
+                fail203 = true;
+                for (int i = 0; i < DelayLine.FaultThreshold; i++) line203.Write(block203, block203.Length);
+                check203("本代锁存: 恢复后再失败不重复触发重建", faults203 == 1);
+                line203.Clear();
+                for (int i = 0; i < DelayLine.FaultThreshold; i++) line203.Write(block203, block203.Length);
+                check203("Clear 复位后可以再次上报", faults203 == 2);
+
+                string repo203 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string delaySrc203 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo203,
+                    "src", "Audio", "DelayLine.cs"));
+                string sinkSrc203 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo203,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string engineSrc203 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo203,
+                    "src", "Audio", "AudioEngine.cs"));
+
+                check203("两条投递路径统一收口到 EmitSafe 且通知在锁外",
+                    !delaySrc203.Contains("emit(data, 0, len);") &&
+                    delaySrc203.Contains("EmitSafe(data, 0, len, out f)") &&
+                    delaySrc203.Contains("if (fault != null) RaiseFault(fault);") &&
+                    delaySrc203.Contains("public const int FaultThreshold = 3;"));
+                check203("SinkRuntime 只上报当前代管线的故障",
+                    sinkSrc203.Contains("new DelayLine(BytesOf(captureFormat, DelayMs), Consume, OnLineFaulted, LogLineError)") &&
+                    sinkSrc203.Contains("public event Action<SinkRuntime, Exception> LineFaulted;") &&
+                    sinkSrc203.Contains("if (!ReferenceEquals(line, Line)) return;") &&
+                    sinkSrc203.Contains("if (closed || paused) return;"));
+                int outputStopped203 = engineSrc203.IndexOf("sink.OutputStopped += OnSinkOutputStopped;",
+                    StringComparison.Ordinal);
+                int subscribe203 = engineSrc203.IndexOf("sink.LineFaulted += OnSinkLineFaulted;",
+                    StringComparison.Ordinal);
+                int recording203 = engineSrc203.IndexOf("loopback.StartRecording();", StringComparison.Ordinal);
+                check203("引擎在起录前订阅并复用单路恢复入口",
+                    outputStopped203 >= 0 && subscribe203 > outputStopped203 &&
+                    subscribe203 < recording203 &&
+                    engineSrc203.Contains("RaiseSinkStalled(idx, why);"));
+
+                Console.Out.WriteLine("DELAYFAULT203 TOTAL verdict=" + (all203 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all203 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

@@ -84,6 +84,7 @@ namespace StereoSplitter
                 CaseDefaultOutputOwnership,
                 CaseCaptureFormat,
                 CaseStartupFaultRelay,
+                CaseDelayFaultRelay,
                 CaseCardGrid
             };
 
@@ -2345,6 +2346,115 @@ namespace StereoSplitter
             Check("Commit 与音频事件并发时全部线程按时退出", raceJoined);
             Check("提交边界上的每个故障恰好交付一次，不丢失也不双报", raceExactlyOnce);
             source.Dispose();
+        }
+
+        /// <summary>
+        /// 批203: 延迟线下游 (混音 → 缓冲) 的投递失败必须可观测。
+        /// 旧实现两条路径都不上报: 非零延迟静默吞异常丢块, 零延迟快路径的异常直接冒到
+        /// NAudio 捕获线程。这里固定语义: 异常不冒泡、连续失败达阈值才通知、成功即复位计数、
+        /// 本代只通知一次 (Clear 之后才能再报)、失败块整块丢弃但不卡队头。
+        /// </summary>
+        static void CaseDelayFaultRelay()
+        {
+            Begin("延迟线下游故障 (阈值通知 / 成功复位 / 单次上报 / 不卡队头)");
+
+            const int frameBytes = 4;                 // 单声道 float: 一帧 4 字节
+            var block = new byte[frameBytes * 4];
+
+            int faults = 0, logs = 0;
+            DelayLine faultLine = null;
+            Exception faultEx = null;
+            bool fail = false;
+            var line = new DelayLine(0,
+                delegate(byte[] data, int off, int len)
+                {
+                    if (fail) throw new InvalidOperationException("下游已失效");
+                },
+                delegate(DelayLine src, Exception ex) { faults++; faultLine = src; faultEx = ex; },
+                delegate(string msg) { logs++; });
+
+            // ① 零延迟快路径: 下游异常不能顺着捕获回调冒出去, 但必须被记下来
+            fail = true;
+            bool threw = false;
+            try { line.Write(block, block.Length); } catch { threw = true; }
+            Check("零延迟快路径的下游异常不再冒泡到捕获线程", !threw);
+            Check("单次失败只计数、不误报故障", line.ConsecutiveErrors == 1 && faults == 0);
+            Check("失败原因可读 (供日志与恢复链使用)",
+                line.LastError != null && line.LastError.Message == "下游已失效");
+
+            // ② 连续失败达阈值 → 通知一次, 且带上来源与原因
+            line.Write(block, block.Length);
+            line.Write(block, block.Length);
+            Check("连续失败达阈值后通知一次并带上来源与原因",
+                faults == 1 && ReferenceEquals(faultLine, line) &&
+                faultEx != null && faultEx.Message == "下游已失效");
+            line.Write(block, block.Length);
+            Check("同一代延迟线不重复通知 (不会把重建刷成风暴)", faults == 1);
+            Check("音频线程日志限流: 一串连续失败只记一条", logs == 1);
+
+            // ③ 成功一次即复位计数, 但本代的"已通知"锁存要留到 Clear
+            fail = false;
+            line.Write(block, block.Length);
+            Check("成功一次即清零连续失败计数", line.ConsecutiveErrors == 0);
+            Check("累计失败次数不清零 (用于诊断)", line.TotalErrors == 4);
+            fail = true;
+            for (int i = 0; i < DelayLine.FaultThreshold; i++) line.Write(block, block.Length);
+            Check("本代只通知一次: 恢复后再连续失败不重复触发重建", faults == 1);
+
+            // ④ Clear (停止/重启) 复位后, 新的连续失败要能再报一次
+            line.Clear();
+            for (int i = 0; i < DelayLine.FaultThreshold; i++) line.Write(block, block.Length);
+            Check("Clear 复位后新的连续失败可以再次上报", faults == 2);
+
+            // ⑤ 偶发失败 (失败/成功交替) 永远不该累积成误报
+            int flapFaults = 0;
+            bool flapFail = true;
+            var flap = new DelayLine(0,
+                delegate(byte[] data, int off, int len)
+                {
+                    if (flapFail) throw new InvalidOperationException("偶发失败");
+                },
+                delegate(DelayLine src, Exception ex) { flapFaults++; });
+            for (int i = 0; i < 12; i++)
+            {
+                flapFail = (i % 2) == 0;
+                flap.Write(block, block.Length);
+            }
+            Check("失败与成功交替时不会累积成误报", flapFaults == 0 && flap.ConsecutiveErrors == 0);
+
+            // ⑥ 非零延迟路径: 失败块整块丢弃, 队列不能卡在队头, 恢复后按序继续放
+            var got = new List<int>();
+            bool queuedFail = true;
+            int next = 100;
+            var queued = new DelayLine(2 * frameBytes,
+                delegate(byte[] data, int off, int len)
+                {
+                    if (queuedFail) throw new InvalidOperationException("队列下游失败");
+                    for (int i = 0; i + frameBytes <= len; i += frameBytes)
+                        got.Add(BitConverter.ToInt32(data, off + i));
+                },
+                delegate(DelayLine src, Exception ex) { },
+                null);
+            Action<int> writeFrames = delegate(int frames)
+            {
+                var buf = new byte[frames * frameBytes];
+                for (int f = 0; f < frames; f++)
+                    Buffer.BlockCopy(BitConverter.GetBytes(next++), 0, buf, f * frameBytes, frameBytes);
+                queued.Write(buf, buf.Length);
+            };
+
+            writeFrames(4);
+            Check("非零延迟路径的失败同样被记账", queued.TotalErrors == 1 && queued.ConsecutiveErrors == 1);
+            Check("失败块整块丢弃且不向下游投递", got.Count == 0);
+
+            queuedFail = false;
+            writeFrames(4);
+            writeFrames(4);
+            Check("恢复后队列不卡死: 数据继续按序放出", got.Count == 6);
+            bool ordered = true;
+            for (int i = 1; i < got.Count; i++) if (got[i] <= got[i - 1]) ordered = false;
+            Check("恢复后没有重放或乱序 (记账没有漂移)", ordered && got[0] == 104);
+            Check("恢复后连续失败计数归零", queued.ConsecutiveErrors == 0);
         }
 
         static void CheckDecoded(CaptureFormat format, byte[] bytes, float[] expected, string name)

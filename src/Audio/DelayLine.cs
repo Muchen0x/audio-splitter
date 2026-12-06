@@ -35,14 +35,39 @@ namespace StereoSplitter
         const int PoolMaxEntries = 64;
         int targetBytes;
         readonly Action<byte[], int, int> emit;
+        readonly Action<DelayLine, Exception> onFault;
+        readonly Action<string> log;
         readonly object sync = new object(); // Write(采集线程) 与 Clear/SetTarget(UI线程) 并发保护
         long buffered;
 
-        public DelayLine(int targetBytes, Action<byte[], int, int> emit)
+        // ---- 批203: 下游异常可观测 ----
+        // 原来两条投递路径都不上报: 非零延迟走 EmitSafe 直接吞掉异常 (静默丢块),
+        // 零延迟快路径甚至绕过 EmitSafe, 异常会顺着捕获回调冒到 NAudio 捕获线程。
+        // 现在统一收口到 EmitSafe, 并在本线内维护"连续失败计数 + 限流日志 + 单次故障通知"。
+        /// <summary>连续失败达到该次数才判定"下游已失效"并通知上层 (单次故障不误报)。</summary>
+        public const int FaultThreshold = 3;
+        const int ErrorLogIntervalMs = 10000;
+        int consecutiveErrors;
+        long totalErrors;
+        bool faultRaised;          // 本代延迟线只通知一次, 由 Clear() 复位 (重建会换新实例)
+        int lastErrorLogTick;
+        Exception lastError;
+
+        public DelayLine(int targetBytes, Action<byte[], int, int> emit,
+            Action<DelayLine, Exception> onFault = null, Action<string> log = null)
         {
             this.targetBytes = Math.Max(0, targetBytes);
             this.emit = emit;
+            this.onFault = onFault;
+            this.log = log;
         }
+
+        /// <summary>当前连续投递失败次数 (成功一次即归零)。</summary>
+        public int ConsecutiveErrors { get { lock (sync) return consecutiveErrors; } }
+        /// <summary>本代延迟线累计投递失败次数。</summary>
+        public long TotalErrors { get { lock (sync) return totalErrors; } }
+        /// <summary>最近一次投递失败的原因 (从未失败则为 null)。</summary>
+        public Exception LastError { get { lock (sync) return lastError; } }
 
         /// <summary>当前目标字节数 (= 稳态时恒定的 FIFO 深度)。</summary>
         public int TargetBytes { get { lock (sync) return targetBytes; } }
@@ -101,64 +126,123 @@ namespace StereoSplitter
         public void Write(byte[] data, int len)
         {
             if (len <= 0) return;
+            Exception fault = null;
             lock (sync)
             {
                 // 快路径 (默认延迟0的常态): 不复制不入队直接投递
                 // emit 同步消费 (AddSamples 立即拷入缓冲), e.Buffer 在回调返回前用完 → 生命周期安全
+                // 批203: 快路径也必须走 EmitSafe —— 直接 emit 会让下游异常顺着捕获回调冒到
+                // NAudio 捕获线程, 轻则丢一整段捕获数据, 重则让捕获线程直接退出。
                 if (targetBytes == 0 && buffered == 0)
                 {
-                    emit(data, 0, len);
-                    return;
+                    Exception f;
+                    EmitSafe(data, 0, len, out f);
+                    if (f != null) fault = f;
                 }
-
-                byte[] copy = null;
-                // 挑最小的"够用"块: 过小的块留在池里等下次更长需求, 不再丢弃
-                int best = -1;
-                for (int pi = 0; pi < pool.Count; pi++)
-                    if (pool[pi].Length >= len && (best < 0 || pool[pi].Length < pool[best].Length)) best = pi;
-                if (best >= 0)
+                else
                 {
-                    copy = pool[best];
-                    pool.RemoveAt(best);
-                    pooledBytes -= copy.Length;
-                }
-                if (copy == null) copy = new byte[len];
-                Buffer.BlockCopy(data, 0, copy, 0, len);
-                blocks.Enqueue(new Block { Data = copy, Len = len });
-                buffered += len;
+                    byte[] copy = null;
+                    // 挑最小的"够用"块: 过小的块留在池里等下次更长需求, 不再丢弃
+                    int best = -1;
+                    for (int pi = 0; pi < pool.Count; pi++)
+                        if (pool[pi].Length >= len && (best < 0 || pool[pi].Length < pool[best].Length)) best = pi;
+                    if (best >= 0)
+                    {
+                        copy = pool[best];
+                        pool.RemoveAt(best);
+                        pooledBytes -= copy.Length;
+                    }
+                    if (copy == null) copy = new byte[len];
+                    Buffer.BlockCopy(data, 0, copy, 0, len);
+                    blocks.Enqueue(new Block { Data = copy, Len = len });
+                    buffered += len;
 
-                while (buffered > targetBytes && blocks.Count > 0)
-                {
-                    var b = blocks.Peek();
-                    int avail = b.Len - b.Offset;
-                    int take = (int)Math.Min(avail, buffered - targetBytes);
-                    // emit 抛异常时整块丢弃: 否则该块永远卡在队头, 之后每次 Write 都在同一处失败,
-                    // 队列只进不出 → 长时间运行内存无界增长
-                    if (EmitSafe(b.Data, b.Offset, take))
+                    while (buffered > targetBytes && blocks.Count > 0)
                     {
-                        b.Offset += take;
-                        buffered -= take;
-                    }
-                    else
-                    {
-                        // 失败时丢的是**整块剩余**(不只是本次 take): 记账必须同步扣掉整段,
-                        // 否则 buffered 永久大于真实存量 → 延迟线实际长度悄悄变短, 而水位读数还正常
-                        buffered -= (b.Len - b.Offset);
-                        b.Offset = b.Len;
-                    }
-                    if (b.Offset >= b.Len)
-                    {
-                        blocks.Dequeue();
-                        RecycleLocked(b.Data);
+                        var b = blocks.Peek();
+                        int avail = b.Len - b.Offset;
+                        int take = (int)Math.Min(avail, buffered - targetBytes);
+                        // emit 抛异常时整块丢弃: 否则该块永远卡在队头, 之后每次 Write 都在同一处失败,
+                        // 队列只进不出 → 长时间运行内存无界增长
+                        Exception f;
+                        if (EmitSafe(b.Data, b.Offset, take, out f))
+                        {
+                            b.Offset += take;
+                            buffered -= take;
+                        }
+                        else
+                        {
+                            if (fault == null) fault = f;
+                            // 失败时丢的是**整块剩余**(不只是本次 take): 记账必须同步扣掉整段,
+                            // 否则 buffered 永久大于真实存量 → 延迟线实际长度悄悄变短, 而水位读数还正常
+                            buffered -= (b.Len - b.Offset);
+                            b.Offset = b.Len;
+                        }
+                        if (b.Offset >= b.Len)
+                        {
+                            blocks.Dequeue();
+                            RecycleLocked(b.Data);
+                        }
                     }
                 }
             }
+            // 通知必须在锁外发: 上层处理链 (引擎 → UI) 一旦同步等别的线程, 而对方正要拿本线的
+            // sync, 就会与这里的采集线程死锁。
+            if (fault != null) RaiseFault(fault);
         }
 
-        bool EmitSafe(byte[] data, int offset, int len)
+        /// <summary>
+        /// 投递一块给下游。成功即清零连续失败计数; 失败返回 false 并通过 <paramref name="fault"/>
+        /// 带回需要通知上层的那次异常 (未达阈值时为 null)。持 sync 调用。
+        /// </summary>
+        bool EmitSafe(byte[] data, int offset, int len, out Exception fault)
         {
-            try { emit(data, offset, len); return true; }
-            catch { return false; }
+            fault = null;
+            try { emit(data, offset, len); }
+            catch (Exception ex)
+            {
+                fault = NoteEmitErrorLocked(ex);
+                return false;
+            }
+            // 成功一次就复位: 偶发的单次失败不该在长时间运行里慢慢累积成"下游已失效"的误判
+            consecutiveErrors = 0;
+            return true;
+        }
+
+        /// <summary>记账一次投递失败。达到阈值且本代尚未通知过时返回该异常, 否则返回 null。</summary>
+        Exception NoteEmitErrorLocked(Exception ex)
+        {
+            lastError = ex;
+            totalErrors++;
+            consecutiveErrors++;
+
+            // 音频线程上不能刷日志: 10 秒一条足够说明"下游在持续失败"
+            int now = Environment.TickCount;
+            if (lastErrorLogTick == 0 || unchecked(now - lastErrorLogTick) >= ErrorLogIntervalMs)
+            {
+                lastErrorLogTick = now;
+                var l = log;
+                if (l != null)
+                {
+                    try
+                    {
+                        l("延迟线下游写入失败 (连续 " + consecutiveErrors + " 次, 累计 " + totalErrors +
+                            "): " + (ex != null ? ex.Message : "未知错误"));
+                    }
+                    catch { }
+                }
+            }
+
+            if (faultRaised || consecutiveErrors < FaultThreshold) return null;
+            faultRaised = true;
+            return ex ?? new InvalidOperationException("延迟线下游写入失败");
+        }
+
+        void RaiseFault(Exception ex)
+        {
+            var h = onFault;
+            if (h == null) return;
+            try { h(this, ex); } catch { }
         }
 
         public void Clear()
@@ -171,6 +255,11 @@ namespace StereoSplitter
                     RecycleLocked(b.Data);
                 }
                 buffered = 0;
+                // 批203: 复位故障状态 —— 停止/重启后本线重新开始工作, 之后的真实故障要能再报一次
+                consecutiveErrors = 0;
+                faultRaised = false;
+                lastErrorLogTick = 0;
+                lastError = null;
             }
         }
     }
