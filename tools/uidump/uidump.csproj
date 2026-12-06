@@ -9,6 +9,9 @@
     <StartupObject>StereoSplitter.Dump</StartupObject>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+
+    <!-- 审查 P3: 与主工程同样锁定依赖 (packages.lock.json 入库)。 -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
 
   <ItemGroup>

@@ -6,22 +6,32 @@ on:
     tags: ['v*']
   pull_request:
 
-# 打 tag 时要建 Release 并上传 exe → 需要写权限 (GITHUB_TOKEN 默认只读)
+# 最小权限: 构建 job 只读。写权限只给"打标签时的发布 job"(见 release job 的 permissions),
+# 避免任何一次普通提交/PR 的构建都带着 contents: write 的令牌跑。
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    name: 构建 + 无硬件自检 + 确定性探针
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # 第三方 Action 一律固定到提交 SHA (版本注释仅供人读), 避免 tag 被移动后执行到非预期代码。
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 8.0.x
 
+      # 依赖锁定: packages.lock.json 已入库, --locked-mode 让"锁文件与 csproj 不一致"直接失败,
+      # 而不是悄悄还原出一个新版本。
+      - name: Restore (locked)
+        run: dotnet restore StereoSplitter.csproj --locked-mode
+
       - name: Build (Release)
-        run: dotnet build StereoSplitter.csproj -c Release --nologo
+        run: dotnet build StereoSplitter.csproj -c Release --nologo --no-restore
 
       - name: Route selftest (exit code gate)
         shell: pwsh
@@ -45,11 +55,65 @@ jobs:
       # GetManifestResourceNames(); 而这里用 PowerShell 7 的反射读 net48 exe 会抛
       # PlatformNotSupportedException。CI 跑自检用的就是待发布的 exe, 覆盖等价。
 
-      # 打 tag (v*) 时: 用刚构建出的 exe 建 Release。
+      # 第二层门禁: 确定性探针。只挑"不需要真实鼠标时序、不开声卡、不截图"的纯逻辑 +
+      # 源码接线探针 —— 它们正是批200~批207 各自新增的回归, 放进 CI 不会引入偶发失败。
+      # 需要真实窗口/鼠标/截图的探针与真实设备验证仍留在发布前手工门禁 (见 README)。
+      - name: Build probe host (uidump)
+        run: dotnet build tools/uidump/uidump.csproj -c Release --nologo
+
+      - name: Deterministic probes (no hardware / no real mouse / no screenshots)
+        shell: pwsh
+        run: |
+          $exe = "./tools/uidump/bin/Release/net48/uidump.exe"
+          if (-not (Test-Path $exe)) { Write-Host "::error::uidump.exe missing"; exit 1 }
+          $probes = @(
+            'defaultowner200',   # 默认输出恢复所有权
+            'captureformat201',  # 捕获格式识别与解码
+            'startupfault202',   # 启动期故障暂存
+            'delayfault203',     # 延迟线下游异常
+            'baseline204',       # 端点还原基线保留
+            'hotupdate205',      # 热更新与延迟两阶段提交
+            'rendercfg206',      # 校准与真实输出同一播放配置
+            'release207'         # 资源释放 / 受控关停 / 配置事务 / 日志回退
+          )
+          $failed = 0
+          foreach ($p in $probes) {
+            & $exe $p
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::probe $p failed (exit $LASTEXITCODE)"
+              $failed++
+            } else {
+              Write-Host "probe $p OK"
+            }
+          }
+          if ($failed -gt 0) { exit 1 }
+
+  # 打 tag (v*) 时才发布。写权限只在这个 job 里申请, 且必须先过完构建门禁。
+  release:
+    name: 发布 (仅标签)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore (locked)
+        run: dotnet restore StereoSplitter.csproj --locked-mode
+
+      - name: Build (Release)
+        run: dotnet build StereoSplitter.csproj -c Release --nologo --no-restore
+
       # 说明文本取 .github/release-notes/<tag>.md, 首行 "# 标题" 同时用作 Release 标题;
       # 文件不存在则退回 GitHub 自动生成的提交列表。
-      - name: Publish release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

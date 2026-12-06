@@ -28,6 +28,13 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <!--
+      审查 P3: 依赖锁定。packages.lock.json 入库, CI 用 dotnet restore 的 locked-mode,
+      锁文件与 csproj 不一致时直接失败 —— 否则某天 NuGet 上出现一个"同版本不同内容"的包,
+      或者传递依赖被悄悄升级, 没人会发现。
+    -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
 
   <PropertyGroup>

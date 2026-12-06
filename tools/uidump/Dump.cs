@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Drawing;
 using System.Reflection;
@@ -1698,7 +1698,10 @@ namespace StereoSplitter
                     + " ch1=" + probeModel.Slots[1].ChannelKey
                     + " verdict=" + (delWorked ? "OK" : "FAIL<<<"));
 
-                // 持久化: 行数必须进 ini, 否则下次启动/规范化又变回设备物理声道数
+                // 持久化: 行数必须进 ini, 否则下次启动/规范化又变回设备物理声道数。
+                // 批208: 旧实现只等 8×35=280ms, 而设置写盘是 300ms debounce —— 差 20ms 的竞态,
+                // 表现为 ROWADD-PERSIST 偶发 FAIL (读到删行之前的值)。这里等到超过 debounce 再读。
+                for (int i = 0; i < 16; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(35); }
                 var ini = new StereoSplitter.Infrastructure.SettingsStore(
                     System.IO.Path.Combine(raDir, "SplitterGUI.ini"));
                 ini.Load();
