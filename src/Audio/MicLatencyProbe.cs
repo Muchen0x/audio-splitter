@@ -141,6 +141,62 @@ namespace StereoSplitter
         /// </summary>
         public const int ReserveSegments = 2;
 
+        /// <summary>
+        /// 批213 (审查 H2): 校准播放采样率的合理范围 (Hz)。
+        /// <para>超出即视为"没提供有效值", 退回被测端点的混音格式 —— 真实捕获端的采样率只会落在
+        /// 8k~192k 之间 (44.1k/48k/88.2k/96k/176.4k/192k), 传进一个离谱的值只会让 payload 变得
+        /// 巨大或让整轮测量变成"未收到音", 不如明确退回并在结果里说明。</para>
+        /// </summary>
+        public const int MinRenderRate = 8000;
+        /// <summary>见 <see cref="MinRenderRate"/>。</summary>
+        public const int MaxRenderRate = 192000;
+
+        /// <summary>
+        /// 批213 (审查 H2): 校准播放的采样率该用哪个 —— **以真实分流为准**。
+        ///
+        /// <para><b>为什么以真实分流为准</b>: 校准量的是"这一路到耳朵的真实延迟", 读数会被直接写进
+        /// 卡片延迟, 所以播放条件必须与真实分流输出完全一致 (批206 已统一回调方式/声道数/缓冲/float32,
+        /// 漏了采样率这一维)。而真实分流用捕获端采样率是**必须的** —— 分流是把捕获端的 PCM 送到输出端,
+        /// 改输出端采样率意味着要在分流内部插重采样 (额外 CPU + 额外延迟 + 新的失效点)。反过来,
+        /// 校准改用捕获端采样率没有副作用: 批212 <c>fmtprobe212</c> 实测异采样率 <c>Init</c> 12/12 成功
+        /// (AUTOCONVERT 兜底), 批213 <c>rateconv213</c> 实测它不引入可测的额外延迟 (差 0.3ms, 噪声内)。</para>
+        ///
+        /// <para><b>为什么必须是纯函数</b>: 这一步决定"读数里的链路条件对不对", 却夹在要开真实端点的
+        /// <see cref="PlayRun"/> 里, 不抽出来就没法在无声卡的 CI 上钉死它的边界。</para>
+        /// </summary>
+        /// <param name="requestedRate">真实分流当前捕获端的采样率; 0 = 不知道 (分流没在跑)。</param>
+        /// <param name="endpointRate">被测输出端点 <c>MixFormat.SampleRate</c> (旧行为的取值)。</param>
+        /// <param name="note">需要告诉用户的条件差异; 正常对齐时为 null。</param>
+        /// <returns>实际用于播放的采样率 (Hz)。</returns>
+        internal static int ResolveRenderRate(int requestedRate, int endpointRate, out string note)
+        {
+            note = null;
+            int fallback = endpointRate > 0 ? endpointRate : 48000;
+            if (requestedRate <= 0)
+            {
+                note = "未提供分流采样率, 按被测端点混音格式 " + fallback +
+                    "Hz 播放 (与真实分流输出采样率可能不同)";
+                return fallback;
+            }
+            if (requestedRate < MinRenderRate || requestedRate > MaxRenderRate)
+            {
+                note = "分流采样率 " + requestedRate + "Hz 不在合理范围 (" + MinRenderRate + "~" +
+                    MaxRenderRate + "Hz), 已按被测端点混音格式 " + fallback +
+                    "Hz 播放 (与真实分流输出采样率可能不同)";
+                return fallback;
+            }
+            // 拿到有效值: 即使与端点混音格式不同也不写 note —— 那正是真实分流的做法, 不算差异
+            // (与 outChannels 的口径一致: 卡片声道数与端点不同是正常的)。
+            return requestedRate;
+        }
+
+        /// <summary>把若干条条件差异说明并成一句; 一条都没有时返回 null (表示"本次无差异")。</summary>
+        static string JoinNotes(List<string> notes)
+        {
+            if (notes == null || notes.Count == 0) return null;
+            return string.Join("; ", notes.ToArray());
+        }
+
         /// <summary>一路总共要播几段 (预热 + 测量 + 备用)。校准窗的耗时估算与它同源。</summary>
         public static int TotalSegments(int takes)
         {
@@ -345,8 +401,12 @@ namespace StereoSplitter
         /// 极差反映稳定性。</para>
         /// <para>批206: <paramref name="outChannels"/> = 被测那张卡片的输出声道数 (与真实分流一致)。
         /// 传 0 = 不知道卡片声道数, 退回端点完整 <c>MixFormat</c> 声道数, 并在结果里记下这处差异。</para>
+        /// <para>批213: <paramref name="renderSampleRate"/> = 真实分流当前捕获端的采样率 (与真实分流一致)。
+        /// 传 0 = 不知道 (分流没在跑), 退回被测端点 <c>MixFormat</c> 采样率, 同样在结果里记下这处差异;
+        /// 取值规则见 <see cref="ResolveRenderRate"/>。</para>
         /// </summary>
-        public LaneMeasurement MeasureLane(string renderDeviceId, int takes, int outChannels = 0)
+        public LaneMeasurement MeasureLane(string renderDeviceId, int takes, int outChannels = 0,
+            int renderSampleRate = 0)
         {
             if (capture == null) throw new InvalidOperationException("采集尚未启动");
             if (captureFailed) throw new InvalidOperationException("麦克风采集中断: " + (captureError == null ? "未知原因" : captureError.Message));
@@ -365,8 +425,8 @@ namespace StereoSplitter
                 List<double> latencies, confidences, psrs;
                 List<string> errors;
                 string renderUsed, renderNote;
-                PlayRun(dev, takes, outChannels, out latencies, out confidences, out psrs, out errors,
-                    out renderUsed, out renderNote);
+                PlayRun(dev, takes, outChannels, renderSampleRate, out latencies, out confidences, out psrs,
+                    out errors, out renderUsed, out renderNote);
                 LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, errors, takes);
                 m.RenderUsed = renderUsed ?? "";
                 m.RenderNote = renderNote;
@@ -430,8 +490,11 @@ namespace StereoSplitter
         ///
         /// <para>批211: 测量段之后多播 <see cref="ReserveSegments"/> 段备用 —— 播放是一次性排好的,
         /// 守卫要把窗口往后滑时直接分析这些段即可, 不必重开流。</para>
+        /// <para>批213: <paramref name="renderSampleRate"/> 由 <see cref="ResolveRenderRate"/> 决定实际播放采样率;
+        /// 扫频按绝对时间生成 (频率轨迹与采样率无关), 所以播放采样率与采集采样率不同也仍然能相关出尖峰。</para>
         /// </summary>
-        void PlayRun(MMDevice dev, int takes, int outChannels, out List<double> latencies, out List<double> confidences,
+        void PlayRun(MMDevice dev, int takes, int outChannels, int renderSampleRate,
+            out List<double> latencies, out List<double> confidences,
             out List<double> psrs, out List<string> errors, out string renderUsed, out string renderNote)
         {
             latencies = new List<double>();
@@ -451,16 +514,23 @@ namespace StereoSplitter
 
             // 批206: 与真实分流输出走同一个配置对象 —— 事件回调 + 卡片输出声道数 + 同一个缓冲请求 + float32。
             // 旧实现这里用轮询回调和端点完整 MixFormat, 链路差异会被直接算进读数。
+            // 批213: 采样率这一维也统一 —— 以真实分流的捕获端采样率为准 (分流没在跑时退回端点格式)。
             int wantChannels = outChannels > 0 ? outChannels : fmt.Channels;
-            RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, fmt.SampleRate, wantChannels);
+            string rateNote;
+            int renderRate = ResolveRenderRate(renderSampleRate, fmt.SampleRate, out rateNote);
+            RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, renderRate, wantChannels);
             byte[] payload = BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments);
             renderUsed = settings.Describe();
 
-            // 校准必须知道"这次和真实输出是不是同一套条件": 卡片声道数未知时只能退回端点声道数,
+            // 校准必须知道"这次和真实输出是不是同一套条件": 卡片声道数/分流采样率未知时只能退回端点格式,
             // 这时读数里混进了与真实输出不同的链路差异, 必须明说, 不能悄悄算进去。
-            // 反过来, 卡片声道数与端点 MixFormat 不同是**正常**的 —— 那正是真实输出的做法, 不算差异。
+            // 反过来, 卡片声道数或采样率与端点 MixFormat 不同是**正常**的 —— 那正是真实输出的做法, 不算差异。
+            // 两条说明可能同时成立 (分流没在跑 + 卡片声道数未知), 所以并成一句而不是互相覆盖。
+            var notes = new List<string>();
             if (outChannels <= 0)
-                renderNote = "未提供卡片输出声道数, 按端点混音格式 " + fmt.Channels + "ch 播放 (与真实分流输出声道数可能不同)";
+                notes.Add("未提供卡片输出声道数, 按端点混音格式 " + fmt.Channels + "ch 播放 (与真实分流输出声道数可能不同)");
+            if (rateNote != null) notes.Add(rateNote);
+            renderNote = JoinNotes(notes);
 
             double t0;
             int waitMs = (int)Math.Round(segments * SegmentSeconds * 1000) + 400;
@@ -472,13 +542,14 @@ namespace StereoSplitter
                 }
                 catch (Exception ex)
                 {
-                    // 设备拒绝这个格式 (例如卡片声道数超过端点实际声道数) → 退回端点混音格式,
-                    // payload 必须跟着重新生成 —— 两种格式的字节布局不同, 混用会直接播出噪声。
+                    // 设备拒绝这个格式 (例如卡片声道数超过端点实际声道数, 或端点不肯为该采样率开 AUTOCONVERT)
+                    // → 退回端点混音格式, payload 必须跟着重新生成 —— 两种格式的字节布局不同, 混用会直接播出噪声。
                     payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);
                     player.Init(new PayloadProvider(fmt, payload));
                     renderUsed = fmt.SampleRate + "Hz/" + fmt.Channels + "ch/" + kind + "/事件回调/" + settings.LatencyMs + "ms";
-                    renderNote = "目标格式 (" + settings.Describe() + ") 被设备拒绝 (" + ex.Message +
-                        "), 已退回端点混音格式; 本次读数与真实分流输出不在同一条件下";
+                    notes.Add("目标格式 (" + settings.Describe() + ") 被设备拒绝 (" + ex.Message +
+                        "), 已退回端点混音格式; 本次读数与真实分流输出不在同一条件下");
+                    renderNote = JoinNotes(notes);
                 }
                 t0 = clock.Elapsed.TotalSeconds;
                 player.Play();

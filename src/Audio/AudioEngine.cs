@@ -29,6 +29,15 @@ namespace StereoSplitter
         /// 拿不到就查端点格式 —— 模板必须知道源有几个声道, 否则真 5.1 源会被当成立体声上混。</summary>
         public int CaptureChannels { get { return captureChannels; } }
 
+        /// <summary>
+        /// 捕获源的实际采样率 (启动后才有值; 0 = 还没启动)。
+        /// <para>批213 (审查 H2): 真实分流输出的播放采样率取自这里 (SinkRuntime 用
+        /// <c>captureFormat.SampleRate</c>), 校准播放必须对齐同一来源, 否则两条路径的
+        /// 播放条件不同, 链路差异会被算进校准读数。校准窗通过主窗口回调现取这个值,
+        /// 分流没在跑时拿到 0 = 退回"按被测端点混音格式播放"的旧行为。</para>
+        /// </summary>
+        public int CaptureRate { get { return sampleRate; } }
+
         readonly List<SinkSpec> specs = new List<SinkSpec>();
         readonly List<SinkRuntime> sinks = new List<SinkRuntime>();
         RoutingModel routing;

@@ -75,7 +75,8 @@ jobs:
             'hotupdate205',      # 热更新与延迟两阶段提交
             'rendercfg206',      # 校准与真实输出同一播放配置
             'release207',        # 资源释放 / 受控关停 / 配置事务 / 日志回退
-            'dispguard211'       # 校准预热 3 段 + 离散度守卫 (蓝牙冷启动假读数兜底)
+            'dispguard211',      # 校准预热 3 段 + 离散度守卫 (蓝牙冷启动假读数兜底)
+            'renderrate213'      # 校准播放采样率以真实分流捕获端为准 (审查 H2)
           )
           $failed = 0
           foreach ($p in $probes) {

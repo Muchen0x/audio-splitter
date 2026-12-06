@@ -582,7 +582,7 @@ namespace StereoSplitter
                     !probeSrc206.Contains("new WasapiOut(") &&
                     !probeSrc206.Contains("AudioClientShareMode.Shared, false"));
                 check206("校准按卡片输出声道数生成 payload, 不再被端点 MixFormat 绑死",
-                    probeSrc206.Contains("RenderStreamSettings.Create(outLatencyMs, fmt.SampleRate, wantChannels)") &&
+                    probeSrc206.Contains("RenderStreamSettings.Create(outLatencyMs, renderRate, wantChannels)") &&
                     probeSrc206.Contains("BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments)") &&
                     probeSrc206.Contains("byte[] BuildPayload(int rate, int channels, SampleKind kind, int segments)"));
                 check206("设备拒绝目标格式时退回端点格式并重新生成 payload",
@@ -594,7 +594,7 @@ namespace StereoSplitter
                     probeSrc206.Contains("m.RenderNote = renderNote;") &&
                     probeSrc206.Contains("与真实分流输出不在同一条件下"));
                 check206("校准窗把卡片输出声道数传下去并在日志里写明播放条件",
-                    calibSrc206.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels)") &&
+                    calibSrc206.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate)") &&
                     calibSrc206.Contains("public int OutChannels;") &&
                     calibSrc206.Contains("Append(\"播放条件: \" + m.RenderUsed);") &&
                     calibSrc206.Contains("m.RenderNote"));
@@ -607,6 +607,74 @@ namespace StereoSplitter
 
                 Console.Out.WriteLine("RENDERCFG206 TOTAL verdict=" + (all206 ? "OK" : "FAIL<<<"));
                 Environment.Exit(all206 ? 0 : 1);
+            }
+
+            // 批213 (审查 H2): 校准播放的采样率来源必须与真实分流一致 —— 以捕获端采样率为准。
+            // 纯逻辑 + 源码接线, 不开声卡、不用真实鼠标、不截图 → 可进 CI。
+            // 背景: 批206 统一了回调方式/声道数/缓冲/float32, 漏了采样率这一维;
+            // 批213 实测 (rateconv213) AUTOCONVERT 的额外延迟约 0.3ms (噪声内), 影响量小但语义该对齐。
+            if (args.Length >= 1 && args[0] == "renderrate213")
+            {
+                bool all213 = true;
+                Action<string, bool> check213 = (name, ok) =>
+                {
+                    all213 &= ok;
+                    Console.Out.WriteLine("RENDERRATE213 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 取值规则 ----
+                string note213;
+                check213("分流在跑: 播放采样率取捕获端, 与端点不同也不算差异",
+                    MicLatencyProbe.ResolveRenderRate(48000, 44100, out note213) == 48000 && note213 == null);
+                check213("分流没在跑: 退回端点混音格式并写明差异",
+                    MicLatencyProbe.ResolveRenderRate(0, 44100, out note213) == 44100 &&
+                    note213 != null && note213.Contains("未提供分流采样率"));
+                check213("离谱值退回端点格式并写明原因",
+                    MicLatencyProbe.ResolveRenderRate(1000000, 48000, out note213) == 48000 &&
+                    note213 != null && note213.Contains("不在合理范围"));
+                check213("端点格式异常时退回 48000 (不会拿 0 去建流)",
+                    MicLatencyProbe.ResolveRenderRate(0, 0, out note213) == 48000);
+
+                // ---- 源码接线 ----
+                string repo213 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string probeSrc213 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo213,
+                    "src", "Audio", "MicLatencyProbe.cs"));
+                string calibSrc213 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo213,
+                    "src", "UI", "LatencyCalibrationForm.cs"));
+                string cardsSrc213 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo213,
+                    "src", "UI", "MainForm.Cards.cs"));
+                string engineSrc213 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo213,
+                    "src", "Audio", "AudioEngine.cs"));
+                string sinkSrc213 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo213,
+                    "src", "Audio", "SinkRuntime.cs"));
+
+                check213("MeasureLane 接受分流采样率并传给 PlayRun",
+                    probeSrc213.Contains("int renderSampleRate = 0)") &&
+                    probeSrc213.Contains("PlayRun(dev, takes, outChannels, renderSampleRate,"));
+                check213("PlayRun 的播放配置用 ResolveRenderRate 的结果",
+                    probeSrc213.Contains("int renderRate = ResolveRenderRate(renderSampleRate, fmt.SampleRate, out rateNote)") &&
+                    probeSrc213.Contains("RenderStreamSettings.Create(outLatencyMs, renderRate, wantChannels)"));
+                check213("采样率差异与声道数差异并成一条说明, 不互相覆盖",
+                    probeSrc213.Contains("if (rateNote != null) notes.Add(rateNote);") &&
+                    probeSrc213.Contains("renderNote = JoinNotes(notes);"));
+                check213("设备拒绝目标格式时仍退回端点格式并重新生成 payload",
+                    probeSrc213.Contains("payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);") &&
+                    probeSrc213.Contains("player.Init(new PayloadProvider(fmt, payload));"));
+                check213("校准窗两处测量都传入运行期捕获采样率",
+                    calibSrc213.Contains("int captureRate = CaptureRateNow();") &&
+                    calibSrc213.Contains("probe.MeasureLane(capId, Takes, 0, captureRate)") &&
+                    calibSrc213.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate)"));
+                check213("校准窗的采样率回调异常一律按未知处理 (不因查询失败整轮不测)",
+                    calibSrc213.Contains("try { return currentCaptureRate(); } catch { return 0; }"));
+                check213("主窗口把引擎捕获端采样率交给校准窗",
+                    cardsSrc213.Contains("engine.CaptureRate : 0;"));
+                check213("引擎暴露捕获端采样率 (启动前为 0)",
+                    engineSrc213.Contains("public int CaptureRate { get { return sampleRate; } }"));
+                check213("真实分流仍以捕获端格式为准 (没有被改成端点格式)",
+                    sinkSrc213.Contains("RenderStreamSettings.Create(outLatencyMs, captureFormat.SampleRate, OutCh)"));
+
+                Console.Out.WriteLine("RENDERRATE213 TOTAL verdict=" + (all213 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all213 ? 0 : 1);
             }
 
             // 批207: 资源释放 / 异常关停 / 配置事务 / 日志与目录回退 (审查 P2-9 ~ P2-13)。

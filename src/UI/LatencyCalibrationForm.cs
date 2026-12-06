@@ -113,6 +113,12 @@ namespace StereoSplitter
         /// 都现查一次; 返回 null/空 = 分流当前没在跑。回调优先于构造时快照 (探针仍可只传快照)。
         /// </summary>
         readonly Func<string> currentCaptureId;
+        /// <summary>
+        /// 批213 (审查 H2): 运行期捕获端采样率查询回调 (主窗口给)。校准播放必须与真实分流输出
+        /// 用同一个采样率来源, 否则链路差异会被算进读数。返回 0 = 分流没在跑/拿不到,
+        /// 探针退回"按被测端点混音格式播放"并在结果里写明这处差异。
+        /// </summary>
+        readonly Func<int> currentCaptureRate;
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
@@ -191,12 +197,22 @@ namespace StereoSplitter
             }
             return captureDeviceId ?? "";
         }
+        /// <summary>
+        /// 批213: 现取真实分流当前捕获端的采样率; 0 = 不知道 (分流没在跑 / 调用方没给回调)。
+        /// 回调抛异常一律按"不知道"处理 —— 校准不能因为主窗口这一次查询失败而整轮不测。
+        /// </summary>
+        int CaptureRateNow()
+        {
+            if (currentCaptureRate == null) return 0;
+            try { return currentCaptureRate(); } catch { return 0; }
+        }
         /// <summary>本轮测量是否走了分流链路 (探针读)。</summary>
         internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
 
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
-            Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null)
+            Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null,
+            Func<int> currentCaptureRate = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
@@ -207,6 +223,7 @@ namespace StereoSplitter
             this.parentBounds = parentBounds;
             this.captureDeviceId = captureDeviceId;
             this.currentCaptureId = currentCaptureId;
+            this.currentCaptureRate = currentCaptureRate;
 
             Text = "延迟校准";
             // 批128: 窗口不再挂在 MainForm 之下 —— 主窗口获得焦点时可以盖住校准窗,
@@ -1412,11 +1429,16 @@ namespace StereoSplitter
                 probe.OutLatencyMs = outLatencyMs;
                 probe.ShouldCancel = delegate { return cancel; };
                 probe.Start(micId);
+                // 批213: 播放采样率以真实分流为准 —— 每次开测现取 (分流可能刚启动/刚停)。
+                int captureRate = CaptureRateNow();
                 PostRun(gen, delegate
                 {
                     Append("采集采样率 " + probe.CaptureRate + " Hz；按 " + outLatencyMs + "ms 缓冲测量 (" +
                         Takes + " 段/路, 预热 " + MicLatencyProbe.WarmupSegments + " 段, 备用 " +
                         MicLatencyProbe.ReserveSegments + " 段)。");
+                    Append(captureRate > 0
+                        ? "播放采样率 " + captureRate + " Hz（与真实分流输出的捕获端一致）。"
+                        : "播放采样率: 未取到分流捕获端采样率，按被测端点混音格式播放（与真实分流输出可能不同）。");
                     Append("扫频 " + (MicLatencyProbe.ChirpSeconds * 1000).ToString("0") +
                         "ms, 可测上限 " + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms；" +
                         "测试音叠在正在播放的音乐上。");
@@ -1476,7 +1498,7 @@ namespace StereoSplitter
                     });
                     // 批206: 合测送的是回环源设备 (不是某张卡片), 没有"卡片输出声道数"可言,
                     // 所以按端点格式播放; 这里只记播放条件, 不把"未提供声道数"当成差异告警。
-                    LaneMeasurement m = probe.MeasureLane(capId, Takes, 0);
+                    LaneMeasurement m = probe.MeasureLane(capId, Takes, 0, captureRate);
                     if (!cancel && m != null)
                     {
                         chainMeasuredMs = m.LatencyMs;
@@ -1525,7 +1547,7 @@ namespace StereoSplitter
 
                         try
                         {
-                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels);
+                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate);
                             consume(i, m);
                         }
                         catch (Exception ex)

@@ -68,6 +68,7 @@ namespace StereoSplitter
                 CaseDelayLineRetarget,
                 CaseSeamCrossfade,
                 CaseClockGroupAlignment,
+                CaseSharedGroupRealisticDrift,
                 CaseTrimBlockedSignal,
                 CaseTrimEqualize,
                 CaseTrimSeamFade,
@@ -89,6 +90,7 @@ namespace StereoSplitter
                 CaseEndpointBaselineLedger,
                 CaseHotUpdateAtomicity,
                 CaseRenderStreamSettings,
+                CaseRenderRateSource,
                 CaseControlledShutdown,
                 CaseLogLimits,
                 CaseSpecCandidate,
@@ -1403,6 +1405,91 @@ namespace StereoSplitter
             }
             Check("只有一路堆积时组级不削峰 (L=" + p9.TrimCount + ", R=" + p10.TrimCount + ")",
                 p9.TrimCount == 0 && p10.TrimCount == 0);
+        }
+
+        /// <summary>
+        /// 批213 (审查 H1 回归门槛): 共享时钟组在**实测级**取数速率差下不发散。
+        ///
+        /// <para><b>为什么门槛按 1ppm 写</b>: 批212 的纯内存复现人为让两路取数速率差 500ppm,
+        /// 于是组内水位 300 秒发散到 105ms。批213 实测 (clockpair213) 真实设备对的取数速率差只有
+        /// **0.9ppm** —— 共享模式下 WASAPI 引擎按系统定时器取数, 设备晶振偏差被引擎内部重采样吸收,
+        /// 不传导到 provider 的取数速率上; 真实引擎跑 195 秒组内差稳定在 6~9ms (grouplive213)。
+        /// 所以回归门槛必须按实测前提写, 否则就是在为一个不存在的问题设门。</para>
+        ///
+        /// <para><b>对照组</b>: 同一套仿真把速率差换成 500ppm 必须**发散** (&gt;20ms), 否则这条门槛
+        /// 没有区分力 —— 一个永远通过的断言等于没写。</para>
+        ///
+        /// <para><b>不覆盖什么</b>: 这里是纯内存仿真, 不开真实端点。独占模式 (Exclusive) 下设备时钟差
+        /// 会直接传导到取数速率, 那时批212 的分析重新成立 —— 本门槛管不到, 需实机验证。</para>
+        /// </summary>
+        static void CaseSharedGroupRealisticDrift()
+        {
+            Begin("批213 共享组回归门槛: 实测级时钟差 (1ppm) 3 分钟内组内水位差 ≤20ms");
+
+            int maxDiff1, endDiff1;
+            long trims1, under1;
+            SimulateSharedGroupDrift(1, 180, out maxDiff1, out endDiff1, out trims1, out under1);
+            Check("实测级速率差 (1ppm) 下组内水位差全程 ≤20ms (实测最大 " + maxDiff1 + "ms)", maxDiff1 <= 20);
+            Check("末态组内差 ≤20ms (实测 " + endDiff1 + "ms)", endDiff1 <= 20);
+            Check("全程无组级削峰 (实测 " + trims1 + " 次)", trims1 == 0);
+            Check("全程无欠载 (实测 " + under1 + " 样本)", under1 == 0);
+
+            int maxDiff500, endDiff500;
+            long trims500, under500;
+            SimulateSharedGroupDrift(500, 180, out maxDiff500, out endDiff500, out trims500, out under500);
+            Check("对照组: 人为 500ppm 速率差必须发散 (>20ms, 实测最大 " + maxDiff500 + "ms) —— 门槛有区分力",
+                maxDiff500 > 20);
+        }
+
+        /// <summary>
+        /// 共享组仿真: 两路同源等量灌入 (模拟同一条捕获流), B 路取数快 <paramref name="ppm"/> ppm。
+        /// 返回组内水位差的最大值/末值、两路削峰次数与欠载样本数。纯内存, 不开端点、不 sleep。
+        /// </summary>
+        static void SimulateSharedGroupDrift(int ppm, int seconds, out int maxDiffMs, out int endDiffMs,
+            out long trims, out long underruns)
+        {
+            const int sr = 48000, ch = 2, targetMs = 80;
+            const int blockFrames = 480;                 // 10ms 一块 (与实测取数粒度一致)
+            int targetFrames = sr * targetMs / 1000;
+            int blocks = seconds * sr / blockFrames;
+
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+            var g = new ClockGroup(targetFrames, sr, null);
+            g.MemberCount = 2;
+            var bA = new PcmRingBuffer(fmt, 1000);
+            var pA = new DriftCorrectingProvider(bA, targetFrames, ch, 1, 0, null, "A", 0, g);
+            var bB = new PcmRingBuffer(fmt, 1000);
+            var pB = new DriftCorrectingProvider(bB, targetFrames, ch, 1, 0, null, "B", 1, g);
+
+            // 起播对齐: 两路先灌到目标水位 (对应真实引擎的 TrimToFill), 之后才是同源等量灌入。
+            var prefill = MakeFrames(targetFrames, ch, 0f);
+            bA.AddSamples(prefill, 0, prefill.Length);
+            bB.AddSamples(prefill, 0, prefill.Length);
+
+            var feed = new byte[blockFrames * ch * 4];
+            var outA = new float[blockFrames * ch];
+            var outB = new float[(blockFrames + 8) * ch];   // 余量: 单块最多多读几帧
+
+            maxDiffMs = 0;
+            endDiffMs = 0;
+            long acc = 0;                                   // 已累积的"应多读帧数 × 1e6"
+            for (int i = 0; i < blocks; i++)
+            {
+                bA.AddSamples(feed, 0, feed.Length);
+                bB.AddSamples(feed, 0, feed.Length);
+                pA.Read(outA, 0, outA.Length);
+
+                int extra = 0;
+                acc += (long)blockFrames * ppm;
+                while (acc >= 1000000) { extra++; acc -= 1000000; }
+                pB.Read(outB, 0, (blockFrames + extra) * ch);
+
+                int diff = Math.Abs(pA.BufferedMs - pB.BufferedMs);
+                if (diff > maxDiffMs) maxDiffMs = diff;
+                endDiffMs = diff;
+            }
+            trims = pA.TrimCount + pB.TrimCount;
+            underruns = pA.UnderrunSamples + pB.UnderrunSamples;
         }
 
         /// <summary>
@@ -2957,6 +3044,55 @@ namespace StereoSplitter
             catch (T) { return true; }
             catch { return false; }
             return false;
+        }
+
+        /// <summary>
+        /// 批213 (审查 H2): 校准播放的采样率来源 —— 以真实分流的捕获端采样率为准。
+        /// <para>只钉死纯函数 <see cref="MicLatencyProbe.ResolveRenderRate"/> 的边界 (不开任何端点);
+        /// 真实接线由 <c>renderrate213</c> 探针用源码断言固定。</para>
+        /// </summary>
+        static void CaseRenderRateSource()
+        {
+            Begin("校准播放采样率来源 (以真实分流捕获端为准)");
+
+            string note;
+
+            Check("分流在跑: 用捕获端采样率, 与端点不同也不算差异",
+                MicLatencyProbe.ResolveRenderRate(48000, 44100, out note) == 48000 && note == null);
+            Check("分流在跑且与端点相同: 无差异说明",
+                MicLatencyProbe.ResolveRenderRate(48000, 48000, out note) == 48000 && note == null);
+            Check("高采样率捕获端 (96k / 192k) 原样透传",
+                MicLatencyProbe.ResolveRenderRate(96000, 48000, out note) == 96000 && note == null &&
+                MicLatencyProbe.ResolveRenderRate(192000, 44100, out note) == 192000 && note == null);
+
+            Check("分流没在跑 (0): 退回端点混音格式并写明差异",
+                MicLatencyProbe.ResolveRenderRate(0, 44100, out note) == 44100 &&
+                note != null && note.Contains("未提供分流采样率") && note.Contains("44100"));
+            Check("负值同样按未提供处理",
+                MicLatencyProbe.ResolveRenderRate(-1, 48000, out note) == 48000 && note != null);
+            Check("离谱采样率 (过低 / 过高) 退回端点格式并写明原因",
+                MicLatencyProbe.ResolveRenderRate(1000, 48000, out note) == 48000 &&
+                note != null && note.Contains("不在合理范围") &&
+                MicLatencyProbe.ResolveRenderRate(1000000, 48000, out note) == 48000 && note != null);
+            Check("合理范围边界值 (8000 / 192000) 视为有效",
+                MicLatencyProbe.ResolveRenderRate(MicLatencyProbe.MinRenderRate, 48000, out note) == 8000 &&
+                note == null &&
+                MicLatencyProbe.ResolveRenderRate(MicLatencyProbe.MaxRenderRate, 48000, out note) == 192000 &&
+                note == null);
+
+            Check("端点格式异常 (≤0) 时退回 48000 而不是 0",
+                MicLatencyProbe.ResolveRenderRate(0, 0, out note) == 48000 && note != null);
+            Check("端点格式异常但分流在跑: 仍以分流为准",
+                MicLatencyProbe.ResolveRenderRate(44100, 0, out note) == 44100 && note == null);
+
+            Check("范围常量本身合理 (8k~192k, 覆盖全部常见捕获采样率)",
+                MicLatencyProbe.MinRenderRate == 8000 && MicLatencyProbe.MaxRenderRate == 192000);
+
+            // 与真实分流的取值来源保持同一个口径: 分流用捕获端格式 (SinkRuntime),
+            // 校准在分流运行时也用捕获端格式 —— 两边一致才谈得上"读数可直接写进卡片延迟"。
+            Check("分流运行时的播放采样率与校准取值同源 (48000 捕获端 → 48000 播放)",
+                RenderStreamSettings.Create(20, MicLatencyProbe.ResolveRenderRate(48000, 44100, out note), 2)
+                    .SampleRate == 48000);
         }
 
         /// <summary>

@@ -1213,9 +1213,12 @@ namespace StereoSplitter
             // 批165: 末位回调供校准窗「刷新」重新取一份卡片快照 (表格跟着一起刷新)。
             // 批167: 再给一个运行期回环源查询 —— 先开校准窗、后启动分流是正常用法,
             // 「分流延迟测量」按下时现查当前状态, 不能用打开窗口时的旧快照。
+            // 批213: 再给一个运行期捕获端采样率查询 —— 校准播放必须与真实分流输出用同一个采样率来源;
+            // 分流没在跑时返回 0, 探针退回"按被测端点混音格式播放"并在结果里写明这处差异。
             calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds, captureId,
                 CollectCalibLanes,
-                delegate { return (state == AppState.Running && engine != null) ? runCaptureId : null; });
+                delegate { return (state == AppState.Running && engine != null) ? runCaptureId : null; },
+                delegate { return (state == AppState.Running && engine != null) ? engine.CaptureRate : 0; });
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。
