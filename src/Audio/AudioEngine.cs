@@ -548,13 +548,23 @@ namespace StereoSplitter
             for (int i = 0; i < list.Count; i++)
                 if (string.IsNullOrEmpty(list[i].DeviceId)) return list[i].Label + "声道设备";
             var seen = new bool[list.Count];
+            // 批207 (审查 P2-9): coll[i] 取出的每个 MMDevice 都是独立 RCW, MMDeviceCollection 自己
+            // 不释放它们 (与 ProbeEndpoints / MicLatencyProbe.ListDevices 同一约定)。旧实现整段
+            // 只读 ID 不释放, 每轮看门狗探测都漏一批 COM 引用 —— 设备拔除后仍被占用、枚举变慢。
+            // 先把结果算完再统一清理: 中途 return 或抛异常都不能漏放。
+            var opened = new List<MMDevice>();
             try
             {
                 var coll = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                for (int i = 0; i < coll.Count; i++)
+                int n = coll.Count;
+                for (int i = 0; i < n; i++)
                 {
+                    MMDevice dev = null;
+                    try { dev = coll[i]; } catch { }
+                    if (dev == null) continue;
+                    opened.Add(dev);
                     string id = null;
-                    try { id = coll[i].ID; } catch { }
+                    try { id = dev.ID; } catch { }
                     if (id == null) continue;
                     for (int s = 0; s < list.Count; s++)
                         if (!seen[s] && list[s].DeviceId == id) seen[s] = true;
@@ -566,6 +576,14 @@ namespace StereoSplitter
                 Swallow.Note("FindMissingSink 枚举活动端点", ex);
                 probeFailed = true;
                 return null;
+            }
+            finally
+            {
+                for (int i = 0; i < opened.Count; i++)
+                {
+                    try { opened[i].Dispose(); } catch { }
+                }
+                opened.Clear();
             }
             for (int i = 0; i < list.Count; i++)
                 if (!seen[i]) return list[i].Label + "声道设备";

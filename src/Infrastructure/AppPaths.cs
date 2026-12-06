@@ -35,6 +35,7 @@ namespace StereoSplitter.Infrastructure
         static bool resolved;
         static string dataDir;
         static bool portable;
+        static bool readOnly;      // 批207: 三个候选目录全部不可写 → 只读降级
         static string resolveNote;   // 迁移/回退的说明, 供 UI 启动日志取用 (null = 一切照旧)
 
         /// <summary>exe 所在目录 (无尾部分隔符)。用 BaseDirectory 而不是
@@ -63,6 +64,15 @@ namespace StereoSplitter.Infrastructure
             get { EnsureResolved(); return portable; }
         }
 
+        /// <summary>
+        /// 批207 (审查 P2-13): exe 目录、%LOCALAPPDATA% 与临时目录全部不可写。
+        /// 此时不能再反复往已知不可写的目录里写 —— 调用方应跳过写盘并给出可见的降级提示。
+        /// </summary>
+        public static bool ReadOnly
+        {
+            get { EnsureResolved(); return readOnly; }
+        }
+
         /// <summary>一次性的落位说明 (回退到 LOCALAPPDATA / 迁移了旧 ini); null = 无需提示。</summary>
         public static string ResolveNote
         {
@@ -86,9 +96,12 @@ namespace StereoSplitter.Infrastructure
                 try { Resolve(); }
                 catch
                 {
-                    // 解析本身不该让程序起不来: 实在不行就退回"和以前一样"(exe 目录)
+                    // 解析本身不该让程序起不来: 实在不行就退回"和以前一样"(exe 目录)。
+                    // 批207: 但既然解析都炸了, 就按只读降级处理, 不去反复写一个多半不可写的目录。
                     dataDir = ExeDir;
                     portable = true;
+                    readOnly = true;
+                    resolveNote = "运行期目录解析失败，已进入只读降级模式：本次运行不写配置与日志";
                 }
                 resolved = true;
             }
@@ -105,20 +118,37 @@ namespace StereoSplitter.Infrastructure
             }
 
             string fallback = LocalDataDir();
-            try { Directory.CreateDirectory(fallback); }
-            catch
+            if (TryPrepare(fallback))
             {
-                // 连 LOCALAPPDATA 都建不出来 (极少见: 漫游配置损坏/磁盘满) → 维持旧行为,
-                // 至少不会把程序拦在启动之外; 写盘失败会由 SettingsStore 照常留痕。
-                dataDir = exe;
-                portable = true;
+                dataDir = fallback;
+                portable = false;
+                MigrateIniOnce(exe, fallback);
                 return;
             }
 
-            dataDir = fallback;
-            portable = false;
+            // 批207 (审查 P2-13): LOCALAPPDATA 也建不出来/写不进去时, 再试一个明确的临时
+            // 会话目录 —— 旧实现直接退回 exe 目录, 于是每 60 秒一条"设置写入失败"。
+            string temp = TempSessionDir();
+            if (TryPrepare(temp))
+            {
+                dataDir = temp;
+                portable = false;
+                resolveNote = "exe 目录与 %LOCALAPPDATA% 均不可写，配置与日志改存到临时目录 " + temp +
+                              "（临时目录可能被系统清理，请尽快修复目录权限）";
+                return;
+            }
 
-            // 迁移一次: exe 目录里可能有随安装包发下来的 ini (只读目录也能读到)
+            // 三个位置全部不可写 → 可见的只读降级, 而不是继续往已知不可写的目录里写。
+            readOnly = true;
+            dataDir = exe;
+            portable = true;
+            resolveNote = "exe 目录、%LOCALAPPDATA% 与临时目录均不可写，已进入只读降级模式：" +
+                          "本次运行不写配置与日志（改动不会保留）";
+        }
+
+        /// <summary>把 exe 目录里随安装包发下来的 ini 复制一份到回退目录 (只复制一次, 已存在则不覆盖)。</summary>
+        static void MigrateIniOnce(string exe, string fallback)
+        {
             string src = Path.Combine(exe, IniName);
             string dst = Path.Combine(fallback, IniName);
             if (File.Exists(src) && !File.Exists(dst))
@@ -138,6 +168,25 @@ namespace StereoSplitter.Infrastructure
             {
                 resolveNote = "exe 目录不可写（" + exe + "），配置与日志改存到 " + fallback;
             }
+        }
+
+        /// <summary>建目录并真写一次探针文件; 任何一步失败都算这个位置不可用。</summary>
+        static bool TryPrepare(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            try { Directory.CreateDirectory(dir); }
+            catch { return false; }
+            return IsWritable(dir);
+        }
+
+        /// <summary>批207: 最后兜底的临时会话目录 (与 LocalDataDir 的 TEMP 退化不同:
+        /// 这里是 LOCALAPPDATA 存在但不可写时才会走到)。</summary>
+        static string TempSessionDir()
+        {
+            string root = null;
+            try { root = Path.GetTempPath(); } catch { }
+            if (string.IsNullOrEmpty(root)) return null;
+            return Path.Combine(TrimSeparator(root), ProductFolder + "-fallback");
         }
 
         /// <summary>%LOCALAPPDATA%\AudioSplitter; 取不到就退 %TEMP%\AudioSplitter。</summary>

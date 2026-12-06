@@ -105,6 +105,15 @@ namespace StereoSplitter
         void SaveSpecProfile()
         {
             if (specStore == null) return;
+            string blockedSave;
+            if (WritesBlocked(out blockedSave))
+            {
+                if (Infrastructure.AppPaths.ReadOnly) WarnPathsReadOnly();
+                else WarnSettingsReadOnly();
+                ShowConfigMessageBox("无法保存配置：" + blockedSave + "。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (!SyncSettingsDict())
             {
                 ShowConfigMessageBox("读取当前设置失败，本次未保存配置。", Text,
@@ -177,6 +186,15 @@ namespace StereoSplitter
         void OverwriteSpecProfile(string id)
         {
             if (specStore == null || string.IsNullOrEmpty(id)) return;
+            string blockedOverwrite;
+            if (WritesBlocked(out blockedOverwrite))
+            {
+                if (Infrastructure.AppPaths.ReadOnly) WarnPathsReadOnly();
+                else WarnSettingsReadOnly();
+                ShowConfigMessageBox("无法覆盖保存：" + blockedOverwrite + "。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             string name = specStore.NameOf(id);
             if (name == null) return;
             if (ShowConfigConfirm(SpecConfirmDialog.ConfirmMessage(name),
@@ -209,8 +227,12 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 加载一份配置: 把快照写回主 settings 字典并立即落盘, 再走 LoadSettings 原路径
-        /// 重建卡片 / 档位 / 增益, 补回捕获设备与音量/静音 UI —— 不重启程序即时生效。
+        /// 加载一份配置: 候选快照校验 → 写盘 → 写盘成功后才提交到运行模型与 UI ——
+        /// 不重启程序即时生效 (输出卡片 / 捕获设备 / 音量 / 增益 / 延迟)。
+        ///
+        /// <para>批207 (审查 P2-12): 旧实现是"内存镜像先改, 再写盘", 写盘失败时运行模型与 UI 已经是
+        /// 新配置却没落盘 —— 下一轮 SyncSettingsDict 又把半套值写回去, 用户看到的是"加载成功但
+        /// 重启后配置丢了"。现在改成快照事务: 候选阶段不碰主 settings 一个字节。</para>
         /// </summary>
         void LoadSpecProfile(string id)
         {
@@ -218,20 +240,51 @@ namespace StereoSplitter
             if (!CanEditSpecProfiles()) return;
             string name = specStore.NameOf(id);
             if (name == null) return;
-            // 内存镜像先改, 再写盘; 写盘失败时回滚不了, 但至少不让下一轮 SyncSettingsDict 把旧值写回去。
-            if (!specStore.ApplyTo(id, settings))
+
+            string blocked;
+            if (WritesBlocked(out blocked))
             {
-                ShowConfigMessageBox("加载配置失败（配置已损坏）。", Text,
+                if (Infrastructure.AppPaths.ReadOnly) WarnPathsReadOnly();
+                else WarnSettingsReadOnly();
+                ShowConfigMessageBox("无法加载配置：" + blocked + "。", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string err;
-            if (!settings.WriteAll(out err))
+
+            // ① 候选快照: 只读计算 + 完整性校验, 主 settings 不动
+            Dictionary<string, string> candidate;
+            string candErr;
+            if (!specStore.TryBuildCandidate(id, out candidate, out candErr))
             {
-                WarnSettingsWrite(err);
-                ShowConfigMessageBox("配置写入失败: " + err, Text,
+                ShowConfigMessageBox("加载配置失败（" + candErr + "）。", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
+            }
+            string bad = SpecProfileStore.ValidateCandidate(candidate);
+            if (bad != null)
+            {
+                ShowConfigMessageBox("加载配置失败（" + bad + "）。当前设置保持不变。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // ② 候选写盘: 用独立的临时 SettingsStore 承载候选值, 失败时主内存镜像与 UI 仍是旧状态
+            string err;
+            if (!WriteCandidateToDisk(candidate, out err))
+            {
+                WarnSettingsWrite(err);
+                ShowConfigMessageBox("配置写入失败: " + err + "。当前设置保持不变。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // ③ 提交: 主字典应用同一份候选 (与写盘内容同源), 再走原 LoadSettings 路径重建 UI
+            if (!specStore.ApplyTo(id, settings))
+            {
+                // 写盘已成功: 磁盘是候选值, 内存必须跟上, 否则下一次保存会把旧镜像写回去
+                Log("[警告] 配置「" + name + "」已写入磁盘但内存同步失败，已从磁盘重新载入设置");
+                settings.Load();
+                settingsLoadFailed = settings.LastLoadError != null;
             }
             string storeErr;
             if (!specStore.Write(out storeErr)) WarnSettingsWrite(storeErr);
@@ -252,11 +305,47 @@ namespace StereoSplitter
             Log("[配置] 已加载「" + name + "」(输出卡片 / 捕获设备 / 音量 / 增益 / 延迟 已即时生效)");
         }
 
+        /// <summary>
+        /// 批207 (审查 P2-12): 把候选快照写进主 ini, 但不碰主 settings 的内存镜像。
+        /// <para>临时 store 只承载"白名单键整组替换"这一个意图: 清掉旧白名单键与 Out* 整组, 再写入
+        /// 候选值; <c>WriteAll</c> 自己会在跨进程锁内重读磁盘并合并, 因此外部进程对其它键的改动
+        /// 不会被覆盖。写盘失败时主 settings 与 UI 完全没动过。</para>
+        /// </summary>
+        bool WriteCandidateToDisk(Dictionary<string, string> candidate, out string error)
+        {
+            error = null;
+            try
+            {
+                var temp = new SettingsStore(IniPath);
+                IList<string> keys = SpecProfileStore.SnapshotKeyList;
+                for (int i = 0; i < keys.Count; i++) temp.Remove(keys[i]);
+                temp.RemovePrefix(SpecProfileStore.OutPrefix);
+                if (candidate != null)
+                    foreach (KeyValuePair<string, string> kv in candidate)
+                        if (!string.IsNullOrEmpty(kv.Key)) temp.Put(kv.Key, kv.Value ?? "");
+                return temp.WriteAll(out error);
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
         /// <summary>删除一份配置: 二次确认后清整组键 (含 Order/Active), 刷子菜单。</summary>
         void DeleteSpecProfile(string id)
         {
             if (specStore == null) return;
             if (!CanEditSpecProfiles()) return;
+            string blockedDelete;
+            if (WritesBlocked(out blockedDelete))
+            {
+                if (Infrastructure.AppPaths.ReadOnly) WarnPathsReadOnly();
+                else WarnSettingsReadOnly();
+                ShowConfigMessageBox("无法删除配置：" + blockedDelete + "。", Text,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             string name = specStore.NameOf(id);
             if (name == null) return;
             if (ShowConfigMessageBox("确定删除配置「" + name + "」？此操作不可撤销。", Text,

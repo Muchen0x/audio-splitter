@@ -609,6 +609,106 @@ namespace StereoSplitter
                 Environment.Exit(all206 ? 0 : 1);
             }
 
+            // 批207: 资源释放 / 异常关停 / 配置事务 / 日志与目录回退 (审查 P2-9 ~ P2-13)。
+            // 纯逻辑语义已由自检第 51~53 组覆盖; 这里固定真实接线, 防止以后某处又绕过去。
+            if (args.Length >= 1 && args[0] == "release207")
+            {
+                bool all207 = true;
+                Action<string, bool> check207 = (name, ok) =>
+                {
+                    all207 &= ok;
+                    Console.Out.WriteLine("RELEASE207 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 受控关停协调器 ----
+                var plan207 = new StereoSplitter.Infrastructure.ControlledShutdown(2000);
+                bool began207 = plan207.TryBegin();
+                var st207 = plan207.Run("停链路",
+                    delegate { throw new InvalidOperationException("端点被独占"); });
+                plan207.Complete();
+                check207("协调器: 首次认领 / 重复认领被拒 / 失败步骤如实记入摘要",
+                    began207 && !plan207.TryBegin() &&
+                    st207 == StereoSplitter.Infrastructure.ControlledShutdown.StepState.Failed &&
+                    plan207.Summary().Contains("失败") && plan207.Summary().Contains("端点被独占"));
+
+                // ---- 源码接线 ----
+                string repo207 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string engineSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "Audio", "AudioEngine.cs"));
+                string programSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "Program.cs"));
+                string shutdownSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "UI", "MainForm.Shutdown.cs"));
+                string configSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "UI", "MainForm.Config.cs"));
+                string mainSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "UI", "MainForm.cs"));
+                string settingsSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "UI", "MainForm.Settings.cs"));
+                string appPathsSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "Infrastructure", "AppPaths.cs"));
+                string sessionLogSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "Infrastructure", "SessionLog.cs"));
+                string adminSrc207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "src", "Infrastructure", "EndpointAdmin.cs"));
+                string launcher207 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo207,
+                    "SplitterGUI.cmd"));
+
+                check207("P2-9: 枚举出的每个 MMDevice 都登记并在 finally 统一释放",
+                    engineSrc207.Contains("var opened = new List<MMDevice>();") &&
+                    engineSrc207.Contains("opened.Add(dev);") &&
+                    engineSrc207.Contains("try { opened[i].Dispose(); } catch { }") &&
+                    !engineSrc207.Contains("try { id = coll[i].ID; } catch { }"));
+
+                check207("P2-10: 构建失败不再激活旧实例, 返回非零退出码并提示占用",
+                    !launcher207.Contains("activating that instance") &&
+                    launcher207.Contains("ERROR: build failed - nothing launched.") &&
+                    launcher207.Contains("Close that instance and run this script again.") &&
+                    launcher207.Contains("exit /b 1"));
+
+                check207("P2-11: 崩溃报告之后走受控关停, 并有看门狗兜底退出",
+                    programSrc207.Contains("ShutdownAfterCrash(\"UI 未处理异常\");") &&
+                    programSrc207.Contains("form.RunControlledShutdown(reason, ShutdownBudgetMs)") &&
+                    programSrc207.Contains("StartExitWatchdog(ShutdownWatchdogMs);") &&
+                    programSrc207.Contains("const int ExitCrash = 5;"));
+
+                check207("P2-11: 关停步骤覆盖 阻止新启动 / 停链路 / 还原默认输出 / 刷新日志, 且幂等",
+                    shutdownSrc207.Contains("阻止新启动与热更新") &&
+                    shutdownSrc207.Contains("delegate { StopEngine(); }") &&
+                    shutdownSrc207.Contains("RestoreDefaultOutput(\"异常关停\")") &&
+                    shutdownSrc207.Contains("if (!plan.TryBegin()) return plan.Summary();") &&
+                    shutdownSrc207.Contains("plan.Complete();"));
+
+                check207("P2-12: 加载配置先候选校验再写盘, 写盘成功后才提交到运行模型",
+                    configSrc207.Contains("specStore.TryBuildCandidate(id, out candidate, out candErr)") &&
+                    configSrc207.Contains("SpecProfileStore.ValidateCandidate(candidate)") &&
+                    configSrc207.Contains("WriteCandidateToDisk(candidate, out err)") &&
+                    configSrc207.Contains("bool WriteCandidateToDisk(Dictionary<string, string> candidate, out string error)") &&
+                    !configSrc207.Contains("settings.WriteAll(") &&
+                    configSrc207.IndexOf("WriteCandidateToDisk(candidate, out err)") <
+                        configSrc207.IndexOf("specStore.ApplyTo(id, settings)"));
+
+                check207("P2-13: BeginInvoke 失败时补写会话日志, 不再丢行",
+                    mainSrc207.Contains("void WriteLogFileOnly(string msg)") &&
+                    mainSrc207.Contains("WriteLogFileOnly(msg);"));
+
+                check207("P2-13: 目录全部不可写时进入只读降级, 写盘前置检查生效",
+                    appPathsSrc207.Contains("public static bool ReadOnly") &&
+                    appPathsSrc207.Contains("static string TempSessionDir()") &&
+                    appPathsSrc207.Contains("已进入只读降级模式") &&
+                    mainSrc207.Contains("Infrastructure.AppPaths.ReadOnly") &&
+                    settingsSrc207.Contains("bool WritesBlocked(out string why)"));
+
+                check207("P2-13: 会话日志有单文件与目录容量上限, 维护日志同样轮转",
+                    sessionLogSrc207.Contains("public const long MaxFileBytes") &&
+                    sessionLogSrc207.Contains("public const long MaxDirBytes") &&
+                    sessionLogSrc207.Contains("public static bool RotateIfOversized") &&
+                    adminSrc207.Contains("SessionLog.RotateIfOversized(path, MaintenanceMaxBytes, 3)"));
+
+                Console.Out.WriteLine("RELEASE207 TOTAL verdict=" + (all207 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all207 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

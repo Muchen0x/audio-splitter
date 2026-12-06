@@ -81,6 +81,8 @@ namespace StereoSplitter
             if (loadingSettings) return;
             // F-34: 配置读取失败 → 只读恢复模式, 不写盘 (否则默认值覆盖原配置)
             if (settingsLoadFailed) { WarnSettingsReadOnly(); return; }
+            // 批207 (审查 P2-13): 三个候选目录全部不可写 → 只读降级, 不再反复写已知不可写的目录
+            if (Infrastructure.AppPaths.ReadOnly) { WarnPathsReadOnly(); return; }
             // 字典立即同步: RefreshDevices 等按字典恢复选中, 不能等写盘
             if (!SyncSettingsDict()) return;   // 同步失败 → 本次不写盘, 避免缺键配置落盘
             // 文件写盘 debounce 300ms: 拖动滑条时避免每次移动都写盘
@@ -95,6 +97,7 @@ namespace StereoSplitter
         {
             if (loadingSettings) return;
             if (settingsLoadFailed) { WarnSettingsReadOnly(); return; }
+            if (Infrastructure.AppPaths.ReadOnly) { WarnPathsReadOnly(); return; }
             if (!SyncSettingsDict()) return;
 
             string err;
@@ -108,11 +111,46 @@ namespace StereoSplitter
             WarnSettingsWrite(err);
         }
 
+        /// <summary>
+        /// 批207: 写盘前置检查。返回 true = 本次不许写盘, why 写明原因。
+        /// <list type="bullet">
+        /// <item>只读恢复模式 (F-34): 配置文件读失败过, 写盘会用默认值/半成品覆盖原文件。</item>
+        /// <item>只读降级模式 (批207): exe 目录、%LOCALAPPDATA% 与临时目录全部不可写。</item>
+        /// </list>
+        /// </summary>
+        bool WritesBlocked(out string why)
+        {
+            if (settingsLoadFailed)
+            {
+                why = "配置读取曾失败，当前为只读恢复模式，改动不会写盘以免覆盖原文件";
+                return true;
+            }
+            if (Infrastructure.AppPaths.ReadOnly)
+            {
+                why = "运行期目录全部不可写，当前为只读降级模式，改动不会保留";
+                return true;
+            }
+            why = null;
+            return false;
+        }
+
         void WarnSettingsReadOnly()
         {
             if (lastSaveWarnTick != 0 && unchecked(Environment.TickCount - lastSaveWarnTick) < 60000) return;
             lastSaveWarnTick = Environment.TickCount;
             Log("[警告] 配置读取曾失败，当前为只读恢复模式，改动不会写盘以免覆盖原文件 (" + IniPath + ")");
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-13): 目录全部不可写时的只读降级提示。
+        /// 与 <see cref="WarnSettingsReadOnly"/> 的区别: 这不是"怕覆盖原文件", 而是"哪儿都写不进去",
+        /// 所以提示里要写明改动不会保留, 免得用户以为保存成功了。
+        /// </summary>
+        void WarnPathsReadOnly()
+        {
+            if (lastSaveWarnTick != 0 && unchecked(Environment.TickCount - lastSaveWarnTick) < 60000) return;
+            lastSaveWarnTick = Environment.TickCount;
+            Log("[警告] 运行期目录全部不可写，当前为只读降级模式，本次改动不会保留 (" + IniPath + ")");
         }
 
         void WarnSettingsWrite(string err)

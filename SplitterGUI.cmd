@@ -23,17 +23,21 @@ echo [launch] building from source...
 dotnet build StereoSplitter.csproj -c Release --nologo -v q
 if not errorlevel 1 goto :resolve_after_build
 
-rem A build can fail simply because a running instance holds the exe open.
-rem In that case the running binary IS the current build - just activate it.
-if not defined EXENAME goto :build_failed
-tasklist 2>nul | find /i "%EXENAME%" >nul
-if errorlevel 1 goto :build_failed
-echo   NOTE: build skipped - %EXENAME% is running; activating that instance.
-goto :launch
-
-:build_failed
-echo   ERROR: build failed, nothing launched.
-pause
+rem Build failed. A running instance may be holding the output file open, but that is
+rem only a guess: the binary on disk is whatever the last successful build produced,
+rem so starting it would run stale code and hide the failure. Never launch on a failed
+rem build - report, hint, and return a non-zero exit code.
+echo   ERROR: build failed - nothing launched.
+if defined EXENAME (
+    rem Absolute System32 paths: a same-named tool earlier in PATH must not hijack this check.
+    "%SystemRoot%\System32\tasklist.exe" 2>nul | "%SystemRoot%\System32\find.exe" /i "%EXENAME%" >nul
+    if not errorlevel 1 (
+        echo   NOTE: %EXENAME% is still running and may be holding the build output open.
+        echo         Close that instance and run this script again.
+    )
+)
+rem Interactive runs keep the window open; CLI runs (args present) must not block.
+if "%~1"=="" pause
 exit /b 1
 
 :resolve_after_build
@@ -45,7 +49,7 @@ for %%F in ("bin\Release\net48\*.exe") do (
 :launch
 if not exist "%EXE%" (
     echo   ERROR: %EXE% not found.
-    pause
+    if "%~1"=="" pause
     exit /b 1
 )
 

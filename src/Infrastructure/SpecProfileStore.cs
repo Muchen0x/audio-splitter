@@ -47,6 +47,95 @@ namespace StereoSplitter.Infrastructure
             "DriftMode", "FixedRatioPpm", "WaterIntervalSec", "MinimizeToTray"
         };
 
+        /// <summary>变长组前缀 (Out0.*/Out1.* …); 加载配置时要整组清掉再写, 否则少路数配置会留孤儿键。</summary>
+        public const string OutPrefix = "Out";
+
+        /// <summary>白名单键的只读副本 (候选快照的清理与校验用)。</summary>
+        public static IList<string> SnapshotKeyList
+        {
+            get { return (string[])SnapshotKeys.Clone(); }
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-12): 只读计算"加载该配置后主 settings 应有的白名单键值"。
+        /// <para>不修改任何东西 —— 主 settings 与本存储的内存镜像都不动, 因此调用方可以先在
+        /// 候选上校验、写盘失败时继续用旧状态, 不必回滚。</para>
+        /// </summary>
+        public bool TryBuildCandidate(string id, out Dictionary<string, string> values, out string error)
+        {
+            values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            error = null;
+            if (string.IsNullOrEmpty(id)) { error = "配置 id 为空"; return false; }
+            bool found = false;
+            foreach (var e in List()) if (e.Id == id) { found = true; break; }
+            if (!found) { error = "配置不存在或已损坏"; return false; }
+
+            string pk = Prefix + id + ".";
+            foreach (string key in store.SnapshotKeys())
+            {
+                if (!key.StartsWith(pk, StringComparison.OrdinalIgnoreCase)) continue;
+                string suffix = key.Substring(pk.Length);
+                if (string.IsNullOrEmpty(suffix) || suffix == "Name") continue;
+                values[suffix] = store.GetStr(key);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-12): 候选快照的完整性校验。返回 null = 可安全加载。
+        /// <para>只拦"加载必然读不懂 / 必然静默丢东西"的情况; 取值越界仍交给 LoadSettings 夹取
+        /// (与启动读盘同一套行为), 免得把历史上能正常加载的配置突然判成损坏。</para>
+        /// </summary>
+        public static string ValidateCandidate(Dictionary<string, string> values)
+        {
+            if (values == null) return "候选快照为空";
+
+            int spec;
+            if (!TryInt(values, "Spec", out spec)) return "缺少或无法解析规格 (Spec)";
+            if (spec < 0 || spec > 4) return "规格 " + spec + " 超出支持范围 (0~4)";
+
+            string s;
+            int count = 0;
+            if (values.TryGetValue("OutCount", out s))
+            {
+                if (!int.TryParse(s, out count)) return "输出卡数量 (OutCount) 无法解析: " + s;
+                if (count < 0) return "输出卡数量为负数: " + count;
+                if (count > LaneSettingsCodec.MaxOutputCards)
+                    return "输出卡数量 " + count + " 超过上限 " + LaneSettingsCodec.MaxOutputCards +
+                           "，加载会静默丢失多余的卡片";
+                for (int i = 0; i < count; i++)
+                {
+                    string ck = "Out" + i + ".ChCount";
+                    int ch;
+                    if (!values.TryGetValue(ck, out s)) continue;
+                    if (!int.TryParse(s, out ch)) return "第 " + (i + 1) + " 张卡的声道行数无法解析: " + s;
+                    if (ch < 0 || ch > LaneSettingsCodec.MaxSlotsPerCard)
+                        return "第 " + (i + 1) + " 张卡的声道行数 " + ch + " 超出上限 " +
+                               LaneSettingsCodec.MaxSlotsPerCard + "，加载会静默丢失多余的行";
+                }
+            }
+
+            // 数值键必须可解析 (越界由 LoadSettings 夹取, 这里只拦非数字)
+            string[] numeric = { "LatencyProfile", "WaterIntervalSec", "Gain", "FixedRatioPpm",
+                                 "DriftMode", "MinimizeToTray", "VolumeMaster", "VolumeLeft", "VolumeRight",
+                                 "MuteMaster", "MuteLeft", "MuteRight", "MuteCapture" };
+            for (int i = 0; i < numeric.Length; i++)
+            {
+                int dummy;
+                if (values.TryGetValue(numeric[i], out s) && !int.TryParse(s, out dummy))
+                    return "配置项 " + numeric[i] + " 无法解析为数字: " + s;
+            }
+            return null;
+        }
+
+        static bool TryInt(Dictionary<string, string> values, string key, out int result)
+        {
+            result = 0;
+            string s;
+            if (values == null || !values.TryGetValue(key, out s)) return false;
+            return int.TryParse(s, out result);
+        }
+
         public SpecProfileStore(string path)
         {
             this.path = path;

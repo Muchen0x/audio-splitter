@@ -24,6 +24,9 @@ namespace StereoSplitter.Infrastructure
         /// <summary>--sec 允许的最大播放秒数; Program 解析器与 PlayTest 共用, 防 Thread.Sleep(-1)。</summary>
         public const double MaxPlayTestSeconds = 30;
 
+        /// <summary>批207 (审查 P2-13): 维护审计日志单文件上限 (2MB), 超过即轮转。</summary>
+        public const long MaintenanceMaxBytes = 2L * 1024 * 1024;
+
         /// <summary>维护审计日志写入健康状态: null = 正常, 非 null = 最近一次失败原因。</summary>
         public static string LastWriteError;
         public static bool Healthy { get { return LastWriteError == null; } }
@@ -50,7 +53,11 @@ namespace StereoSplitter.Infrastructure
             try
             {
                 Directory.CreateDirectory(logDir);
-                File.AppendAllText(Path.Combine(logDir, "maintenance.log"),
+                string path = Path.Combine(logDir, "maintenance.log");
+                // 批207 (审查 P2-13): 审计日志一直追加, 旧实现没有上限。超过 2MB 就轮转,
+                // 保留 3 代 (maintenance.log.1/.2/.3); 轮转失败不丢审计行, 照常追加。
+                SessionLog.RotateIfOversized(path, MaintenanceMaxBytes, 3);
+                File.AppendAllText(path,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + line + "\r\n", Encoding.UTF8);
                 LastWriteError = null;
                 Interlocked.Exchange(ref auditWarned, 0);   // 后续再次失败仍允许重新提示一次

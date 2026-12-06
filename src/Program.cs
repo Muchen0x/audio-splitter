@@ -43,9 +43,11 @@ namespace StereoSplitter
         //   2  命令行参数错误
         //   3  自检报告写盘失败 (用例结果本身可能没问题)
         //   4  自检自身抛异常 (原实现复用 2, 会让 CI 把"自检崩溃"误诊成"命令行写错")
+        //   5  批207: UI 未处理异常后走完受控关停并退出
         //  10  已有实例占用 (写型维护命令 / GUI 单实例)
         const int ExitUsage = 2;
         const int ExitSelfTestCrash = 4;
+        const int ExitCrash = 5;
         const int ExitBusy = 10;
 
         internal enum Command { Gui, SelfTest, VolProbe, List, PlayTest, Maintenance }
@@ -339,14 +341,69 @@ namespace StereoSplitter
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
                 {
                     Infrastructure.CrashReporter.Report(e.Exception, "UI");
+                    // 批207 (审查 P2-11): 报告之后必须受控关停 —— 进程不能带着"还在录/还在播/
+                    // 端点音量与默认输出停在分流值"的状态继续存在。
+                    ShutdownAfterCrash("UI 未处理异常");
                 };
                 AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
                 {
+                    // 后台线程的未处理异常: 只写崩溃报告。不在这里做关停 —— 关停要碰 UI 线程上的
+                    // 控件与引擎, 从任意后台线程调用等于再制造一次竞态; 且 CLR 随后会终止进程。
                     Infrastructure.CrashReporter.Report(e.ExceptionObject as Exception, "AppDomain");
                 };
-                Application.Run(new MainForm());
+                var form = new MainForm();
+                liveForm = form;
+                try { Application.Run(form); }
+                finally { liveForm = null; }
                 GC.KeepAlive(mutex);
             }
+        }
+
+        /// <summary>当前正在运行的窗体 (崩溃处理器据此做受控关停); 未进入消息循环时为 null。</summary>
+        static MainForm liveForm;
+
+        /// <summary>批207: 受控关停的预算 (毫秒)。超过后剩余步骤跳过, 由看门狗兜底退出。</summary>
+        const int ShutdownBudgetMs = 8000;
+        /// <summary>批207: 看门狗等待上限 (毫秒), 必须大于关停预算, 给步骤留出收尾时间。</summary>
+        const int ShutdownWatchdogMs = 12000;
+
+        /// <summary>
+        /// 批207 (审查 P2-11): 崩溃报告之后的统一关停入口。
+        /// <para>顺序有讲究: 先起看门狗再执行关停 —— 关停里的设备调用可能阻塞 (端点被独占 /
+        /// 音频服务无响应), 看门狗保证进程不会永远挂着; 关停本身幂等且有预算。</para>
+        /// </summary>
+        static void ShutdownAfterCrash(string reason)
+        {
+            StartExitWatchdog(ShutdownWatchdogMs);
+
+            MainForm form = liveForm;
+            if (form != null)
+            {
+                try
+                {
+                    string summary = form.RunControlledShutdown(reason, ShutdownBudgetMs);
+                    try { Console.Error.WriteLine("[关停] " + summary); } catch { }
+                }
+                catch { }
+            }
+            try { Application.Exit(); } catch { }
+            Environment.Exit(ExitCrash);
+        }
+
+        /// <summary>批207: 兜底退出线程 —— 到点仍未退出就直接结束进程 (后台线程, 不阻止正常退出)。</summary>
+        static void StartExitWatchdog(int timeoutMs)
+        {
+            try
+            {
+                var t = new Thread(delegate()
+                {
+                    try { Thread.Sleep(timeoutMs); } catch { }
+                    try { Environment.Exit(ExitCrash); } catch { }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch { }
         }
 
         /// <summary>F-18: 写型维护命令与 GUI 共用同一把会话内跨进程锁。

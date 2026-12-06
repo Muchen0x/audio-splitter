@@ -906,8 +906,18 @@ namespace StereoSplitter
 
             // 会话日志文件: 每会话一个 session 文件, UI + 文件双写
             // R-04: 目录由 AppPaths 决定 (便携优先, exe 目录不可写则退 LOCALAPPDATA)
-            try { sessionLog = new Infrastructure.SessionLog(Infrastructure.AppPaths.LogDir); }
-            catch { sessionLog = null; }
+            // 批207 (审查 P2-13): 三个候选目录全部不可写时不再硬建文件 —— 那是"反复写已知
+            // 不可写的目录"; 改为只读降级, 日志只留在界面里并给出可见提示。
+            if (Infrastructure.AppPaths.ReadOnly)
+            {
+                sessionLog = null;
+                Log("[警告] 运行期目录全部不可写，已进入只读降级模式：本次运行不写会话日志与配置。");
+            }
+            else
+            {
+                try { sessionLog = new Infrastructure.SessionLog(Infrastructure.AppPaths.LogDir); }
+                catch { sessionLog = null; }
+            }
 
             // 落位说明: 便携模式下为空 (老行为, 不刷日志); 发生回退/迁移时提示一次,
             // 并明确写出 ini 与 log 的真实位置 —— 否则用户找不到自己的配置,
@@ -3337,19 +3347,42 @@ namespace StereoSplitter
             t = null;
         }
 
+        /// <summary>
+        /// 批207 (审查 P2-13): 只写会话日志文件, 不碰任何控件。
+        /// 供"日志框不可用"与"跨线程投递失败"两条路径共用 —— 这两种情况下都不能把行丢掉。
+        /// SessionLog.Write 全程持锁, 任意线程可调用; 会话日志已释放时它自己静默返回。
+        /// </summary>
+        void WriteLogFileOnly(string msg)
+        {
+            Infrastructure.SessionLog log = sessionLog;
+            if (log == null) return;
+            try
+            {
+                log.Write(DateTime.Now.ToString("HH:mm:ss.fff"),
+                    Infrastructure.SessionLog.Classify(msg), msg);
+            }
+            catch { }
+        }
+
         delegate void LogDelegate(string msg);
         void Log(string msg)
         {
             // 卡片栅格的日志可能早于日志框建成 (或晚于它被释放) —— 那时只写文件
             if (txtLog == null || txtLog.IsDisposed)
             {
-                if (sessionLog != null)
-                    sessionLog.Write(DateTime.Now.ToString("HH:mm:ss.fff"), Infrastructure.SessionLog.Classify(msg), msg);
+                WriteLogFileOnly(msg);
                 return;
             }
             if (txtLog.InvokeRequired)
             {
-                try { BeginInvoke(new LogDelegate(Log), msg); } catch { }
+                try { BeginInvoke(new LogDelegate(Log), msg); }
+                catch
+                {
+                    // 批207 (审查 P2-13): BeginInvoke 失败 (句柄已销毁 / 窗体正在关闭 / 跨线程
+                    // 投递被拒) 时旧实现直接吞掉这一行 —— 而崩溃前最后几行往往正是排障关键。
+                    // SessionLog.Write 全程持锁, 任意线程可直写, 这里补写文件不再丢行。
+                    WriteLogFileOnly(msg);
+                }
                 return;
             }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 
 namespace StereoSplitter.Infrastructure
@@ -20,11 +21,20 @@ namespace StereoSplitter.Infrastructure
     /// </summary>
     sealed class SessionLog : IDisposable
     {
+        /// <summary>批207 (审查 P2-13): 单个会话文件的大小上限, 超过就续写到下一个分卷。</summary>
+        public const long MaxFileBytes = 8L * 1024 * 1024;
+        /// <summary>批207: 日志目录 (session_* + crash_*) 的总容量上限, 超过就从最旧的开始删。</summary>
+        public const long MaxDirBytes = 64L * 1024 * 1024;
+
         StreamWriter writer;
-        readonly string filePath;
+        string filePath;
         readonly object writeLock = new object();
         Timer flushTimer;
         int errorReported = 0;
+        int part = 1;              // 当前是第几个分卷 (续写后递增)
+        long writtenBytes;         // 当前分卷已写入的字节数 (估算)
+        readonly long maxFile;      // 本实例的单文件上限 (默认 MaxFileBytes)
+        readonly long maxDir;       // 本实例的目录容量上限 (默认 MaxDirBytes)
 
         /// <summary>F-44: 最近一次日志写入/刷盘失败原因; null = 健康。</summary>
         public string LastWriteError;
@@ -46,8 +56,13 @@ namespace StereoSplitter.Infrastructure
             }
         }
 
-        public SessionLog(string directory)
+        public SessionLog(string directory) : this(directory, MaxFileBytes, MaxDirBytes) { }
+
+        /// <summary>批207: 可注入上限的构造 (自检用小阈值验证轮转与容量回收, 不必真写 8MB)。</summary>
+        public SessionLog(string directory, long maxFileBytes, long maxDirBytes)
         {
+            maxFile = maxFileBytes > 0 ? maxFileBytes : MaxFileBytes;
+            maxDir = maxDirBytes > 0 ? maxDirBytes : MaxDirBytes;
             Directory.CreateDirectory(directory);
             // R-06/F-44: 文件名加毫秒 + GUID, 避免同秒多实例打开同一文件互相追加
             filePath = Path.Combine(directory, "session_" +
@@ -81,11 +96,82 @@ namespace StereoSplitter.Infrastructure
                 lock (writeLock)
                 {
                     if (writer == null) return;
-                    writer.WriteLine(timestamp + " [" + Tag(level) + "] " + message);
+                    string line = timestamp + " [" + Tag(level) + "] " + message;
+                    writer.WriteLine(line);
+                    writtenBytes += Encoding.UTF8.GetByteCount(line) + 2;   // +2 = 行尾 CRLF
                     if (level != LogLevel.Info) writer.Flush(); // 错误/警告立即落盘
+                    // 批207: 单文件上限 —— 长时间运行 (水位/告警刷屏) 不再让一个文件无限长。
+                    if (writtenBytes >= maxFile) RotateLocked();
                 }
             }
             catch (Exception ex) { NoteWriteError("Write", ex); }
+        }
+
+        /// <summary>
+        /// 批207: 续写到下一个分卷 (session_&lt;原名&gt;_p2.log …), 并顺手按容量再收一次目录。
+        /// 调用前提: 已持 writeLock。
+        /// </summary>
+        void RotateLocked()
+        {
+            string dir = null;
+            try { dir = Path.GetDirectoryName(filePath); } catch { }
+            try
+            {
+                if (writer != null)
+                {
+                    writer.Flush();
+                    writer.Dispose();
+                }
+            }
+            catch (Exception ex) { NoteWriteError("Rotate", ex); }
+            writer = null;
+
+            part++;
+            writtenBytes = 0;
+            if (string.IsNullOrEmpty(dir)) return;
+            string stem = Path.GetFileNameWithoutExtension(filePath);
+            string next = Path.Combine(dir, stem + "_p" + part + ".log");
+            try
+            {
+                writer = new StreamWriter(next, false);
+                writer.AutoFlush = false;
+                filePath = next;
+            }
+            catch (Exception ex)
+            {
+                // 续写文件建不出来: 保持 writer=null, 后续 Write 直接返回, 不再往死里写旧文件。
+                NoteWriteError("Rotate", ex);
+                return;
+            }
+            PruneOldLogs(dir);
+        }
+
+        /// <summary>
+        /// 批207: 通用单文件轮转 (maintenance.log 这类"一直追加"的审计日志用)。
+        /// 超过 maxBytes 就把 path 改名为 path.1, 旧的 .1 → .2 … 最多保留 generations 代。
+        /// 返回是否真的发生了轮转; 任何失败都静默返回 false (调用方照常追加, 不因轮转失败丢审计行)。
+        /// </summary>
+        public static bool RotateIfOversized(string path, long maxBytes, int generations)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.Length < maxBytes) return false;
+                int keep = Math.Max(1, generations);
+                string oldest = path + "." + keep;
+                try { if (File.Exists(oldest)) File.Delete(oldest); } catch { }
+                for (int g = keep - 1; g >= 1; g--)
+                {
+                    string from = path + "." + g;
+                    if (!File.Exists(from)) continue;
+                    try { File.Move(from, path + "." + (g + 1)); } catch { }
+                }
+                try { File.Move(path, path + ".1"); }
+                catch { return false; }
+                return true;
+            }
+            catch { return false; }
         }
 
         public void Write(LogLevel level, string message)
@@ -179,7 +265,7 @@ namespace StereoSplitter.Infrastructure
             }
         }
 
-        /// <summary>删 7 天前的, 再把总数压到 100 以内。
+        /// <summary>删 7 天前的, 再把总数压到 100 以内, 最后按总容量上限从最旧的开始删。
         /// F-44/R-06: 清理仅限 session_*.log 与 crash_*.log; 跳过本会话活动日志与
         /// 仍被其它进程占用的文件, 避免删掉正在写的日志。</summary>
         void PruneOldLogs(string logDir)
@@ -198,6 +284,21 @@ namespace StereoSplitter.Infrastructure
                     Array.Sort(files, delegate(FileInfo a, FileInfo b) { return a.LastWriteTime.CompareTo(b.LastWriteTime); });
                     for (int i = 0; i < files.Length - 100; i++) TryDeleteIfFree(files[i], filePath);
                 }
+
+                // 批207 (审查 P2-13): 总容量上限 —— 条数够少但单个文件很大时, 旧实现一条都不删,
+                // 长时间运行会把日志目录撑爆。这里从最旧的开始删, 活动文件永不删。
+                files = LogFiles(dir);
+                long total = 0;
+                for (int i = 0; i < files.Length; i++) total += files[i].Length;
+                if (total > maxDir)
+                {
+                    Array.Sort(files, delegate(FileInfo a, FileInfo b) { return a.LastWriteTime.CompareTo(b.LastWriteTime); });
+                    for (int i = 0; i < files.Length && total > maxDir; i++)
+                    {
+                        long len = files[i].Length;
+                        if (TryDeleteIfFree(files[i], filePath)) total -= len;
+                    }
+                }
             }
             catch (Exception ex) { NoteWriteError("PruneOldLogs", ex); }
         }
@@ -210,10 +311,10 @@ namespace StereoSplitter.Infrastructure
             return list.ToArray();
         }
 
-        /// <summary>只删未被占用的日志: FileShare.None 试探, 被占用/只读则保留。</summary>
-        static void TryDeleteIfFree(FileInfo fi, string activePath)
+        /// <summary>只删未被占用的日志: FileShare.None 试探, 被占用/只读则保留。返回是否真的删掉了。</summary>
+        static bool TryDeleteIfFree(FileInfo fi, string activePath)
         {
-            if (string.Equals(fi.FullName, activePath, StringComparison.OrdinalIgnoreCase)) return;
+            if (string.Equals(fi.FullName, activePath, StringComparison.OrdinalIgnoreCase)) return false;
             try
             {
                 using (var fs = new FileStream(fi.FullName, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -221,8 +322,10 @@ namespace StereoSplitter.Infrastructure
                     fs.Flush();   // 确认句柄可用, 同时避免"声明未使用"告警
                 }
                 fi.Delete();
+                return true;
             }
             catch { /* 被占用或无权限: 保留, 不算日志写入失败 */ }
+            return false;
         }
 
         public void Dispose()

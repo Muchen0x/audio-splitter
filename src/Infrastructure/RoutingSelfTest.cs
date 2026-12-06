@@ -88,6 +88,9 @@ namespace StereoSplitter
                 CaseEndpointBaselineLedger,
                 CaseHotUpdateAtomicity,
                 CaseRenderStreamSettings,
+                CaseControlledShutdown,
+                CaseLogLimits,
+                CaseSpecCandidate,
                 CaseCardGrid
             };
 
@@ -2878,6 +2881,225 @@ namespace StereoSplitter
             catch (T) { return true; }
             catch { return false; }
             return false;
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-11): 受控关停协调器 —— 幂等、步骤隔离、超时预算。
+        /// 真关停要碰引擎与端点, 这里只钉死协调器语义 (纯逻辑, 无硬件)。
+        /// </summary>
+        static void CaseControlledShutdown()
+        {
+            Begin("受控关停协调器 (幂等 / 步骤隔离 / 超时预算)");
+
+            var plan = new ControlledShutdown(5000);
+            Check("未认领前不算已开始", !plan.Begun && !plan.Expired && !plan.Completed);
+            Check("首次认领成功", plan.TryBegin());
+            Check("重复认领被拒 (幂等, 异常连着来也只关一次)", !plan.TryBegin() && plan.Begun);
+
+            int ran = 0;
+            Check("步骤成功记为已执行",
+                plan.Run("停止捕获与输出", delegate { ran++; }) == ControlledShutdown.StepState.Ran && ran == 1);
+            Check("步骤抛异常只记失败, 不影响后续步骤",
+                plan.Run("还原默认输出", delegate { throw new InvalidOperationException("设备被独占"); })
+                    == ControlledShutdown.StepState.Failed);
+            Check("失败后下一步照常执行",
+                plan.Run("刷新会话日志", delegate { ran++; }) == ControlledShutdown.StepState.Ran && ran == 2);
+            Check("没有可执行操作的步骤记为跳过",
+                plan.Run("空步骤", null) == ControlledShutdown.StepState.Skipped);
+
+            plan.Complete();
+            Check("全部步骤跑完后标记完成", plan.Completed);
+            string sum = plan.Summary();
+            Check("摘要写明完成与每一步的真实结果",
+                sum.Contains("受控关停已完成") && sum.Contains("停止捕获与输出=ok") &&
+                sum.Contains("还原默认输出=失败") && sum.Contains("设备被独占") &&
+                sum.Contains("刷新会话日志=ok") && sum.Contains("空步骤=跳过"));
+            Check("摘要不把跳过的步骤谎报成成功", !sum.Contains("空步骤=ok"));
+
+            // 超时预算: 预算已过 → 新步骤一律跳过, body 一次都不能执行 (设备调用卡死时不能越拖越久)
+            var slow = new ControlledShutdown(0);
+            Check("预算为 0 的关停也能认领", slow.TryBegin());
+            int touched = 0;
+            Check("超预算后新步骤被跳过且不执行",
+                slow.Run("不该跑", delegate { touched++; }) == ControlledShutdown.StepState.Skipped && touched == 0);
+            Check("超时摘要写明已超预算", slow.Summary().Contains("已超预算"));
+            slow.Complete();
+
+            // 两个协调器互不干扰: 幂等是"同一个协调器"的性质, 不是全局锁
+            var second = new ControlledShutdown(1000);
+            Check("另一个协调器独立认领且步骤表为空", second.TryBegin() && second.Steps.Count == 0);
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-13): 日志的单文件上限、目录容量上限与 maintenance.log 轮转。
+        /// 用可注入的小阈值跑, 不必真写 8MB。
+        /// </summary>
+        static void CaseLogLimits()
+        {
+            Begin("日志容量与轮转 (单文件上限 / 目录容量 / maintenance.log)");
+
+            string dir = Path.Combine(Path.GetTempPath(), "selftest_loglimits_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                // ① maintenance.log 式轮转: 保留 3 代
+                string p = Path.Combine(dir, "maintenance.log");
+                File.WriteAllText(p, new string('x', 4096));
+                Check("未超限不轮转", !SessionLog.RotateIfOversized(p, 8192, 3) && File.Exists(p));
+                Check("超限即轮转", SessionLog.RotateIfOversized(p, 1024, 3));
+                Check("原文件挪到 .1", !File.Exists(p) && File.Exists(p + ".1"));
+
+                File.WriteAllText(p, new string('y', 4096));
+                Check("第二代轮转", SessionLog.RotateIfOversized(p, 1024, 3));
+                Check(".1 后移成 .2", File.Exists(p + ".2") && File.Exists(p + ".1"));
+
+                File.WriteAllText(p, new string('z', 4096));
+                SessionLog.RotateIfOversized(p, 1024, 3);
+                File.WriteAllText(p, new string('w', 4096));
+                SessionLog.RotateIfOversized(p, 1024, 3);
+                Check("最多保留 3 代 (第 4 次轮转把最旧的一代挤掉)",
+                    File.Exists(p + ".1") && File.Exists(p + ".2") && File.Exists(p + ".3") &&
+                    !File.Exists(p + ".4"));
+                Check("不存在的文件不轮转",
+                    !SessionLog.RotateIfOversized(Path.Combine(dir, "不存在.log"), 1, 3));
+
+                // ② 会话日志: 单文件上限 → 续写分卷, 活动文件继续可写
+                string logDir = Path.Combine(dir, "logs");
+                Directory.CreateDirectory(logDir);
+                var log = new SessionLog(logDir, 512, 1024 * 1024);
+                string first = log.FilePath;
+                for (int i = 0; i < 40; i++)
+                    log.Write(LogLevel.Info, "水位行 " + i + " " + new string('a', 40));
+                log.Dispose();
+                string[] parts = Directory.GetFiles(logDir, "session_*.log");
+                Check("超过单文件上限后续写到新分卷", parts.Length >= 2 && File.Exists(first));
+                Check("分卷文件名带 _p2 序号",
+                    Array.Exists(parts, delegate(string f) { return f.Contains("_p2"); }));
+                Check("旧分卷内容没被清空",
+                    new FileInfo(first).Length > 0);
+
+                // ③ 目录容量上限: 超限从最旧的开始删, 活动文件永不删
+                string capDir = Path.Combine(dir, "cap");
+                Directory.CreateDirectory(capDir);
+                for (int i = 0; i < 6; i++)
+                {
+                    string f = Path.Combine(capDir, "session_2020-01-0" + (i + 1) + "_00-00-00-000_aaa" + i + ".log");
+                    File.WriteAllText(f, new string('b', 400));
+                    File.SetLastWriteTime(f, DateTime.Now.AddMinutes(-(60 - i * 5)));
+                }
+                var capped = new SessionLog(capDir, 1024 * 1024, 1000);   // 目录上限 1000 字节
+                string active = capped.FilePath;
+                capped.Write(LogLevel.Error, "活动文件");
+                capped.Dispose();
+                string[] left = Directory.GetFiles(capDir, "session_*.log");
+                long total = 0;
+                for (int i = 0; i < left.Length; i++) total += new FileInfo(left[i]).Length;
+                Check("超容量后删到上限以内 (实剩 " + left.Length + " 个文件 / " + total + " 字节)",
+                    total <= 1000 && left.Length == 3);
+                Check("活动文件绝不被删", File.Exists(active));
+                Check("最旧的先被删",
+                    !File.Exists(Path.Combine(capDir, "session_2020-01-01_00-00-00-000_aaa0.log")));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// 批207 (审查 P2-12): 配置加载的快照事务 —— 候选只读构建、完整性校验、
+        /// 写盘失败时主设置与磁盘都保持旧值。
+        /// </summary>
+        static void CaseSpecCandidate()
+        {
+            Begin("配置加载快照事务 (候选校验 / 写盘失败不动主状态)");
+
+            string dir = Path.Combine(Path.GetTempPath(), "selftest_speccandidate_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string livePath = Path.Combine(dir, "live.ini");
+            string profilePath = Path.Combine(dir, "profiles.ini");
+            try
+            {
+                var live = new SettingsStore(livePath);
+                live.Put("Spec", "1");
+                live.Put("Gain", "100");
+                live.Put("OutCount", "2");
+                live.Put("Out0.DeviceId", "devA");
+                live.Put("Out1.DeviceId", "devB");
+                live.Put("WindowPos", "1,2");     // 不该进快照的运行期键
+                Check("主设置写盘", live.WriteAll());
+
+                var snap = SpecProfileStore.Capture(live);
+                var store = new SpecProfileStore(profilePath);
+                store.Load();
+                string id = store.Save("候选", snap, null);
+                string werr;
+                Check("配置列表写盘", id != null && store.Write(out werr));
+
+                Dictionary<string, string> cand;
+                string cerr;
+                Check("候选可构建", store.TryBuildCandidate(id, out cand, out cerr) && cerr == null);
+                Check("候选含白名单键与 Out* 组",
+                    cand.ContainsKey("Spec") && cand.ContainsKey("Out1.DeviceId"));
+                Check("候选不含运行期键", !cand.ContainsKey("WindowPos"));
+                Check("构建候选不动主设置内存镜像",
+                    live.GetStr("Spec") == "1" && live.Has("Out1.DeviceId"));
+                Check("合法候选通过校验", SpecProfileStore.ValidateCandidate(cand) == null);
+
+                // 校验只拦"必然读不懂 / 必然静默丢东西"的情况
+                var tooMany = new Dictionary<string, string>(cand);
+                tooMany["OutCount"] = (LaneSettingsCodec.MaxOutputCards + 1).ToString();
+                Check("输出卡数超上限被拦下 (否则加载会静默丢卡片)",
+                    SpecProfileStore.ValidateCandidate(tooMany) != null);
+                var badRows = new Dictionary<string, string>(cand);
+                badRows["Out0.ChCount"] = (LaneSettingsCodec.MaxSlotsPerCard + 1).ToString();
+                Check("声道行数超上限被拦下", SpecProfileStore.ValidateCandidate(badRows) != null);
+                var garbage = new Dictionary<string, string>(cand);
+                garbage["Gain"] = "abc";
+                Check("非数字键被拦下", SpecProfileStore.ValidateCandidate(garbage) != null);
+                var noSpec = new Dictionary<string, string>(cand);
+                noSpec.Remove("Spec");
+                Check("缺规格被拦下", SpecProfileStore.ValidateCandidate(noSpec) != null);
+                Check("空候选被拦下", SpecProfileStore.ValidateCandidate(null) != null);
+                Dictionary<string, string> none;
+                Check("不存在的配置构建失败并给出原因",
+                    !store.TryBuildCandidate("不存在", out none, out cerr) && cerr != null);
+
+                // 写盘失败: 候选写不进去时, 磁盘与主内存镜像都必须保持旧值
+                var broken = new SettingsStore(Path.Combine(dir, "不存在的子目录", "x.ini"));
+                foreach (string k in SpecProfileStore.SnapshotKeyList) broken.Remove(k);
+                broken.RemovePrefix(SpecProfileStore.OutPrefix);
+                foreach (KeyValuePair<string, string> kv in cand) broken.Put(kv.Key, kv.Value ?? "");
+                string berr;
+                Check("候选写盘失败 (目录不存在)", !broken.WriteAll(out berr) && berr != null);
+                var after = new SettingsStore(livePath);
+                after.Load();
+                Check("写盘失败后磁盘仍是旧配置",
+                    after.GetStr("Spec") == "1" && after.GetStr("Out1.DeviceId") == "devB" &&
+                    after.GetStr("WindowPos") == "1,2");
+                Check("写盘失败后主内存镜像没被动过",
+                    live.GetStr("Spec") == "1" && live.Has("Out1.DeviceId"));
+
+                // 成功路径: 候选写盘后磁盘就是候选值, 旧 Out* 孤儿键被清掉, 白名单以外的键保留
+                var ok = new SettingsStore(livePath);
+                foreach (string k in SpecProfileStore.SnapshotKeyList) ok.Remove(k);
+                ok.RemovePrefix(SpecProfileStore.OutPrefix);
+                var cand2 = new Dictionary<string, string>(cand);
+                cand2["Spec"] = "4";
+                cand2["OutCount"] = "1";
+                cand2.Remove("Out1.DeviceId");
+                foreach (KeyValuePair<string, string> kv in cand2) ok.Put(kv.Key, kv.Value ?? "");
+                Check("候选写盘成功", ok.WriteAll());
+                var disk = new SettingsStore(livePath);
+                disk.Load();
+                Check("磁盘内容就是候选值", disk.GetStr("Spec") == "4" && disk.GetStr("OutCount") == "1");
+                Check("旧 Out1 孤儿键被清掉", !disk.Has("Out1.DeviceId"));
+                Check("白名单以外的键原样保留", disk.GetStr("WindowPos") == "1,2");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         }
 
         /// <summary>
