@@ -28,6 +28,16 @@ namespace StereoSplitter
         public int Takes;
         /// <summary>本次每一段的实测值 (毫秒), 供界面逐条打印, 便于判断是整体偏还是单段离群。</summary>
         public readonly List<double> Samples = new List<double>();
+        /// <summary>
+        /// 批206: 本次播放实际用的条件 (一行描述)。写进校准日志, 便于和真实输出的配置逐项对照。
+        /// </summary>
+        public string RenderUsed = "";
+        /// <summary>
+        /// 批206: 本次测量与"真实输出条件"存在差异时的说明 (null = 完全一致)。
+        /// <para>差异一旦出现, 这一路的读数就不能与真实输出的延迟直接视为同一基准 ——
+        /// 旧实现把这类差异悄悄吞掉, 用户只会看到"校准完仍有先后"却无从排查。</para>
+        /// </summary>
+        public string RenderNote;
     }
 
     /// <summary>
@@ -281,8 +291,10 @@ namespace StereoSplitter
         /// <para>一次打开播放流, 里面连续走「<see cref="WarmupSegments"/> 段预热 + <paramref name="takes"/> 段测量」。
         /// 预热段不参与统计, 只用来把端点从空闲推到稳态 (蓝牙要建链、功放要退待机);
         /// 测量段取中位数, 极差反映稳定性。</para>
+        /// <para>批206: <paramref name="outChannels"/> = 被测那张卡片的输出声道数 (与真实分流一致)。
+        /// 传 0 = 不知道卡片声道数, 退回端点完整 <c>MixFormat</c> 声道数, 并在结果里记下这处差异。</para>
         /// </summary>
-        public LaneMeasurement MeasureLane(string renderDeviceId, int takes)
+        public LaneMeasurement MeasureLane(string renderDeviceId, int takes, int outChannels = 0)
         {
             if (capture == null) throw new InvalidOperationException("采集尚未启动");
             if (captureFailed) throw new InvalidOperationException("麦克风采集中断: " + (captureError == null ? "未知原因" : captureError.Message));
@@ -300,8 +312,13 @@ namespace StereoSplitter
 
                 List<double> latencies, confidences, psrs;
                 List<string> errors;
-                PlayRun(dev, takes, out latencies, out confidences, out psrs, out errors);
-                return FinishMeasurement(latencies, confidences, psrs, errors, takes);
+                string renderUsed, renderNote;
+                PlayRun(dev, takes, outChannels, out latencies, out confidences, out psrs, out errors,
+                    out renderUsed, out renderNote);
+                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, errors, takes);
+                m.RenderUsed = renderUsed ?? "";
+                m.RenderNote = renderNote;
+                return m;
             }
             finally { if (dev != null) { try { dev.Dispose(); } catch { } } }
         }
@@ -348,13 +365,15 @@ namespace StereoSplitter
         /// 还有一段固定延迟 (预填充 + 端点缓冲), 这段被算进结果里 —— 这正是运行时分流也要付的成本,
         /// 而且两路同源可比。</para>
         /// </summary>
-        void PlayRun(MMDevice dev, int takes, out List<double> latencies, out List<double> confidences,
-            out List<double> psrs, out List<string> errors)
+        void PlayRun(MMDevice dev, int takes, int outChannels, out List<double> latencies, out List<double> confidences,
+            out List<double> psrs, out List<string> errors, out string renderUsed, out string renderNote)
         {
             latencies = new List<double>();
             confidences = new List<double>();
             psrs = new List<double>();
             errors = new List<string>();
+            renderUsed = "";
+            renderNote = null;
 
             WaveFormat fmt = dev.AudioClient.MixFormat;
             SampleKind kind = KindOf(fmt);
@@ -362,25 +381,37 @@ namespace StereoSplitter
                 throw new InvalidOperationException("输出设备格式不支持: " + fmt);
 
             int segments = WarmupSegments + takes;
-            byte[] payload = BuildPayload(fmt, kind, segments);
-            // 用显式 IEEE float 建 provider: WASAPI 共享模式的混音引擎永远是 float32,
-            // 这样不会被 WAVE_FORMAT_EXTENSIBLE 的子格式判定坑到; 万一设备拒绝, 再退回混音格式
-            // (payload 本来就是按混音格式的采样类型生成的, 两条路径共用同一份字节)。
-            WaveFormat playFmt = (kind == SampleKind.Float32)
-                ? WaveFormat.CreateIeeeFloatWaveFormat(fmt.SampleRate, fmt.Channels)
-                : fmt;
+
+            // 批206: 与真实分流输出走同一个配置对象 —— 事件回调 + 卡片输出声道数 + 同一个缓冲请求 + float32。
+            // 旧实现这里用轮询回调和端点完整 MixFormat, 链路差异会被直接算进读数。
+            int wantChannels = outChannels > 0 ? outChannels : fmt.Channels;
+            RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, fmt.SampleRate, wantChannels);
+            byte[] payload = BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments);
+            renderUsed = settings.Describe();
+
+            // 校准必须知道"这次和真实输出是不是同一套条件": 卡片声道数未知时只能退回端点声道数,
+            // 这时读数里混进了与真实输出不同的链路差异, 必须明说, 不能悄悄算进去。
+            // 反过来, 卡片声道数与端点 MixFormat 不同是**正常**的 —— 那正是真实输出的做法, 不算差异。
+            if (outChannels <= 0)
+                renderNote = "未提供卡片输出声道数, 按端点混音格式 " + fmt.Channels + "ch 播放 (与真实分流输出声道数可能不同)";
 
             double t0;
             int waitMs = (int)Math.Round(segments * SegmentSeconds * 1000) + 400;
-            using (var player = new WasapiOut(dev, AudioClientShareMode.Shared, false, outLatencyMs))
+            using (var player = settings.CreatePlayer(dev))
             {
                 try
                 {
-                    player.Init(new PayloadProvider(playFmt, payload));
+                    player.Init(new PayloadProvider(settings.ToWaveFormat(), payload));
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
+                    // 设备拒绝这个格式 (例如卡片声道数超过端点实际声道数) → 退回端点混音格式,
+                    // payload 必须跟着重新生成 —— 两种格式的字节布局不同, 混用会直接播出噪声。
+                    payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);
                     player.Init(new PayloadProvider(fmt, payload));
+                    renderUsed = fmt.SampleRate + "Hz/" + fmt.Channels + "ch/" + kind + "/事件回调/" + settings.LatencyMs + "ms";
+                    renderNote = "目标格式 (" + settings.Describe() + ") 被设备拒绝 (" + ex.Message +
+                        "), 已退回端点混音格式; 本次读数与真实分流输出不在同一条件下";
                 }
                 t0 = clock.Elapsed.TotalSeconds;
                 player.Play();
@@ -617,13 +648,15 @@ namespace StereoSplitter
         /// <summary>
         /// 按目标格式生成整段播放缓冲: <paramref name="segments"/> 个首尾相接的等长段,
         /// 每段 = 前导静音 + 扫频 + 余量 (所有声道同相)。
+        /// <para>批206: 参数从"端点格式"改成显式的 采样率/声道数/采样类型 ——
+        /// 校准要按卡片的输出声道数播放, 不能再被端点 <c>MixFormat</c> 绑死。</para>
         /// </summary>
-        byte[] BuildPayload(WaveFormat fmt, SampleKind kind, int segments)
+        byte[] BuildPayload(int rate, int channels, SampleKind kind, int segments)
         {
             if (segments < 1) segments = 1;
-            int r = fmt.SampleRate;
-            int ch = fmt.Channels;
-            int bytesPer = fmt.BitsPerSample / 8;
+            int r = rate;
+            int ch = channels;
+            int bytesPer = kind == SampleKind.Pcm16 ? 2 : (kind == SampleKind.Pcm24 ? 3 : 4);
             int segLen = (int)Math.Round(SegmentSeconds * r);
             int lead = (int)Math.Round(LeadInSeconds * r);
             float[] chirp = BuildChirp(r, ChirpSeconds);

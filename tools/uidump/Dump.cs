@@ -531,6 +531,84 @@ namespace StereoSplitter
                 Environment.Exit(all205 ? 0 : 1);
             }
 
+            // 批206: 校准播放与真实输出必须走同一套播放条件 (审查 P1-5)。配置对象是纯逻辑, 可以直接跑;
+            // SinkRuntime / MicLatencyProbe / 校准窗的真实接线用源码断言固定, 防止以后又在某处
+            // 直接 new WasapiOut(..., false, ...) 或退回"端点完整 MixFormat 声道数"。
+            if (args.Length >= 1 && args[0] == "rendercfg206")
+            {
+                bool all206 = true;
+                Action<string, bool> check206 = (name, ok) =>
+                {
+                    all206 &= ok;
+                    Console.Out.WriteLine("RENDERCFG206 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 配置对象 ----
+                var cfg206 = RenderStreamSettings.Create(20, 48000, 2);
+                check206("事件回调恒为 true (与真实输出同一条路径)", cfg206.UseEventCallback);
+                check206("格式恒为 IEEE float32 且声道/采样率取配置值",
+                    cfg206.ToWaveFormat().Encoding == NAudio.Wave.WaveFormatEncoding.IeeeFloat &&
+                    cfg206.ToWaveFormat().Channels == 2 && cfg206.ToWaveFormat().SampleRate == 48000);
+                check206("延迟/声道/采样率夹取到可用范围",
+                    RenderStreamSettings.Create(1, 48000, 0).LatencyMs == 5 &&
+                    RenderStreamSettings.Create(9999, 48000, -2).LatencyMs == 500 &&
+                    RenderStreamSettings.Create(20, 48000, 0).Channels == 1 &&
+                    RenderStreamSettings.Create(20, 0, 2).SampleRate == 48000);
+                check206("同参数同条件, 任一项不同即不同条件",
+                    cfg206.SameStreamShape(RenderStreamSettings.Create(20, 48000, 2)) &&
+                    !cfg206.SameStreamShape(RenderStreamSettings.Create(20, 48000, 6)) &&
+                    !cfg206.SameStreamShape(RenderStreamSettings.Create(25, 48000, 2)) &&
+                    !cfg206.SameStreamShape(RenderStreamSettings.Create(20, 44100, 2)));
+
+                // ---- 源码接线 ----
+                string repo206 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sinkSrc206 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo206,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string probeSrc206 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo206,
+                    "src", "Audio", "MicLatencyProbe.cs"));
+                string settingsSrc206 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo206,
+                    "src", "Audio", "RenderStreamSettings.cs"));
+                string calibSrc206 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo206,
+                    "src", "UI", "LatencyCalibrationForm.cs"));
+                string cardsSrc206 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo206,
+                    "src", "UI", "MainForm.Cards.cs"));
+
+                check206("真实输出经统一配置建流, 不再直接 new WasapiOut",
+                    sinkSrc206.Contains("renderSettings.CreatePlayer(device)") &&
+                    sinkSrc206.Contains("RenderStreamSettings.Create(outLatencyMs, captureFormat.SampleRate, OutCh)") &&
+                    !sinkSrc206.Contains("new WasapiOut("));
+                check206("校准经统一配置建流, 不再轮询回调、不再直接 new WasapiOut",
+                    probeSrc206.Contains("settings.CreatePlayer(dev)") &&
+                    !probeSrc206.Contains("new WasapiOut(") &&
+                    !probeSrc206.Contains("AudioClientShareMode.Shared, false"));
+                check206("校准按卡片输出声道数生成 payload, 不再被端点 MixFormat 绑死",
+                    probeSrc206.Contains("RenderStreamSettings.Create(outLatencyMs, fmt.SampleRate, wantChannels)") &&
+                    probeSrc206.Contains("BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments)") &&
+                    probeSrc206.Contains("byte[] BuildPayload(int rate, int channels, SampleKind kind, int segments)"));
+                check206("设备拒绝目标格式时退回端点格式并重新生成 payload",
+                    probeSrc206.Contains("payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);") &&
+                    probeSrc206.Contains("player.Init(new PayloadProvider(fmt, payload));"));
+                check206("条件差异写进结果, 不再静默吞掉",
+                    probeSrc206.Contains("public string RenderUsed = \"\";") &&
+                    probeSrc206.Contains("public string RenderNote;") &&
+                    probeSrc206.Contains("m.RenderNote = renderNote;") &&
+                    probeSrc206.Contains("与真实分流输出不在同一条件下"));
+                check206("校准窗把卡片输出声道数传下去并在日志里写明播放条件",
+                    calibSrc206.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels)") &&
+                    calibSrc206.Contains("public int OutChannels;") &&
+                    calibSrc206.Contains("Append(\"播放条件: \" + m.RenderUsed);") &&
+                    calibSrc206.Contains("m.RenderNote"));
+                check206("主窗口按设备汇总卡片行数得到真实输出声道数",
+                    cardsSrc206.Contains("OutChannels = CalibOutChannels(id)") &&
+                    cardsSrc206.Contains("int CalibOutChannels(string deviceId)"));
+                check206("播放流的唯一创建点就在配置类里",
+                    settingsSrc206.Contains("public WasapiOut CreatePlayer(MMDevice device)") &&
+                    settingsSrc206.Contains("new WasapiOut(device, AudioClientShareMode.Shared, UseEventCallback, LatencyMs)"));
+
+                Console.Out.WriteLine("RENDERCFG206 TOTAL verdict=" + (all206 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all206 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

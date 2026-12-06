@@ -12,6 +12,12 @@ namespace StereoSplitter
         public string DeviceId = "";
         public string Display = "";        // 设备友好名
         public int CurrentDelayMs;         // 卡片上当前的延迟值
+        /// <summary>
+        /// 批206: 绑到这台设备上的卡片实际输出声道数 (真实分流时 SinkSpec.OutChannels)。
+        /// <para>校准必须按这个声道数播放 —— 旧实现用端点完整 MixFormat 声道数, 与真实输出不同,
+        /// 链路差异会被算进读数。0 = 未知 (探针自造的路), 此时退回端点格式并在结果里注明。</para>
+        /// </summary>
+        public int OutChannels;
         public double MeasuredMs = double.NaN;
         public double Confidence;
         public double SpreadMs;
@@ -1415,6 +1421,10 @@ namespace StereoSplitter
                             lane.Display, m.LatencyMs, m.Confidence,
                             m.Psr, m.SpreadMs, m.Takes));
                         Append("各段: " + JoinMs(m.Samples));
+                        // 批206: 播放条件必须写进日志 —— 校准读数只有在"与真实输出同一条件"下才可直接采用。
+                        if (!string.IsNullOrEmpty(m.RenderUsed)) Append("播放条件: " + m.RenderUsed);
+                        if (!string.IsNullOrEmpty(m.RenderNote))
+                            Append("[注意] " + m.RenderNote + " —— 本路读数与真实分流输出不在同一条件下");
                     });
                 };
 
@@ -1430,7 +1440,9 @@ namespace StereoSplitter
                             lv.Items[i].SubItems[4].Text = "测量中…";
                         UpdateChainRow("测量中…");
                     });
-                    LaneMeasurement m = probe.MeasureLane(capId, Takes);
+                    // 批206: 合测送的是回环源设备 (不是某张卡片), 没有"卡片输出声道数"可言,
+                    // 所以按端点格式播放; 这里只记播放条件, 不把"未提供声道数"当成差异告警。
+                    LaneMeasurement m = probe.MeasureLane(capId, Takes, 0);
                     if (!cancel && m != null)
                     {
                         chainMeasuredMs = m.LatencyMs;
@@ -1439,9 +1451,10 @@ namespace StereoSplitter
                         measured = 1;
                         PostRun(gen, delegate
                         {
-                            Append(string.Format("分流链路总延迟: {0:0.0} ms  (r={1:0.00}, PSR {2:0.0}, 极差 {3:0.0}ms, {4} 段)",
-                                m.LatencyMs, m.Confidence, m.Psr, m.SpreadMs, m.Takes));
-                            Append("各段: " + JoinMs(m.Samples));
+                        Append(string.Format("分流链路总延迟: {0:0.0} ms  (r={1:0.00}, PSR {2:0.0}, 极差 {3:0.0}ms, {4} 段)",
+                            m.LatencyMs, m.Confidence, m.Psr, m.SpreadMs, m.Takes));
+                        Append("各段: " + JoinMs(m.Samples));
+                        if (!string.IsNullOrEmpty(m.RenderUsed)) Append("播放条件: " + m.RenderUsed);
                         });
                     }
                     else if (!cancel)
@@ -1471,7 +1484,7 @@ namespace StereoSplitter
 
                         try
                         {
-                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes);
+                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels);
                             consume(i, m);
                         }
                         catch (Exception ex)

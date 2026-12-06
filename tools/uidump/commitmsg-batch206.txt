@@ -1,0 +1,38 @@
+批206: 校准播放与真实输出统一到同一套播放配置 (审查P1-5)
+
+校准量的是"这一路到耳朵的真实延迟"，读数会被直接写进卡片延迟。但旧实现里
+校准播放与真实分流输出的播放条件并不相同，链路差异会被算进测量值，用户看到的
+就是"校准完仍有先后"却无从排查：
+
+1) 回调方式不同：真实输出用事件回调 (useEventSync=true)，校准用轮询 (false)。
+   两种方式下端点分配的缓冲与回调时机都不同。
+2) 声道数不同：真实输出用卡片 OutChannels，校准用端点完整 MixFormat.Channels。
+   多声道设备与"同一台设备接多张卡片"的场景下两者并不相等。
+3) 采样类型不同：真实输出恒为 IEEE float32，校准跟随端点混音格式
+   (可能是 24-bit PCM)。
+
+- 新增 RenderStreamSettings：输出播放流的唯一配置来源，CreatePlayer 是项目里
+  唯一允许 new WasapiOut 的地方；事件回调恒为 true，格式恒为 float32，
+  延迟/声道/采样率统一夹取（现有档位 60/25/20/15/10/5ms 全部不受影响）。
+- SinkRuntime 改用 renderSettings 建流，不再直接 new WasapiOut。
+- MicLatencyProbe 改用同一配置：按**被测卡片的输出声道数**生成 payload
+  (BuildPayload 参数由"端点格式"改为显式 采样率/声道数/采样类型)；
+  设备拒绝目标格式时退回端点混音格式并**重新生成 payload**（两种格式字节布局
+  不同，混用会直接播出噪声）。
+- 条件差异不再静默吞掉：LaneMeasurement 新增 RenderUsed / RenderNote，
+  卡片声道数未知或发生格式回退时明确记录"本次读数与真实分流输出不在同一条件下"，
+  校准日志逐路打印播放条件与差异说明。
+- CalibLane 新增 OutChannels，主窗口按设备汇总卡片行数得到真实输出声道数
+  (同一设备上的多张卡片会合并成一路 sink)。
+
+验证：临时 .NET 8 SDK 真实重建主程序与 uidump，均 0 警告/0 错误；
+selftest 50 项全过（新增播放配置统一 17 条断言，含"事件回调恒为 true"
+"格式恒为 float32""延迟/声道/采样率夹取""任一项不同即不同条件"
+"现有全部输出档位不被夹取改动""创建播放流拒绝空设备"）；
+rendercfg206、hotupdate205、baseline204、delayfault203、startupfault202、
+defaultowner200、captureformat201 专项探针全过；31 个窗口场景分三段跑完、
+退出码均为 0，失败断言与上一批逐行一致 (adddlg/calib/cardshell/seamend/
+specprofile，已在 HEAD 干净源码复现)，非本批新增。
+
+真实设备上的对照实验（USB / 蓝牙 / 多声道，同一设备重复测量看均值与离散度）
+仍需实机完成；本批验证使用纯内存配置对象与源码接线断言，未做硬件实测。

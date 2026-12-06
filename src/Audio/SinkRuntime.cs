@@ -25,6 +25,11 @@ namespace StereoSplitter
 
         // ---- 重建管线所需的原始参数: 单路重建时按原样重新装配, 不再向引擎/UI 要 ----
         readonly int driftTargetSamples, fillTargetSamples, outLatencyMs, memberId;
+        /// <summary>
+        /// 批206 (审查 P1-5): 本路输出流的播放配置。真实分流输出与麦克风校准共用同一个配置类型,
+        /// 这样"回调方式/声道数/缓冲请求/采样类型"不会在两条路径上各写一遍又慢慢漂开。
+        /// </summary>
+        readonly RenderStreamSettings renderSettings;
         // F-10: 漂移设置用不可变快照整体替换, 保证 SetMode 后重建拿到的是"新模式+新 ppm",
         // 不会读到"新模式+旧 ppm"的撕裂组合 (mode 与 ppm 必须同生共死)。
         sealed class DriftSnapshot
@@ -163,7 +168,8 @@ namespace StereoSplitter
             this.memberId = memberId;
             this.group = group;
 
-            OutFormat = WaveFormat.CreateIeeeFloatWaveFormat(captureFormat.SampleRate, OutCh);
+            renderSettings = RenderStreamSettings.Create(outLatencyMs, captureFormat.SampleRate, OutCh);
+            OutFormat = renderSettings.ToWaveFormat();
             FillBytes = fillTargetSamples * OutCh * 4;
             seamFade = Math.Max(1, Math.Min(4096, captureFormat.SampleRate * 3 / 1000));
             CommitPipeline(BuildPipeline(device));
@@ -190,7 +196,7 @@ namespace StereoSplitter
                 p.Provider.Gain = gainNow;
                 p.Provider.Master = masterNow;
 
-                var output = new WasapiOut(device, AudioClientShareMode.Shared, true, outLatencyMs);
+                var output = renderSettings.CreatePlayer(device);
                 p.Output = output;         // 先挂进局部容器: Init 失败时也能找到它
                 output.PlaybackStopped += OnPlaybackStopped;
                 output.Init(p.Provider);

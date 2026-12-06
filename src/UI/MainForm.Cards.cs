@@ -1239,10 +1239,32 @@ namespace StereoSplitter
                 {
                     DeviceId = id,
                     Display = CalibLaneDisplayName(id),
-                    CurrentDelayMs = (int)cards[i].nudDelay.Value
+                    CurrentDelayMs = (int)cards[i].nudDelay.Value,
+                    // 批206 (审查 P1-5): 校准必须按真实分流给这台设备的输出声道数播放,
+                    // 否则链路差异 (声道数不同 → 端点分配的缓冲不同) 会被算进延迟读数。
+                    OutChannels = CalibOutChannels(id)
                 });
             }
             return list;
+        }
+
+        /// <summary>
+        /// 批206: 某台设备在真实分流里的输出声道数。
+        /// <para>同一台设备上的多张卡片会被合并成一路 sink (同端点开两条会互抢), 那一路的
+        /// <c>OutChannels</c> 就是这些卡片的行数之和 —— 校准按这个值播放才与真实输出同条件。</para>
+        /// </summary>
+        int CalibOutChannels(string deviceId)
+        {
+            int ch = 0;
+            for (int j = 0; j < cards.Count; j++)
+            {
+                if (!string.Equals(SafeDeviceId(cards[j].SelectedDeviceIndex), deviceId, StringComparison.Ordinal)) continue;
+                int rows = (j < models.Count && models[j] != null && models[j].Slots != null)
+                    ? models[j].Slots.Count : 0;
+                if (rows <= 0) rows = 1;      // 单声道卡片至少一行
+                ch += rows;
+            }
+            return ch;
         }
 
         /// <summary>当前打开的延迟校准窗 (非模态, 批121); null = 没开。关窗时由 FormClosed 清空。</summary>

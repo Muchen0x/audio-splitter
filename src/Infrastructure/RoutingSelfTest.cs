@@ -87,6 +87,7 @@ namespace StereoSplitter
                 CaseDelayFaultRelay,
                 CaseEndpointBaselineLedger,
                 CaseHotUpdateAtomicity,
+                CaseRenderStreamSettings,
                 CaseCardGrid
             };
 
@@ -2826,6 +2827,57 @@ namespace StereoSplitter
                 AppStateMachine.CanTransition(AppState.Running, AppState.Stopping));
             Check("Stopping→Running 拒绝 (拆除途中不可能回到运行态)",
                 !AppStateMachine.CanTransition(AppState.Stopping, AppState.Running));
+        }
+
+        /// <summary>
+        /// 批206 (审查 P1-5): 校准播放与真实输出必须用同一套播放条件。
+        /// <para>这条用例不碰真实端点, 只钉住"配置对象本身"的规则: 事件回调恒开、声道/延迟/采样率
+        /// 的夹取、以及"两份配置是否同一条件"的判定。真实链路是否真的走了同一个创建点, 由
+        /// <c>rendercfg206</c> 探针对源码做接线断言。</para>
+        /// </summary>
+        static void CaseRenderStreamSettings()
+        {
+            Begin("输出播放配置统一 (校准 = 真实输出)");
+
+            var a = RenderStreamSettings.Create(20, 48000, 2);
+            Check("事件回调恒为 true (与真实输出同一条路径)", a.UseEventCallback);
+            Check("格式恒为 IEEE float32", a.ToWaveFormat().Encoding == WaveFormatEncoding.IeeeFloat);
+            Check("格式声道数取配置值", a.ToWaveFormat().Channels == 2);
+            Check("格式采样率取配置值", a.ToWaveFormat().SampleRate == 48000);
+
+            Check("延迟原样保留 (20ms)", a.LatencyMs == 20);
+            Check("延迟低于下限夹到 5ms", RenderStreamSettings.Create(1, 48000, 2).LatencyMs == 5);
+            Check("延迟高于上限夹到 500ms", RenderStreamSettings.Create(9999, 48000, 2).LatencyMs == 500);
+            Check("声道数为 0 时收敛到 1", RenderStreamSettings.Create(20, 48000, 0).Channels == 1);
+            Check("声道数为负时收敛到 1", RenderStreamSettings.Create(20, 48000, -3).Channels == 1);
+            Check("采样率非法时退回 48000", RenderStreamSettings.Create(20, 0, 2).SampleRate == 48000);
+
+            var b = RenderStreamSettings.Create(20, 48000, 2);
+            Check("同参数视为同一条件", a.SameStreamShape(b));
+            Check("声道数不同 → 不同条件", !a.SameStreamShape(RenderStreamSettings.Create(20, 48000, 6)));
+            Check("延迟不同 → 不同条件", !a.SameStreamShape(RenderStreamSettings.Create(25, 48000, 2)));
+            Check("采样率不同 → 不同条件", !a.SameStreamShape(RenderStreamSettings.Create(20, 44100, 2)));
+            Check("与 null 比较 → 不同条件", !a.SameStreamShape(null));
+
+            // 真实分流的档位最低就是 5ms ("极限"档), 统一夹取不会改动任何现有档位的行为。
+            int[] profiles = { 60, 25, 20, 15, 10, 5 };
+            bool untouched = true;
+            for (int i = 0; i < profiles.Length; i++)
+                if (RenderStreamSettings.Create(profiles[i], 48000, 2).LatencyMs != profiles[i]) untouched = false;
+            Check("现有全部输出档位 (60/25/20/15/10/5ms) 不被夹取改动", untouched);
+
+            Check("描述串写明回调方式与声道数",
+                a.Describe().Contains("事件回调") && a.Describe().Contains("2ch") && a.Describe().Contains("20ms"));
+            Check("创建播放流拒绝空设备", Throws<ArgumentNullException>(delegate { a.CreatePlayer(null); }));
+        }
+
+        /// <summary>批206: 期望抛出指定异常类型的断言辅助。</summary>
+        static bool Throws<T>(Action act) where T : Exception
+        {
+            try { act(); }
+            catch (T) { return true; }
+            catch { return false; }
+            return false;
         }
 
         /// <summary>
