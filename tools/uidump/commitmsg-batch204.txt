@@ -1,0 +1,23 @@
+批204: 重绑订阅失败不再删除历史端点还原基线 (审查P1-6)
+
+端点还原基线记录"本次分流开始时的音量/静音"，只有还原被设备接受后才删除，
+还原失败必须保留等下次重试。但旧实现里 AdoptOrRecordBaseline 沿用旧基线之后，
+订阅失败仍然无条件 baselines.Remove(deviceId)：上一次还原失败留下的重试目标
+会被这次重绑一起删掉，那台设备的原始音量/静音从此再也还原不回去。
+主端点 (Rebind) 与输出端点 (BindSink) 都有这条路径。
+
+- 新增 EndpointBaselineLedger：纯内存的基线台账，只管"记/取/撤销/删除"，
+  AdoptOrRecord 返回 BaselineOrigin (NewlyRecorded / ExistingRetained / None)
+- ChannelBindingSet 改用台账：订阅失败只调用 DiscardIfNew，**只撤销本次新建**的
+  基线；沿用历史基线时改为记日志说明"历史还原基线已保留，下次停止时会重试"
+- 绑定已失效 (设备拔出/休眠/端点被拆) 时不再直接 return：若仍有基线，则把
+  角色、设备名、设备 ID、原音量、原静音和失败原因写进还原明细，基线照旧保留
+- 明细文案抽成 internal static InvalidRestoreDetail，便于自检与探针断言
+
+验证：临时 .NET 8 SDK 真实重建主程序与 uidump，均 0 警告/0 错误；
+selftest 48 项全过（新增基线台账 11 断言，含"沿用基线时订阅失败不删除"
+"还原成功后消费基线""全新绑定只撤销本次新建""失效明细带设备 ID 与原值"）；
+baseline204、delayfault203、startupfault202、defaultowner200、captureformat201
+专项探针全过；31 个窗口场景完成回归，失败断言与上一批逐行一致
+(adddlg/calib/cardshell/seamend/specprofile，已在 HEAD 干净源码复现)，非本批新增。
+真实端点的订阅失败与还原重试仍需实机验证，本批验证使用纯内存台账与源码接线断言。

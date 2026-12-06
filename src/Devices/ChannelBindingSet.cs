@@ -14,7 +14,7 @@ namespace StereoSplitter.Devices
     ///
     /// <para>键是 deviceId: 同一设备重复 BindSink 会复用同一个绑定对象, 不会重复订阅通知。</para>
     ///
-    /// <para>还原基线 (<see cref="baselines"/>) 独立于绑定对象存在: 记录的是"本次分流开始时该设备
+    /// <para>还原基线 (<see cref="ledger"/>) 独立于绑定对象存在: 记录的是"本次分流开始时该设备
     /// 的音量/静音", 只有**还原被设备接受**之后才删除。这样即使中途重绑、或者设备拒绝写入,
     /// 停止时用的仍是真正的原始值, 而不是我们自己写进去的值 (否则会把 20% 还原成 20%)。</para>
     /// </summary>
@@ -27,21 +27,17 @@ namespace StereoSplitter.Devices
             new Dictionary<string, EndpointVolumeBinding>(StringComparer.Ordinal);
         readonly List<string> sinkOrder = new List<string>();
 
-        // deviceId → 本次分流开始时的音量/静音 (还原目标)
-        sealed class Baseline
-        {
-            public float Volume;
-            public bool Mute;
-        }
-        readonly Dictionary<string, Baseline> baselines =
-            new Dictionary<string, Baseline>(StringComparer.Ordinal);
+        // deviceId → 本次分流开始时的音量/静音 (还原目标)。
+        // 批204: 账本抽成纯内存的 EndpointBaselineLedger —— 关键语义是"订阅失败只撤销本次新建的
+        // 基线, 沿用的历史基线必须保留", 旧实现无条件 Remove 会把上一次还原失败留下的重试目标删掉。
+        readonly EndpointBaselineLedger ledger = new EndpointBaselineLedger();
 
         // 最近一次解绑尝试里没被设备接受的端点明细 (角色 + 设备名 + 目标/实际),
         // 由 MainForm 的汇总警告写明"具体是哪一台" —— 只存数字的话用户无法定位设备。
         readonly List<string> pendingRestore = new List<string>();
 
         /// <summary>还有多少台设备的音量没有还原成功 (残留基线)。</summary>
-        public int PendingRestoreCount { get { return baselines.Count; } }
+        public int PendingRestoreCount { get { return ledger.Count; } }
 
         /// <summary>最近一次解绑时还原失败的端点明细 (按尝试顺序, 已含角色与设备名)。</summary>
         public IList<string> PendingRestoreDetails { get { return pendingRestore; } }
@@ -103,15 +99,18 @@ namespace StereoSplitter.Devices
                 return null;
             }
 
-            AdoptOrRecordBaseline(binding);
+            BaselineOrigin origin = AdoptOrRecordBaseline(binding);
             if (!binding.Subscribe(onNotify))
             {
                 // F-23: 通知订阅失败 → 绑定已 Failed, 绝不能加入 sinks 当作可用 (否则读写全静默无操作,
                 // 上层以为端点音量可用, 实际卡片音量/静音完全失效)。释放对象并清掉本次新建的基线。
+                // 批204: 只撤销**本次新建**的基线; 若是沿用上一次还原失败保留的旧基线, 必须留着,
+                // 否则那台设备的原始音量/静音就再也还原不回去了。
                 log("[警告] " + role + " 端点通知订阅失败: " + catalog.NameOf(deviceId) +
-                    " (该设备音量改走混音增益)");
+                    " (该设备音量改走混音增益)" +
+                    (origin == BaselineOrigin.ExistingRetained ? "；历史还原基线已保留, 下次停止时会重试" : ""));
                 binding.Dispose();
-                baselines.Remove(deviceId);
+                ledger.DiscardIfNew(deviceId, origin);
                 return null;
             }
             sinks[deviceId] = binding;
@@ -157,7 +156,7 @@ namespace StereoSplitter.Devices
         /// 再把它们 Dispose 掉、随后又逐个 <c>catalog.Open</c> 重新激活端点并重新订阅通知 —— 实际变化的
         /// 只有 1 台, 代价却是 O(N)。N 台输出设备时这一步能卡住 UI 线程几百毫秒。</para>
         ///
-        /// <para>留下的绑定保持**原对象**: 通知订阅不断、<see cref="baselines"/> 一个字节都不动,
+        /// <para>留下的绑定保持**原对象**: 通知订阅不断、<see cref="ledger"/> 一个字节都不动,
         /// 因此"停止时还原到分流开始前的音量"这一语义不受影响 (基线本来就只在该设备真正离开时
         /// 才由 <see cref="RestoreWithLog"/> 消费掉)。</para>
         /// </summary>
@@ -201,17 +200,17 @@ namespace StereoSplitter.Devices
 
         /// <summary>
         /// 首次绑定时记录"进入时原值"; 已记录过则沿用旧基线 (不取当前值, 否则会被我们写过的值污染)。
+        /// 返回本次基线的来源, 供订阅失败时决定"能不能撤销"。
         /// </summary>
-        void AdoptOrRecordBaseline(EndpointVolumeBinding binding)
+        BaselineOrigin AdoptOrRecordBaseline(EndpointVolumeBinding binding)
         {
-            if (binding == null || !binding.IsValid) return;
-            Baseline bl;
-            if (baselines.TryGetValue(binding.DeviceId, out bl))
-            {
-                binding.AdoptBaseline(bl.Volume, bl.Mute);
-                return;
-            }
-            baselines[binding.DeviceId] = new Baseline { Volume = binding.VolumeEntered, Mute = binding.MuteEntered };
+            if (binding == null || !binding.IsValid) return BaselineOrigin.None;
+            float volume;
+            bool mute;
+            BaselineOrigin origin = ledger.AdoptOrRecord(binding.DeviceId, binding.VolumeEntered,
+                binding.MuteEntered, out volume, out mute);
+            if (origin == BaselineOrigin.ExistingRetained) binding.AdoptBaseline(volume, mute);
+            return origin;
         }
 
         /// <summary>
@@ -221,7 +220,22 @@ namespace StereoSplitter.Devices
         /// </summary>
         void RestoreWithLog(EndpointVolumeBinding b)
         {
-            if (b == null || !b.IsValid) return;
+            if (b == null) return;
+
+            // 批204: 绑定已失效 (设备拔出/休眠/端点被拆) 时旧实现直接 return, 汇总里只剩一个数字,
+            // 用户既不知道是哪台设备, 也不知道原本要还原成多少。这里把设备 ID、原音量、原静音和
+            // 失败原因写进明细, 基线照旧保留等下次重试。
+            if (!b.IsValid)
+            {
+                float keepVol;
+                bool keepMute;
+                if (!ledger.TryGet(b.DeviceId, out keepVol, out keepMute)) return;
+                string detail = InvalidRestoreDetail(b.Role, b.DeviceName, b.DeviceId, keepVol, keepMute);
+                pendingRestore.Add(detail);
+                log("[还原] " + detail + "；端点绑定已失效，本次无法写入，基线已留存，" +
+                    "下次启动分流并再次停止时会重试");
+                return;
+            }
 
             int beforeVol = Pct(b.ReadVolume());
             bool beforeMute = b.ReadMuted();
@@ -251,7 +265,18 @@ namespace StereoSplitter.Devices
                 return;
             }
             log(line);
-            baselines.Remove(b.DeviceId);
+            ledger.Remove(b.DeviceId);
+        }
+
+        /// <summary>
+        /// 绑定失效但基线仍在时的还原明细 (批204)。必须带设备 ID 与原值, 否则用户无法定位,
+        /// 也没法判断"下次重试到底要还原成多少"。抽成静态方法便于自检/探针直接断言文案。
+        /// </summary>
+        internal static string InvalidRestoreDetail(string role, string deviceName, string deviceId,
+            float volume, bool mute)
+        {
+            return (role ?? "?") + "「" + (deviceName ?? "?") + "」(ID " + (deviceId ?? "?") + ") 原值 " +
+                Pct(volume) + "%" + (mute ? "（静音）" : "") + "，端点已失联无法写入";
         }
 
         static int Pct(float scalar)
@@ -292,13 +317,15 @@ namespace StereoSplitter.Devices
                 return null;
             }
 
-            AdoptOrRecordBaseline(binding);
+            BaselineOrigin origin = AdoptOrRecordBaseline(binding);
             if (!binding.Subscribe(onNotify))
             {
                 // F-23: 与主端点同理 —— 订阅失败不得返回可用绑定
-                log("[警告] " + role + " 端点通知订阅失败: " + catalog.NameOf(deviceId));
+                // 批204: 同样只撤销本次新建的基线, 沿用的历史基线必须保留。
+                log("[警告] " + role + " 端点通知订阅失败: " + catalog.NameOf(deviceId) +
+                    (origin == BaselineOrigin.ExistingRetained ? "；历史还原基线已保留, 下次停止时会重试" : ""));
                 binding.Dispose();
-                baselines.Remove(deviceId);
+                ledger.DiscardIfNew(deviceId, origin);
                 return null;
             }
             return binding;

@@ -85,6 +85,7 @@ namespace StereoSplitter
                 CaseCaptureFormat,
                 CaseStartupFaultRelay,
                 CaseDelayFaultRelay,
+                CaseEndpointBaselineLedger,
                 CaseCardGrid
             };
 
@@ -2455,6 +2456,68 @@ namespace StereoSplitter
             for (int i = 1; i < got.Count; i++) if (got[i] <= got[i - 1]) ordered = false;
             Check("恢复后没有重放或乱序 (记账没有漂移)", ordered && got[0] == 104);
             Check("恢复后连续失败计数归零", queued.ConsecutiveErrors == 0);
+        }
+
+        /// <summary>
+        /// 批204 (审查 P1-6): 重绑时订阅失败不得删掉历史还原基线。
+        /// 旧实现无条件 Remove: 上一次还原失败保留的基线会在重绑订阅失败时被一起删掉,
+        /// 那台设备的原始音量/静音从此再也还原不回去。这里用纯内存台账钉死语义。
+        /// </summary>
+        static void CaseEndpointBaselineLedger()
+        {
+            Begin("端点还原基线 (订阅失败只撤销本次新建 / 历史基线保留重试)");
+
+            var ledger = new EndpointBaselineLedger();
+            float vol;
+            bool mute;
+
+            // ① 首次绑定: 记录进入时原值
+            BaselineOrigin first = ledger.AdoptOrRecord("devA", 0.35f, false, out vol, out mute);
+            Check("首次绑定登记新基线并带回原值",
+                first == BaselineOrigin.NewlyRecorded && vol == 0.35f && !mute && ledger.Count == 1);
+
+            // ② 还原失败后重绑: 设备当前值已被我们写过 (20%), 必须沿用最初的 35%
+            BaselineOrigin again = ledger.AdoptOrRecord("devA", 0.20f, true, out vol, out mute);
+            Check("重绑沿用历史基线, 不被我们自己写过的值污染",
+                again == BaselineOrigin.ExistingRetained && vol == 0.35f && !mute);
+
+            // ③ 关键回归: 沿用基线时订阅失败 → 绝不能删
+            bool dropped = ledger.DiscardIfNew("devA", again);
+            Check("沿用历史基线时订阅失败不删除基线", !dropped && ledger.Count == 1);
+            Check("基线值仍是最初的原值 (下次停止可继续重试)",
+                ledger.TryGet("devA", out vol, out mute) && vol == 0.35f && !mute);
+
+            // ④ 第三次重试成功 → 按最初基线还原后才删除; 之后重新绑定算新基线
+            Check("还原成功后基线被消费", ledger.Remove("devA") && ledger.Count == 0);
+            BaselineOrigin fresh = ledger.AdoptOrRecord("devA", 0.60f, true, out vol, out mute);
+            Check("基线消费完后重新登记算新建", fresh == BaselineOrigin.NewlyRecorded && vol == 0.60f && mute);
+
+            // ⑤ 全新绑定订阅失败 → 只清理本次新建的那一条
+            Check("全新绑定订阅失败时撤销本次新建基线",
+                ledger.DiscardIfNew("devA", fresh) && ledger.Count == 0 && !ledger.TryGet("devA", out vol, out mute));
+
+            // ⑥ 主端点与输出端点互不影响, 且顺序稳定
+            ledger.AdoptOrRecord("master", 0.5f, false, out vol, out mute);
+            ledger.AdoptOrRecord("sink1", 0.4f, false, out vol, out mute);
+            ledger.AdoptOrRecord("sink2", 0.3f, true, out vol, out mute);
+            Check("主端点与各输出端点各自记账", ledger.Count == 3);
+            ledger.DiscardIfNew("sink1", BaselineOrigin.ExistingRetained);
+            Check("撤销一台不影响其它设备的基线", ledger.Count == 3);
+            Check("剩余基线按登记顺序返回",
+                ledger.DeviceIds.Count == 3 && ledger.DeviceIds[0] == "master" &&
+                ledger.DeviceIds[1] == "sink1" && ledger.DeviceIds[2] == "sink2");
+            Check("None 来源与未知设备不会误删任何基线",
+                !ledger.DiscardIfNew("master", BaselineOrigin.None) &&
+                !ledger.DiscardIfNew("不存在", BaselineOrigin.NewlyRecorded) && ledger.Count == 3);
+
+            // ⑦ 绑定失效时也要能定位设备: 明细必须带设备 ID 与原值
+            string detail = ChannelBindingSet.InvalidRestoreDetail("输出", "客厅音箱", "{0.0.0.00000000}.{abc}",
+                0.35f, true);
+            Check("失效绑定的还原明细写明设备 ID、原值与原因",
+                detail.Contains("客厅音箱") && detail.Contains("{0.0.0.00000000}.{abc}") &&
+                detail.Contains("35%") && detail.Contains("静音") && detail.Contains("无法写入"));
+            string unmuted = ChannelBindingSet.InvalidRestoreDetail("主", "麦克风", "id-1", 0.5f, false);
+            Check("未静音设备的明细不误标静音", unmuted.Contains("50%") && !unmuted.Contains("（静音）"));
         }
 
         static void CheckDecoded(CaptureFormat format, byte[] bytes, float[] expected, string name)

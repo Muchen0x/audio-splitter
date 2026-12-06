@@ -339,6 +339,68 @@ namespace StereoSplitter
                 Environment.Exit(all203 ? 0 : 1);
             }
 
+            // 批204: 重绑订阅失败不得删除历史还原基线 (审查 P1-6)。台账是纯内存的, 可以直接跑;
+            // ChannelBindingSet 的真实接线用源码断言固定, 防止以后又写回无条件 Remove。
+            if (args.Length >= 1 && args[0] == "baseline204")
+            {
+                bool all204 = true;
+                Action<string, bool> check204 = (name, ok) =>
+                {
+                    all204 &= ok;
+                    Console.Out.WriteLine("BASELINE204 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                var ledger204 = new EndpointBaselineLedger();
+                float vol204;
+                bool mute204;
+                BaselineOrigin first204 = ledger204.AdoptOrRecord("devA", 0.35f, false, out vol204, out mute204);
+                BaselineOrigin again204 = ledger204.AdoptOrRecord("devA", 0.20f, true, out vol204, out mute204);
+                check204("重绑沿用历史基线且不被写过的值污染",
+                    first204 == BaselineOrigin.NewlyRecorded &&
+                    again204 == BaselineOrigin.ExistingRetained && vol204 == 0.35f && !mute204);
+                check204("沿用基线时订阅失败不删除历史基线",
+                    !ledger204.DiscardIfNew("devA", again204) && ledger204.Count == 1 &&
+                    ledger204.TryGet("devA", out vol204, out mute204) && vol204 == 0.35f);
+                check204("还原成功后基线被消费且重新登记算新建",
+                    ledger204.Remove("devA") && ledger204.Count == 0 &&
+                    ledger204.AdoptOrRecord("devA", 0.6f, true, out vol204, out mute204) ==
+                    BaselineOrigin.NewlyRecorded);
+                check204("全新绑定订阅失败只撤销本次新建基线",
+                    ledger204.DiscardIfNew("devA", BaselineOrigin.NewlyRecorded) && ledger204.Count == 0);
+                string detail204 = ChannelBindingSet.InvalidRestoreDetail("输出", "客厅音箱",
+                    "{0.0.0.00000000}.{abc}", 0.35f, true);
+                check204("失效绑定明细写明设备 ID、原值与原因",
+                    detail204.Contains("客厅音箱") && detail204.Contains("{0.0.0.00000000}.{abc}") &&
+                    detail204.Contains("35%") && detail204.Contains("静音") && detail204.Contains("无法写入"));
+
+                string repo204 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string setSrc204 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo204,
+                    "src", "Devices", "ChannelBindingSet.cs"));
+                string ledgerSrc204 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo204,
+                    "src", "Devices", "EndpointBaselineLedger.cs"));
+
+                int discardCalls204 = 0;
+                for (int i = setSrc204.IndexOf("ledger.DiscardIfNew(deviceId, origin);", StringComparison.Ordinal);
+                    i >= 0;
+                    i = setSrc204.IndexOf("ledger.DiscardIfNew(deviceId, origin);", i + 1, StringComparison.Ordinal))
+                    discardCalls204++;
+                check204("主端点与输出端点订阅失败都只撤销本次新建基线",
+                    discardCalls204 == 2 && !setSrc204.Contains("baselines.Remove(") &&
+                    setSrc204.Contains("BaselineOrigin origin = AdoptOrRecordBaseline(binding);") &&
+                    setSrc204.Contains("EndpointBaselineLedger ledger"));
+                check204("绑定失效时保留基线并写明细",
+                    setSrc204.Contains("if (!b.IsValid)") &&
+                    setSrc204.Contains("internal static string InvalidRestoreDetail(") &&
+                    setSrc204.Contains("ledger.TryGet(b.DeviceId, out keepVol, out keepMute)") &&
+                    setSrc204.Contains("ledger.Remove(b.DeviceId)"));
+                check204("台账语义独立可测",
+                    ledgerSrc204.Contains("public bool DiscardIfNew(string deviceId, BaselineOrigin origin)") &&
+                    ledgerSrc204.Contains("if (origin != BaselineOrigin.NewlyRecorded) return false;"));
+
+                Console.Out.WriteLine("BASELINE204 TOTAL verdict=" + (all204 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all204 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。
