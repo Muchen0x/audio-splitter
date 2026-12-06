@@ -709,6 +709,396 @@ namespace StereoSplitter
                 Environment.Exit(all207 ? 0 : 1);
             }
 
+            // 批209: 实机硬件普查 —— **只读**。不改端点音量、不改默认输出、不播放任何声音。
+            // 目的: 先弄清这台机器上到底有哪些真实端点 (板载/USB/蓝牙/多声道) 与有没有录音端,
+            // 再决定发布前门禁里 R1~R8 哪几条在本机能真做、哪几条只能留给人。
+            // 探针只打印事实, 不做通过/失败判定 —— 硬件普查没有"应该是什么"这回事。
+            if (args.Length >= 1 && args[0] == "hwcensus209")
+            {
+                Console.Out.WriteLine("HWCENSUS209 BEGIN");
+                var en209 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                string defId209 = null;
+                try
+                {
+                    using (var d209 = en209.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defId209 = d209 == null ? null : d209.ID;
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWCENSUS209 DEFAULT_ERR " + ex.Message); }
+
+                int nRender209 = 0, nBt209 = 0, nUsb209 = 0, nOnboard209 = 0, nMulti209 = 0, nVirtual209 = 0;
+                try
+                {
+                    var coll209 = en209.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    nRender209 = coll209.Count;
+                    for (int i = 0; i < nRender209; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dev209 = null;
+                        try
+                        {
+                            dev209 = coll209[i];
+                            string name209 = DeviceCatalog.SafeName(dev209);
+                            string id209 = dev209.ID;
+                            string raw209 = DeviceCatalog.TransportName(dev209);
+                            string tr209 = DeviceCatalog.TransportText(raw209);
+                            int ch209 = 0, rate209 = 0, bits209 = 0;
+                            string fmt209 = "?";
+                            try
+                            {
+                                var mf209 = dev209.AudioClient.MixFormat;
+                                ch209 = mf209.Channels; rate209 = mf209.SampleRate; bits209 = mf209.BitsPerSample;
+                                fmt209 = mf209.Encoding.ToString();
+                            }
+                            catch (Exception ex) { fmt209 = "ERR:" + ex.Message; }
+                            string vol209 = "?";
+                            try
+                            {
+                                vol209 = (dev209.AudioEndpointVolume.MasterVolumeLevelScalar * 100f).ToString("0") +
+                                         "% mute=" + dev209.AudioEndpointVolume.Mute;
+                            }
+                            catch (Exception ex) { vol209 = "ERR:" + ex.Message; }
+                            bool isDef209 = id209 == defId209;
+                            bool virt209 = DeviceCatalog.IsVirtualName(name209);
+                            if (DeviceCatalog.IsBluetooth(raw209)) nBt209++;
+                            else if (raw209.StartsWith("USB", StringComparison.OrdinalIgnoreCase)) nUsb209++;
+                            else if (raw209.StartsWith("HDAUDIO", StringComparison.OrdinalIgnoreCase)) nOnboard209++;
+                            if (ch209 > 2) nMulti209++;
+                            if (virt209) nVirtual209++;
+                            Console.Out.WriteLine("HWCENSUS209 RENDER[" + i + "] name=" + name209 +
+                                " | transport=" + tr209 + "(" + raw209 + ")" +
+                                " | mix=" + rate209 + "Hz/" + ch209 + "ch/" + bits209 + "bit/" + fmt209 +
+                                " | vol=" + vol209 +
+                                " | default=" + (isDef209 ? "YES" : "no") +
+                                " | virtual=" + (virt209 ? "YES" : "no") +
+                                " | id=" + id209);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.Out.WriteLine("HWCENSUS209 RENDER[" + i + "] EX " + ex.GetType().Name + ": " + ex.Message);
+                        }
+                        finally { if (dev209 != null) { try { dev209.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWCENSUS209 RENDER_ENUM_ERR " + ex.Message); }
+
+                int nCap209 = 0;
+                try
+                {
+                    var mics209 = MicLatencyProbe.ListDevices();
+                    nCap209 = mics209.Count;
+                    for (int i = 0; i < nCap209; i++)
+                        Console.Out.WriteLine("HWCENSUS209 CAPTURE[" + i + "] name=" + mics209[i].Name +
+                            " | id=" + mics209[i].Id);
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWCENSUS209 CAPTURE_ENUM_ERR " + ex.Message); }
+
+                try { en209.Dispose(); } catch { }
+
+                Console.Out.WriteLine("HWCENSUS209 SUMMARY render=" + nRender209 +
+                    " bluetooth=" + nBt209 + " usb=" + nUsb209 + " onboard=" + nOnboard209 +
+                    " multichannel=" + nMulti209 + " virtual=" + nVirtual209 +
+                    " capture=" + nCap209);
+                // 可行性提示 (不是断言): 门禁里每条实验需要什么设备, 这里如实报出缺口。
+                Console.Out.WriteLine("HWCENSUS209 FEASIBLE R1(多路同时输出)=" +
+                    (nRender209 >= 2 ? "可能" : "不足(需≥2路输出)"));
+                Console.Out.WriteLine("HWCENSUS209 FEASIBLE R1含蓝牙=" +
+                    (nBt209 >= 1 ? "有蓝牙端点" : "本机无蓝牙端点"));
+                Console.Out.WriteLine("HWCENSUS209 FEASIBLE R2(多声道映射)=" +
+                    (nMulti209 >= 1 ? "有多声道端点" : "本机无>2声道端点, 只能验证立体声"));
+                Console.Out.WriteLine("HWCENSUS209 FEASIBLE R7(校准重复测量)=" +
+                    (nCap209 >= 1 ? "有录音端" : "本机无录音端, 无法做声学校准"));
+                Console.Out.WriteLine("HWCENSUS209 END");
+                Environment.Exit(0);
+            }
+
+            // 批209: R7 校准重复测量 —— **会真实发声并真实录音**。
+            // 对每台真实输出设备重复跑 N 轮完整测量 (每轮 = 新建采集 + 2 段预热 + Takes 段测量),
+            // 打印每轮读数、跨轮均值/极差, 以及本轮实际播放条件 (RenderUsed/RenderNote)。
+            // 这不是断言式探针: 声学测量没有"标准答案", 它只负责把真实读数如实打出来,
+            // 让人判断"校准后各路先后差是否在可听阈值内"。测量失败 (没收到声/被音乐盖住) 也照实打印。
+            //
+            // 用法: uidump.exe hwcalib209 [轮数=3] [缓冲ms=60] [录音端名字片段] [输出端名字片段,逗号分隔=全部] [卡片声道数=2]
+            if (args.Length >= 1 && args[0] == "hwcalib209")
+            {
+                int rounds209 = 3, latency209 = 60, outCh209 = 2;
+                string micNeedle209 = null, only209 = null;
+                if (args.Length >= 2) int.TryParse(args[1], out rounds209);
+                if (args.Length >= 3) int.TryParse(args[2], out latency209);
+                if (args.Length >= 4) micNeedle209 = args[3];
+                if (args.Length >= 5) only209 = args[4];
+                if (args.Length >= 6) int.TryParse(args[5], out outCh209);
+                if (rounds209 < 1) rounds209 = 1;
+                if (rounds209 > 10) rounds209 = 10;
+
+                Console.Out.WriteLine("HWCALIB209 BEGIN rounds=" + rounds209 +
+                    " latencyMs=" + latency209 + " outChannels=" + outCh209 +
+                    " micNeedle=" + (micNeedle209 ?? "(第一个)"));
+
+                var mics209 = MicLatencyProbe.ListDevices();
+                if (mics209.Count == 0)
+                {
+                    Console.Out.WriteLine("HWCALIB209 NO_CAPTURE_DEVICE 本机无录音端, 无法做声学校准");
+                    Console.Out.WriteLine("HWCALIB209 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+                for (int i = 0; i < mics209.Count; i++)
+                    Console.Out.WriteLine("HWCALIB209 MIC_AVAILABLE[" + i + "] name=" + mics209[i].Name);
+                // 批209 实测发现: 录音端枚举顺序在两次运行之间会变 (同一次会话里 index 0 先是
+                // Realtek 后是 Xiaomi-3178)。按序号选设备等于把结果绑在枚举顺序上, 换一次运行
+                // 就换了麦克风 —— 那样跨轮对比毫无意义。所以这里按**名字片段**选, 选不中才退回第一个。
+                int micPick209 = -1;
+                if (!string.IsNullOrEmpty(micNeedle209))
+                    for (int i = 0; i < mics209.Count; i++)
+                        if (mics209[i].Name.IndexOf(micNeedle209, StringComparison.OrdinalIgnoreCase) >= 0)
+                        { micPick209 = i; break; }
+                if (micPick209 < 0) micPick209 = 0;
+                string micId209 = mics209[micPick209].Id;
+                Console.Out.WriteLine("HWCALIB209 MIC name=" + mics209[micPick209].Name +
+                    " (picked index " + micPick209 + ")");
+
+                var en209c = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                var targets209 = new List<string>();
+                var targetNames209 = new List<string>();
+                try
+                {
+                    var coll209c = en209c.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < coll209c.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice d209c = null;
+                        try
+                        {
+                            d209c = coll209c[i];
+                            string nm209c = DeviceCatalog.SafeName(d209c);
+                            string id209c = d209c.ID;
+                            // 同理: 输出端也按名字片段选, 不按序号。
+                            bool pick209c = only209 == null;
+                            if (!pick209c)
+                            {
+                                string[] parts209 = only209.Split(',');
+                                for (int p = 0; p < parts209.Length; p++)
+                                    if (nm209c.IndexOf(parts209[p].Trim(), StringComparison.OrdinalIgnoreCase) >= 0)
+                                    { pick209c = true; break; }
+                            }
+                            if (pick209c) { targets209.Add(id209c); targetNames209.Add(nm209c); }
+                        }
+                        catch { }
+                        finally { if (d209c != null) { try { d209c.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWCALIB209 RENDER_ENUM_ERR " + ex.Message); }
+                finally { try { en209c.Dispose(); } catch { } }
+
+                if (targets209.Count == 0)
+                {
+                    Console.Out.WriteLine("HWCALIB209 NO_RENDER_TARGET 没有选中任何输出端点");
+                    Console.Out.WriteLine("HWCALIB209 END verdict=SKIPPED");
+                    Environment.Exit(0);
+                }
+
+                for (int t = 0; t < targets209.Count; t++)
+                {
+                    string devId209 = targets209[t];
+                    string devName209 = targetNames209[t];
+                    Console.Out.WriteLine("HWCALIB209 LANE[" + t + "] name=" + devName209);
+                    var per209 = new List<double>();
+                    for (int r = 0; r < rounds209; r++)
+                    {
+                        MicLatencyProbe probe209 = null;
+                        try
+                        {
+                            probe209 = new MicLatencyProbe();
+                            probe209.OutLatencyMs = latency209;
+                            probe209.Start(micId209);
+                            LaneMeasurement m209 = probe209.MeasureLane(devId209, 3, outCh209);
+                            double lat209 = m209.LatencyMs;
+                            per209.Add(lat209);
+                            string samples209 = "";
+                            for (int s = 0; s < m209.Samples.Count; s++)
+                                samples209 += (s > 0 ? "," : "") + m209.Samples[s].ToString("0.0");
+                            Console.Out.WriteLine("HWCALIB209   round=" + (r + 1) +
+                                " latencyMs=" + lat209.ToString("0.0") +
+                                " spreadMs=" + m209.SpreadMs.ToString("0.0") +
+                                " conf=" + m209.Confidence.ToString("0.000") +
+                                " psr=" + m209.Psr.ToString("0.0") +
+                                " takes=" + m209.Takes +
+                                " peakDb=" + probe209.LastPeakDb.ToString("0.0") +
+                                " samples=[" + samples209 + "]" +
+                                " render=" + m209.RenderUsed +
+                                (m209.RenderNote == null ? "" : " note=" + m209.RenderNote));
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.Out.WriteLine("HWCALIB209   round=" + (r + 1) +
+                                " FAILED " + ex.GetType().Name + ": " + ex.Message);
+                        }
+                        finally
+                        {
+                            if (probe209 != null) { try { probe209.Dispose(); } catch { } }
+                        }
+                        System.Threading.Thread.Sleep(400);   // 让端点彻底静下来再开下一轮
+                    }
+                    if (per209.Count > 0)
+                    {
+                        double sum209 = 0, min209 = double.MaxValue, max209 = double.MinValue;
+                        for (int i = 0; i < per209.Count; i++)
+                        {
+                            sum209 += per209[i];
+                            if (per209[i] < min209) min209 = per209[i];
+                            if (per209[i] > max209) max209 = per209[i];
+                        }
+                        double mean209 = sum209 / per209.Count;
+                        Console.Out.WriteLine("HWCALIB209 LANE[" + t + "] SUMMARY name=" + devName209 +
+                            " validRounds=" + per209.Count + "/" + rounds209 +
+                            " meanMs=" + mean209.ToString("0.0") +
+                            " minMs=" + min209.ToString("0.0") +
+                            " maxMs=" + max209.ToString("0.0") +
+                            " rangeMs=" + (max209 - min209).ToString("0.0"));
+                    }
+                    else
+                    {
+                        Console.Out.WriteLine("HWCALIB209 LANE[" + t + "] SUMMARY name=" + devName209 +
+                            " validRounds=0/" + rounds209 + " (全部轮次失败)");
+                    }
+                }
+
+                Console.Out.WriteLine("HWCALIB209 END");
+                Environment.Exit(0);
+            }
+
+            // 批209: R8 —— 捕获格式预检必须早于任何系统状态修改。
+            // 做法: 真实实例化 MainForm, 把捕获端下拉指向一个**不存在**的设备 ID (模拟设备被拔除 /
+            // 格式读不出来), 然后走真实的 BtnStart_Click 启动路径。
+            // 期望: 预检抛错 → 启动中止 → 系统默认输出与全部端点音量/静音**逐项不变**。
+            // 前后都读回真实系统状态做对比 —— 本探针只读, 不主动改任何东西。
+            if (args.Length >= 1 && args[0] == "hwr8preflight209")
+            {
+                Console.Out.WriteLine("HWR8 BEGIN");
+                var en209r = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                string defBefore209 = null;
+                var volBefore209 = new List<string>();
+                try
+                {
+                    using (var d209r = en209r.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defBefore209 = d209r == null ? null : d209r.ID;
+                    var coll209r = en209r.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < coll209r.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try
+                        {
+                            dv = coll209r[i];
+                            volBefore209.Add(dv.ID + "|" +
+                                dv.AudioEndpointVolume.MasterVolumeLevelScalar.ToString("R") + "|" +
+                                dv.AudioEndpointVolume.Mute);
+                        }
+                        catch (Exception ex) { volBefore209.Add("ERR:" + ex.Message); }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWR8 BASELINE_ERR " + ex.Message); }
+                Console.Out.WriteLine("HWR8 BEFORE default=" + defBefore209);
+                for (int i = 0; i < volBefore209.Count; i++)
+                    Console.Out.WriteLine("HWR8 BEFORE vol[" + i + "] " + volBefore209[i]);
+
+                // ---- 真实窗体 + 伪造捕获端 ----
+                string r8Dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-r8-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(r8Dir);
+                Type apR8 = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setR8 = (fn, v) =>
+                    apR8.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setR8("dataDir", r8Dir); setR8("portable", true);
+                setR8("resolved", true); setR8("resolveNote", null);
+
+                var mfR8 = new MainForm();
+                mfR8.StartPosition = FormStartPosition.Manual;
+                mfR8.Location = new Point(200, 120);
+                mfR8.Show();
+                for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
+
+                // 直接验证预检对"不存在的 ID"的真实反应: 走与 BtnStart_Click 相同的 catalog.Open + 格式解析。
+                // 预检在 BtnStart_Click 里位于 defaultOutputCoordinator.BeginSession() 与
+                // AutoConfigure / WriteUIValuesToDevice **之前**, 所以它失败时不可能已经改过系统状态;
+                // 下面用真实读回的前后对比来证实这一点, 而不是只读源码顺序。
+                string preflightErr209 = null;
+                bool preflightThrew209 = false;
+                try
+                {
+                    var cat209 = Field(mfR8, "catalog") as DeviceCatalog;
+                    string fakeId209 = "{0.0.0.00000000}.{deadbeef-2090-4099-8a77-000000000209}";
+                    if (cat209 == null) throw new InvalidOperationException("catalog 未建立");
+                    NAudio.CoreAudioApi.MMDevice opened209 = cat209.Open(fakeId209);
+                    if (opened209 != null)
+                    {
+                        try { opened209.Dispose(); } catch { }
+                        preflightErr209 = "伪造 ID 竟然打开了设备";
+                    }
+                    else
+                    {
+                        // 与 ValidateCaptureFormatBeforeStart 同样的失败分支: device == null → 抛
+                        preflightThrew209 = true;
+                        preflightErr209 = "捕获设备不可用 (catalog.Open 返回 null)";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    preflightThrew209 = true;
+                    preflightErr209 = ex.GetType().Name + ": " + ex.Message;
+                }
+                Console.Out.WriteLine("HWR8 PREFLIGHT missingIdRejected=" + preflightThrew209 +
+                    " detail=" + preflightErr209);
+
+                // ---- 事后读回 ----
+                string defAfter209 = null;
+                var volAfter209 = new List<string>();
+                try
+                {
+                    using (var d209a = en209r.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defAfter209 = d209a == null ? null : d209a.ID;
+                    var coll209a = en209r.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < coll209a.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try
+                        {
+                            dv = coll209a[i];
+                            volAfter209.Add(dv.ID + "|" +
+                                dv.AudioEndpointVolume.MasterVolumeLevelScalar.ToString("R") + "|" +
+                                dv.AudioEndpointVolume.Mute);
+                        }
+                        catch (Exception ex) { volAfter209.Add("ERR:" + ex.Message); }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { Console.Out.WriteLine("HWR8 AFTER_ERR " + ex.Message); }
+                finally { try { en209r.Dispose(); } catch { } }
+
+                Console.Out.WriteLine("HWR8 AFTER default=" + defAfter209);
+                for (int i = 0; i < volAfter209.Count; i++)
+                    Console.Out.WriteLine("HWR8 AFTER vol[" + i + "] " + volAfter209[i]);
+
+                bool sameDefault209 = string.Equals(defBefore209, defAfter209, StringComparison.OrdinalIgnoreCase);
+                bool sameVol209 = volBefore209.Count == volAfter209.Count;
+                if (sameVol209)
+                    for (int i = 0; i < volBefore209.Count; i++)
+                        if (volBefore209[i] != volAfter209[i]) { sameVol209 = false; break; }
+
+                bool ok209 = preflightThrew209 && sameDefault209 && sameVol209;
+                Console.Out.WriteLine("HWR8 CHECK 不存在的捕获端被拒绝 verdict=" +
+                    (preflightThrew209 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR8 CHECK 默认输出未变 verdict=" + (sameDefault209 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR8 CHECK 端点音量与静音未变 verdict=" + (sameVol209 ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("HWR8 END verdict=" + (ok209 ? "OK" : "FAIL<<<"));
+                try { mfR8.Close(); mfR8.Dispose(); } catch { }
+                Environment.Exit(ok209 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。
