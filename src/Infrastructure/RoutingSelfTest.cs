@@ -86,6 +86,7 @@ namespace StereoSplitter
                 CaseStartupFaultRelay,
                 CaseDelayFaultRelay,
                 CaseEndpointBaselineLedger,
+                CaseHotUpdateAtomicity,
                 CaseCardGrid
             };
 
@@ -2518,6 +2519,223 @@ namespace StereoSplitter
                 detail.Contains("35%") && detail.Contains("静音") && detail.Contains("无法写入"));
             string unmuted = ChannelBindingSet.InvalidRestoreDetail("主", "麦克风", "id-1", 0.5f, false);
             Check("未静音设备的明细不误标静音", unmuted.Contains("50%") && !unmuted.Contains("（静音）"));
+        }
+
+        /// <summary>
+        /// 批205 (审查 P1-7): 热更新与重建的竞态, 以及延迟热更新的两阶段提交。
+        /// <para>旧实现两处真实缺陷: <c>if (Provider != null) Provider.Gain = g;</c> 判空与赋值之间
+        /// 可能被重建线程置 null (空引用窗口), 且更新可能落进已被拆掉的旧代;
+        /// <c>ApplyDelays</c> 边校验边提交, 第 2 路失败时第 1 路已是新值, 留下半套延迟。
+        /// 这里用纯内存件钉死语义: 槽位把"换新代 / 拆掉 / 热更新"收进同一临界区, 提交时重灌
+        /// 最新记录值; 延迟批处理先全量预校验再提交, 失败回滚。</para>
+        /// </summary>
+        static void CaseHotUpdateAtomicity()
+        {
+            Begin("热更新竞态与延迟两阶段提交 (无空引用窗口 / 失败回滚 / 不留半套新值)");
+
+            // ---------- ① 槽位基本语义 ----------
+            var slot = new HotUpdateSlot<Target>();
+            var first = new Target();
+            Check("空槽热更新不抛异常并如实报告无对象",
+                slot.Apply(delegate(Target t) { t.Gain = 1f; }) == HotUpdateResult.NoTarget &&
+                slot.Current == null);
+
+            slot.Publish(first);
+            Check("提交新代后热更新落到当前代", slot.Current == first && slot.Generation == 1);
+            Check("热更新确实写进了当前代对象",
+                slot.Apply(delegate(Target t) { t.Gain = 0.5f; }) == HotUpdateResult.Applied &&
+                first.Gain == 0.5f);
+
+            // ---------- ② 关键回归: 拆掉之后的热更新既不崩也不写旧代 ----------
+            slot.Clear();
+            bool threw = false;
+            HotUpdateResult afterClear = HotUpdateResult.Applied;
+            try { afterClear = slot.Apply(delegate(Target t) { t.Gain = 0.9f; }); }
+            catch { threw = true; }
+            Check("管线拆掉后的热更新不抛异常 (旧实现判空后被置 null 会 NRE)",
+                !threw && afterClear == HotUpdateResult.NoTarget);
+            Check("拆掉后的热更新不会写进已废弃的旧代对象", first.Gain == 0.5f);
+
+            // ---------- ③ 换代后旧代不再被写, 新代拿到最新记录值 ----------
+            float recorded = 0.25f;
+            var second = new Target();
+            slot.Publish(second, delegate(Target t) { t.Gain = recorded; t.Master = 2f; });
+            Check("提交新代时在同一临界区重灌最新记录值", second.Gain == 0.25f && second.Master == 2f);
+            slot.RecordAndApply(delegate { recorded = 0.75f; },
+                delegate(Target t) { t.Gain = recorded; });
+            Check("记录与生效在同一临界区: 新值落到当前代", second.Gain == 0.75f && first.Gain == 0.5f);
+
+            // 换代发生在 apply 内部 (重入同一把锁) → 必须如实报告 Stale, 不能当成功
+            var third = new Target();
+            HotUpdateResult stale = slot.Apply(delegate(Target t)
+            {
+                slot.Publish(third);
+                t.Gain = 0.1f;
+            });
+            Check("应用过程中换代时如实报告 Stale (不把旧代写入当成功)",
+                stale == HotUpdateResult.Stale && third.Gain == 0f);
+
+            // ---------- ④ 并发: 高频热更新 + 反复重建/拆装, 不崩、不丢记录 ----------
+            var hot = new HotUpdateSlot<Target>();
+            hot.Publish(new Target());
+            int errors = 0, applied = 0;
+            var stop = new ManualResetEventSlim(false);
+            var updater = new Thread((ThreadStart)delegate
+            {
+                for (int i = 0; i < 20000 && !stop.IsSet; i++)
+                {
+                    try
+                    {
+                        float g = (i % 100) / 100f;
+                        var r = hot.RecordAndApply(delegate { recorded = g; },
+                            delegate(Target t) { t.Gain = g; });
+                        if (r == HotUpdateResult.Applied) Interlocked.Increment(ref applied);
+                    }
+                    catch { Interlocked.Increment(ref errors); }
+                }
+            });
+            var rebuilder = new Thread((ThreadStart)delegate
+            {
+                for (int i = 0; i < 20000 && !stop.IsSet; i++)
+                {
+                    try
+                    {
+                        if (i % 3 == 0) hot.Clear();
+                        else hot.Publish(new Target(), delegate(Target t) { t.Gain = recorded; });
+                    }
+                    catch { Interlocked.Increment(ref errors); }
+                }
+            });
+            updater.IsBackground = true; rebuilder.IsBackground = true;
+            updater.Start(); rebuilder.Start();
+            bool joined = updater.Join(20000) & rebuilder.Join(20000);
+            stop.Set();
+            Check("热更新与重建并发时全部线程按时退出", joined);
+            Check("并发热更新 + 反复重建没有任何异常 (没有空引用窗口)", errors == 0);
+            Check("并发期间确有热更新落到当前代 (不是全部被重建吞掉)", applied > 0);
+            var finalGen = new Target();
+            hot.Publish(finalGen, delegate(Target t) { t.Gain = recorded; });
+            Check("并发结束后提交的新代拿到最后一次记录值 (期间的热更新没有丢)",
+                finalGen.Gain == recorded);
+
+            // ---------- ⑤ 延迟两阶段: 预校验不过 → 一路都不改 ----------
+            var committed = new List<string>();
+            var routes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 0, committed, null, true),
+                NewRoute("B", 0, committed, null, false),     // 预校验不过
+            };
+            var wanted = new Dictionary<string, int> { { "A", 120 }, { "B", 240 } };
+            var rejected = DelayBatch.Apply(routes, wanted, null);
+            Check("某路当前不可改 → 整体拒绝且一路都没提交",
+                !rejected.Ok && rejected.Outcome == DelayBatchOutcome.RejectedUnavailable &&
+                committed.Count == 0);
+
+            var missing = DelayBatch.Apply(
+                new List<DelayBatch.Route> { NewRoute("A", 0, committed, null, true) },
+                new Dictionary<string, int> { { "Z", 100 } }, null);
+            Check("新模型里缺某一路 → 整体拒绝且一路都没提交",
+                !missing.Ok && missing.Outcome == DelayBatchOutcome.RejectedMissingRoute &&
+                committed.Count == 0);
+
+            // ---------- ⑥ 全部通过 → 逐路提交, 未变化的路不碰 ----------
+            committed.Clear();
+            var okRoutes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 0, committed, null, true),
+                NewRoute("B", 240, committed, null, true),
+            };
+            var okWanted = new Dictionary<string, int> { { "A", 120 }, { "B", 240 } };
+            var appliedRes = DelayBatch.Apply(okRoutes, okWanted, null);
+            Check("全部预校验通过后提交成功并带回各路目标值",
+                appliedRes.Ok && appliedRes.Targets.Length == 2 &&
+                appliedRes.Targets[0] == 120 && appliedRes.Targets[1] == 240);
+            Check("只有真正变化的路被提交 (未变化的路不碰)",
+                committed.Count == 1 && committed[0] == "A=120");
+
+            // ---------- ⑦ 关键回归: 提交中途失败 → 已改的路回滚到旧值 ----------
+            committed.Clear();
+            var failRoutes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 10, committed, null, true),
+                NewRoute("B", 20, committed, null, true),
+                NewRoute("C", 30, committed, null, true),
+            };
+            failRoutes[2].Commit = delegate(int ms)
+            {
+                committed.Add("C=" + ms);
+                return false;                                // 第 3 路提交失败
+            };
+            var rolled = DelayBatch.Apply(failRoutes,
+                new Dictionary<string, int> { { "A", 100 }, { "B", 200 }, { "C", 300 } }, null);
+            Check("提交中途失败时如实报告已回滚 (不假装成功)",
+                !rolled.Ok && rolled.Outcome == DelayBatchOutcome.RolledBack);
+            Check("已改的路按旧值回滚 (整套延迟回到调用前)",
+                committed.Contains("A=100") && committed.Contains("B=200") &&
+                committed.Contains("A=10") && committed.Contains("B=20") &&
+                failRoutes[0].CurrentMs == 10 && failRoutes[1].CurrentMs == 20);
+
+            // ---------- ⑧ 回滚也失败 → 必须上报混合状态 ----------
+            committed.Clear();
+            var badRoutes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 10, committed, null, true),
+                NewRoute("B", 20, committed, null, true),
+            };
+            badRoutes[0].Rollback = delegate(int ms) { return false; };   // 回滚失败
+            badRoutes[1].Commit = delegate(int ms) { committed.Add("B=" + ms); return false; };
+            var mixed = DelayBatch.Apply(badRoutes,
+                new Dictionary<string, int> { { "A", 100 }, { "B", 200 } }, null);
+            Check("回滚未完全成功时上报混合状态 (调用方必须整链路重建)",
+                !mixed.Ok && mixed.Outcome == DelayBatchOutcome.RollbackFailed);
+
+            // ---------- ⑨ 范围夹取 + 提交抛异常也按失败处理 ----------
+            committed.Clear();
+            var clampRoutes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 10, committed, null, true),
+                NewRoute("B", 0, committed, null, true),
+            };
+            var clamped = DelayBatch.Apply(clampRoutes,
+                new Dictionary<string, int> { { "A", -50 }, { "B", 5000 } }, null);
+            Check("越界目标夹到合法范围后再提交",
+                clamped.Ok && clamped.Targets[0] == DelayBatch.MinMs &&
+                clamped.Targets[1] == DelayBatch.MaxMs &&
+                committed.Contains("A=0") && committed.Contains("B=2000"));
+
+            committed.Clear();
+            var throwRoutes = new List<DelayBatch.Route>
+            {
+                NewRoute("A", 10, committed, null, true),
+                NewRoute("B", 20, committed, null, true),
+            };
+            throwRoutes[1].Commit = delegate(int ms) { throw new InvalidOperationException("端点已失联"); };
+            var threwRes = DelayBatch.Apply(throwRoutes,
+                new Dictionary<string, int> { { "A", 100 }, { "B", 200 } }, null);
+            Check("提交抛异常按失败处理并回滚已改的路",
+                !threwRes.Ok && threwRes.Outcome == DelayBatchOutcome.RolledBack &&
+                committed.Contains("A=10"));
+        }
+
+        /// <summary>自检用的"当前代对象"替身 (真实链路里是 DriftCorrectingProvider)。</summary>
+        sealed class Target
+        {
+            public float Gain;
+            public float Master;
+        }
+
+        /// <summary>造一条延迟路: 记录每次提交/回滚, CurrentMs 跟随最后一次成功的写入。</summary>
+        static DelayBatch.Route NewRoute(string key, int currentMs, List<string> log, Func<int, bool> validate, bool available)
+        {
+            var route = new DelayBatch.Route { Key = key, CurrentMs = currentMs };
+            route.Validate = delegate(int ms) { return validate == null ? available : validate(ms); };
+            route.Commit = delegate(int ms)
+            {
+                log.Add(key + "=" + ms);
+                route.CurrentMs = ms;
+                return true;
+            };
+            return route;
         }
 
         static void CheckDecoded(CaptureFormat format, byte[] bytes, float[] expected, string name)

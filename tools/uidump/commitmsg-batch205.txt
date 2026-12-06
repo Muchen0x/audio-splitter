@@ -1,0 +1,44 @@
+批205: 消除热更新空引用窗口并把延迟热更新改为两阶段提交 (审查P1-7)
+
+热更新与重建之间有两处真实竞态：
+
+1) SinkRuntime.SetGain / SetMaster / SetDriftMode 都是
+   `if (Provider != null) Provider.X = ...`：判空与赋值之间，重建线程可能已经
+   TeardownPipeline() 把 Provider 置 null —— 条件为真、下一行就 NullReferenceException，
+   异常顺着 UI 线程的音量滑块事件冒出去；就算没崩，写进去的也可能是已被拆掉的
+   旧代 provider，用户改了音量却"没反应"。
+   另外重建在锁外读 gainNow/masterNow/drift 装配新管线，若期间插进一次热更新，
+   新 provider 会带着旧值上线，那次热更新等于丢了。
+
+2) AudioEngine.ApplyDelays 边校验边提交：第 2 路 SetDelayMs 失败时第 1 路已经是新值，
+   返回 false 却留下半套新延迟 —— 界面上"没生效"，实际有一路变了；运行规格
+   specs[i].DelayMs 也只同步了前半段，之后 SetRouting 的"延迟不可热换"校验与
+   看门狗读到的都是互相矛盾的值。
+
+- 新增 HotUpdateSlot<T>：把"换新代 (Publish) / 拆掉 (Clear) / 热更新 (Apply)"
+  收口到同一把锁。热更新在锁内取当前代对象再改，不存在取到 null 之后才判空的窗口；
+  RecordAndApply 把"记录新值"与"写入当前代"放进同一临界区；Publish(next, prime)
+  在提交瞬间用最新记录值重灌新对象，堵住"装配期间热更新丢失"的窗口；
+  代次自增，应用过程中换代会如实返回 Stale 而不是当成成功。
+- SinkRuntime 改用槽位：Provider 变成只读属性，CommitPipeline 走
+  providerSlot.Publish(p.Provider, PrimeProvider)，TeardownPipeline 走 Clear()；
+  SetGain / SetMaster / SetDriftMode 全部经 RecordAndApply。
+- 新增 DelayBatch：延迟热更新两阶段 —— 先对所有路预校验 (新模型里找得到、目标值
+  合法、该路管线在位)，全部通过才逐路提交；提交中途失败按**提交前定格的旧值**
+  回滚已改的路；回滚也失败则上报 RollbackFailed，调用方必须整链路重建。
+- SinkRuntime 新增只读探针 CanRetargetDelay() 与 CurrentDelayMs，供预校验与回滚使用。
+- AudioEngine.ApplyDelays 返回 DelayBatchResult；MainForm.ApplyRoutingHot 只在
+  Ok 时才认为延迟已生效，RollbackFailed 触发整链路重建，其余情况明确提示
+  "延迟未生效、当前链路保持不变"，不再出现"提示未生效但实际改了一路"。
+
+验证：临时 .NET 8 SDK 真实重建主程序与 uidump，均 0 警告/0 错误；
+selftest 49 项全过（新增热更新与延迟两阶段 22 条断言，含"拆掉后的热更新不抛异常
+也不写旧代""提交新代时重灌最新记录值""应用过程中换代如实报告 Stale"
+"高频热更新 + 反复重建并发无异常""预校验不过一路都不提交""提交中途失败按旧值回滚"
+"回滚失败上报混合状态""越界目标夹取""提交抛异常按失败处理"）；
+hotupdate205、baseline204、delayfault203、startupfault202、defaultowner200、
+captureformat201 专项探针全过；31 个窗口场景分三段跑完、退出码均为 0，
+失败断言与上一批逐行一致 (adddlg/calib/cardshell/seamend/specprofile，
+已在 HEAD 干净源码复现)，非本批新增。
+真实声卡上"重建与热更新同时发生"仍需实机复现，本批验证使用纯内存槽位/批处理
+与源码接线断言。

@@ -73,7 +73,18 @@ namespace StereoSplitter
         public WaveFormat OutFormat { get; private set; }
         public PcmRingBuffer Buffer { get; private set; }
         public DelayLine Line { get; private set; }
-        public DriftCorrectingProvider Provider { get; private set; }
+        /// <summary>
+        /// 当前代 provider。批205: 换新代 / 拆掉 / 热更新全部经 <see cref="providerSlot"/> 收口,
+        /// 外部只读这里, 内部不再直接赋值 (消除"判空后被另一线程置 null"的空引用窗口)。
+        /// </summary>
+        public DriftCorrectingProvider Provider { get { return providerSlot.Current; } }
+        /// <summary>
+        /// 批205 (审查 P1-7): 当前代对象的槽位 —— Publish (重建提交) / Clear (拆管线) /
+        /// 热更新 (增益/主音量/漂移模式) 共用同一把锁, 因此热更新要么落到当前代、要么明确
+        /// 报告"当前没有对象", 不再有检查后被清空的空引用窗口, 也不会悄悄写进旧代。
+        /// </summary>
+        readonly HotUpdateSlot<DriftCorrectingProvider> providerSlot =
+            new HotUpdateSlot<DriftCorrectingProvider>();
         public WasapiOut Output { get; private set; }
         // 运行中热更新: 引擎 Compile 出新矩阵后整体替换引用, 混音线程每块取一次本地副本。
         // volatile 保证替换立刻对音频线程可见 (矩阵本身不可变, 换引用即"原子提交")。
@@ -201,9 +212,21 @@ namespace StereoSplitter
         {
             Device = p.Device;
             Buffer = p.Buffer;
-            Provider = p.Provider;
+            // 批205: 提交新代时在槽位锁内把最新记录值重灌一遍 —— 装配期间若发生过热更新,
+            // 新 provider 拿到的就是最新值, 而不是装配那一刻读到的旧值。
+            providerSlot.Publish(p.Provider, PrimeProvider);
             Output = p.Output;
             Line = p.Line;
+        }
+
+        /// <summary>把本路当前记录的热更新值 (增益 / 主音量 / 漂移模式) 灌进一个 provider。</summary>
+        void PrimeProvider(DriftCorrectingProvider provider)
+        {
+            if (provider == null) return;
+            provider.Gain = gainNow;
+            provider.Master = masterNow;
+            var d = drift;
+            provider.SetMode(d.Mode, d.Ppm);
         }
 
         /// <summary>回收一个尚未提交的局部管线 (不含端点: 端点由调用方按所有权规则释放)。</summary>
@@ -406,7 +429,7 @@ namespace StereoSplitter
             var output = Output;
             var device = Device;
             Output = null;
-            Provider = null;
+            providerSlot.Clear();
             Buffer = null;
             Line = null;
             Device = null;
@@ -615,16 +638,23 @@ namespace StereoSplitter
             });
         }
 
+        /// <summary>
+        /// 运行中改本路增益。批205: 记录值与对当前代 provider 的写入在同一临界区内完成 ——
+        /// 既没有"判空后被重建线程置 null"的空引用窗口, 也不会把值写进已被拆掉的旧代。
+        /// </summary>
         public void SetGain(float g)
         {
-            gainNow = g;
-            if (Provider != null) Provider.Gain = g;
+            providerSlot.RecordAndApply(
+                delegate { gainNow = g; },
+                delegate(DriftCorrectingProvider p) { p.Gain = g; });
         }
 
+        /// <summary>运行中改主音量 (与 <see cref="SetGain"/> 同一套热更新语义)。</summary>
         public void SetMaster(float m)
         {
-            masterNow = m;
-            if (Provider != null) Provider.Master = m;
+            providerSlot.RecordAndApply(
+                delegate { masterNow = m; },
+                delegate(DriftCorrectingProvider p) { p.Master = m; });
         }
 
         /// <summary>
@@ -652,12 +682,33 @@ namespace StereoSplitter
             return true;
         }
 
+        /// <summary>
+        /// 批205: 预校验用的只读探针 —— 本路现在能不能改延迟 (不改任何状态)。
+        /// <para>与 <see cref="SetDelayMs"/> 同一套判据, 但不碰延迟线: 供
+        /// <see cref="DelayBatch"/> 在提交前对所有路做全量校验, 避免"前几路已改、
+        /// 后面才发现某路不可改"的半套状态。</para>
+        /// </summary>
+        public bool CanRetargetDelay()
+        {
+            lock (feedSync)
+            {
+                return Line != null && !closed && !lifecycle.IsShutdown;
+            }
+        }
+
+        /// <summary>本路当前运行中的延迟 (毫秒), 供延迟批处理读取旧值以便回滚。</summary>
+        public int CurrentDelayMs { get { return DelayMs; } }
+
         public void SetDriftMode(int mode, int ppm)
         {
             // F-10: 先整体替换快照(重建读它), 再应用到当前 provider。顺序保证:
             // 之后任何时刻重建都拿到刚设的 mode+ppm, 不会因为只读了旧字段而悄悄恢复启动模式。
-            drift = new DriftSnapshot(mode, ppm);
-            if (Provider != null) Provider.SetMode(mode, ppm);
+            // 批205: 记录与生效放进槽位同一临界区 —— 重建提交时会用最新快照重灌 (PrimeProvider),
+            // 所以"装配期间改了模式"不会让新管线带着旧模式上线。
+            var snapshot = new DriftSnapshot(mode, ppm);
+            providerSlot.RecordAndApply(
+                delegate { drift = snapshot; },
+                delegate(DriftCorrectingProvider p) { p.SetMode(mode, ppm); });
         }
 
         public void Start() { if (Output != null) Output.Play(); }

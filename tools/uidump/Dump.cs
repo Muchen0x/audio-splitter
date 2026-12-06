@@ -401,6 +401,136 @@ namespace StereoSplitter
                 Environment.Exit(all204 ? 0 : 1);
             }
 
+            // 批205: 热更新与重建竞态 + 延迟两阶段提交 (审查 P1-7)。槽位与延迟批处理都是纯内存的,
+            // 可以直接跑; SinkRuntime / AudioEngine / MainForm 的真实接线用源码断言固定,
+            // 防止以后又写回 "if (Provider != null) Provider.X = ..." 或边校验边提交。
+            if (args.Length >= 1 && args[0] == "hotupdate205")
+            {
+                bool all205 = true;
+                Action<string, bool> check205 = (name, ok) =>
+                {
+                    all205 &= ok;
+                    Console.Out.WriteLine("HOTUPDATE205 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 槽位 ----
+                var slot205 = new HotUpdateSlot<object>();
+                object old205 = new object();
+                float seen205 = 0f;
+                check205("空槽热更新如实报告无对象",
+                    slot205.Apply(delegate(object t) { seen205 = 1f; }) == HotUpdateResult.NoTarget);
+                slot205.Publish(old205);
+                check205("提交新代后热更新落到当前代",
+                    slot205.Apply(delegate(object t) { seen205 = 2f; }) == HotUpdateResult.Applied &&
+                    ReferenceEquals(slot205.Current, old205) && seen205 == 2f);
+                slot205.Clear();
+                bool threw205 = false;
+                try { slot205.Apply(delegate(object t) { seen205 = 3f; }); } catch { threw205 = true; }
+                check205("拆掉后的热更新不抛异常也不写旧代", !threw205 && seen205 == 2f);
+
+                float record205 = 0.25f;
+                object fresh205 = new object();
+                float primed205 = 0f;
+                slot205.Publish(fresh205, delegate(object t) { primed205 = record205; });
+                check205("提交新代时在同一临界区重灌最新记录值", primed205 == 0.25f);
+                slot205.RecordAndApply(delegate { record205 = 0.75f; },
+                    delegate(object t) { primed205 = record205; });
+                check205("记录与生效在同一临界区", primed205 == 0.75f);
+
+                object swap205 = new object();
+                HotUpdateResult stale205 = slot205.Apply(delegate(object t) { slot205.Publish(swap205); });
+                check205("应用过程中换代时如实报告 Stale", stale205 == HotUpdateResult.Stale);
+
+                // ---- 纯逻辑: 延迟两阶段 ----
+                var log205 = new List<string>();
+                Func<string, int, bool, DelayBatch.Route> route205 = (key, cur, available) =>
+                {
+                    var r = new DelayBatch.Route { Key = key, CurrentMs = cur };
+                    r.Validate = delegate(int ms) { return available; };
+                    r.Commit = delegate(int ms) { log205.Add(key + "=" + ms); r.CurrentMs = ms; return true; };
+                    return r;
+                };
+
+                var reject205 = DelayBatch.Apply(new List<DelayBatch.Route>
+                {
+                    route205("A", 0, true), route205("B", 0, false)
+                }, new Dictionary<string, int> { { "A", 120 }, { "B", 240 } }, null);
+                check205("预校验不过 → 整体拒绝且一路都没提交",
+                    !reject205.Ok && reject205.Outcome == DelayBatchOutcome.RejectedUnavailable &&
+                    log205.Count == 0);
+
+                log205.Clear();
+                var failA205 = route205("A", 10, true);
+                var failB205 = route205("B", 20, true);
+                failB205.Commit = delegate(int ms) { log205.Add("B=" + ms); return false; };
+                var rolled205 = DelayBatch.Apply(new List<DelayBatch.Route> { failA205, failB205 },
+                    new Dictionary<string, int> { { "A", 100 }, { "B", 200 } }, null);
+                check205("提交中途失败 → 已改的路按旧值回滚",
+                    !rolled205.Ok && rolled205.Outcome == DelayBatchOutcome.RolledBack &&
+                    log205.Contains("A=100") && log205.Contains("A=10") && failA205.CurrentMs == 10);
+
+                log205.Clear();
+                var badA205 = route205("A", 10, true);
+                var badB205 = route205("B", 20, true);
+                badA205.Rollback = delegate(int ms) { return false; };
+                badB205.Commit = delegate(int ms) { return false; };
+                var mixed205 = DelayBatch.Apply(new List<DelayBatch.Route> { badA205, badB205 },
+                    new Dictionary<string, int> { { "A", 100 }, { "B", 200 } }, null);
+                check205("回滚也失败 → 上报混合状态 (必须整链路重建)",
+                    !mixed205.Ok && mixed205.Outcome == DelayBatchOutcome.RollbackFailed);
+
+                log205.Clear();
+                var okA205 = route205("A", 0, true);
+                var okB205 = route205("B", 240, true);
+                var applied205 = DelayBatch.Apply(new List<DelayBatch.Route> { okA205, okB205 },
+                    new Dictionary<string, int> { { "A", 120 }, { "B", 240 } }, null);
+                check205("全部通过才提交, 未变化的路不碰",
+                    applied205.Ok && applied205.Targets[0] == 120 && log205.Count == 1 &&
+                    log205[0] == "A=120");
+
+                // ---- 源码接线断言 ----
+                string repo205 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sinkSrc205 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo205,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string engineSrc205 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo205,
+                    "src", "Audio", "AudioEngine.cs"));
+                string uiSrc205 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo205,
+                    "src", "UI", "MainForm.Engine.cs"));
+
+                check205("SinkRuntime 不再有判空后直接写 Provider 的空引用窗口",
+                    !sinkSrc205.Contains("if (Provider != null) Provider.") &&
+                    !sinkSrc205.Contains("Provider.Gain = g;") &&
+                    !sinkSrc205.Contains("Provider.Master = m;") &&
+                    !sinkSrc205.Contains("Provider.SetMode(mode, ppm);"));
+                check205("增益/主音量/漂移模式都经槽位记录并生效",
+                    sinkSrc205.Contains("HotUpdateSlot<DriftCorrectingProvider> providerSlot") &&
+                    sinkSrc205.Contains("providerSlot.RecordAndApply(") &&
+                    sinkSrc205.Contains("delegate { gainNow = g; }") &&
+                    sinkSrc205.Contains("delegate { masterNow = m; }") &&
+                    sinkSrc205.Contains("delegate { drift = snapshot; }"));
+                check205("换新代与拆管线都走槽位, 提交时重灌最新记录值",
+                    sinkSrc205.Contains("providerSlot.Publish(p.Provider, PrimeProvider);") &&
+                    sinkSrc205.Contains("providerSlot.Clear();") &&
+                    sinkSrc205.Contains("void PrimeProvider(DriftCorrectingProvider provider)") &&
+                    !sinkSrc205.Contains("Provider = p.Provider;") &&
+                    !sinkSrc205.Contains("            Provider = null;"));
+                check205("延迟预校验探针与旧值读取已就位",
+                    sinkSrc205.Contains("public bool CanRetargetDelay()") &&
+                    sinkSrc205.Contains("public int CurrentDelayMs"));
+                check205("引擎延迟热更新改为两阶段并返回结果",
+                    engineSrc205.Contains("public DelayBatchResult ApplyDelays(RoutingModel model)") &&
+                    engineSrc205.Contains("return DelayBatch.Apply(routes, wanted, log);") &&
+                    !engineSrc205.Contains("if (!sinks[i].SetDelayMs(fresh.DelayMs)) return false;"));
+                check205("UI 只在整套延迟确认提交后才显示已生效, 混合状态触发整链路重建",
+                    uiSrc205.Contains("if (delays.Ok) delayHot = true;") &&
+                    uiSrc205.Contains("delays.Outcome == DelayBatchOutcome.RollbackFailed") &&
+                    uiSrc205.Contains("OnEngineStalled(\"延迟热更新处于混合状态\");") &&
+                    !uiSrc205.Contains("&& eng.ApplyDelays(model)) delayHot = true;"));
+
+                Console.Out.WriteLine("HOTUPDATE205 TOTAL verdict=" + (all205 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all205 ? 0 : 1);
+            }
+
             // 批191/192: 右键覆盖保存时「更多」浮层先飘到屏幕左上角, 修成直接隐藏。
             // 用户要求浮层留在原位可见、只让模态框盖住它。走真实 OpenSettings 路径,
             // 断言浮层全程可见在原位、模态框压在它上面、借来的控件不归还。

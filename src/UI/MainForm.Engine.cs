@@ -370,7 +370,33 @@ namespace StereoSplitter
             {
                 // 差异只在延迟 → 逐路改延迟线目标, 不必停分流。
                 // 设备/声道数变了才是真正的链路变更 (要换端点、换缓冲), 那时才要求停→开始。
-                if (OnlyDelayDiffers(runModel, model) && eng.ApplyDelays(model)) delayHot = true;
+                if (OnlyDelayDiffers(runModel, model))
+                {
+                    // 批205: 延迟热更新是"全量预校验 → 提交 → 失败回滚"的两阶段操作,
+                    // 只有 Ok 才代表整套延迟已按新模型生效; 回滚未完全成功时链路处于混合状态,
+                    // 必须整链路重建, 绝不能在界面上假装成功。
+                    DelayBatchResult delays;
+                    try { delays = eng.ApplyDelays(model); }
+                    catch (Exception ex)
+                    {
+                        Log("[错误] 延迟热更新失败: " + ex.Message + "（当前链路保持不变）");
+                        return;
+                    }
+                    if (delays.Ok) delayHot = true;
+                    else if (delays.Outcome == DelayBatchOutcome.RollbackFailed)
+                    {
+                        Log("[错误] 延迟热更新中途失败且回滚未完全成功（" + delays.Detail +
+                            "）→ 各路延迟不一致，重建整条链路");
+                        OnEngineStalled("延迟热更新处于混合状态");
+                        return;
+                    }
+                    else
+                    {
+                        Log("[提示] 延迟未生效（" + delays.Detail +
+                            "），当前链路延迟保持不变，需「停止 → 开始」后应用");
+                        return;
+                    }
+                }
                 else
                 {
                     Log("[提示] 设备或声道数已改动，需「停止 → 开始」才会生效（当前链路保持不变）");
@@ -395,7 +421,7 @@ namespace StereoSplitter
             }
             else
             {
-                // R-14: 延迟这一步确实成功了（ApplyDelays 返回 true），只是矩阵没换成。
+                // R-14: 延迟这一步确实成功了（ApplyDelays 返回 Ok，整套延迟已提交），只是矩阵没换成。
                 // 不同步 runModel 的延迟字段，下次卡片一改 SameLinkShape 又会判"延迟不同" →
                 // 重复走 OnlyDelayDiffers → 重复 ApplyDelays → 重复打同一段提示，
                 // 日志里看像"改一次触发两次"，实际第二次什么也没做成。

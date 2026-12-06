@@ -627,23 +627,48 @@ namespace StereoSplitter
         /// <para>与 <see cref="SetRouting"/> 的分工: 那个只能换矩阵, 延迟/设备/声道数都算
         /// "链路级"改不了。延迟这一项其实可以单独热改 —— 延迟线本身就是个可调深度的 FIFO,
         /// 换深度不会影响任何已经连好的端点, 于是"边听边调"只需要放开这一个参数。</para>
-        /// <para>返回 false = 有路在模型里找不到(设备被换掉), 调用方应退回"停→开始"提示。
-        /// 中途失败时已改的路保持新值 —— 它们本来就各自独立生效, 不存在半条链路的中间态。</para>
+        /// <para>批205 (审查 P1-7): 改成两阶段 —— 先对**所有路**预校验 (新模型里找得到、
+        /// 目标值合法、该路管线在位), 全部通过才逐路提交; 提交中途失败则把已改的路回滚到旧值。
+        /// 旧实现边校验边提交, 第 2 路失败时第 1 路已经是新值, 界面上"没生效"而实际有一路变了,
+        /// 运行规格也只同步了前半段。</para>
+        /// <para>返回 <see cref="DelayBatchResult"/>: 只有 <c>Ok</c> 才代表整套延迟已按新模型生效;
+        /// <c>RollbackFailed</c> 表示链路处于混合状态, 调用方必须触发整链路重建, 不得假装成功。</para>
         /// </summary>
-        public bool ApplyDelays(RoutingModel model)
+        public DelayBatchResult ApplyDelays(RoutingModel model)
         {
-            if (model == null || sinks.Count == 0 || specs.Count != sinks.Count) return false;
+            if (model == null || sinks.Count == 0 || specs.Count != sinks.Count)
+                return DelayBatchResult.Reject(DelayBatchOutcome.RejectedInvalid, "当前没有可热改延迟的链路");
+
+            var wanted = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < model.SinkSpecs.Count; i++)
+            {
+                var s = model.SinkSpecs[i];
+                if (s == null || !s.Enabled || s.Key == null) continue;
+                wanted[s.Key] = s.DelayMs;
+            }
+
+            var routes = new List<DelayBatch.Route>(specs.Count);
             for (int i = 0; i < specs.Count; i++)
             {
-                SinkSpec fresh = FindSinkByKey(model.SinkSpecs, specs[i].Key);
-                if (fresh == null) return false;
-                if (fresh.DelayMs == specs[i].DelayMs) continue;
-                if (!sinks[i].SetDelayMs(fresh.DelayMs)) return false;
-                // 同步运行规格: 之后 SetRouting 的"延迟不可热换"校验、看门狗、日志口径
-                // 读到的都是这条链路当前的真实延迟 (而不是启动那一刻的旧值)。
-                specs[i].DelayMs = Math.Max(0, Math.Min(2000, fresh.DelayMs));
+                int index = i;
+                var run = specs[i];
+                routes.Add(new DelayBatch.Route
+                {
+                    Key = run.Key,
+                    CurrentMs = run.DelayMs,
+                    Validate = delegate(int ms) { return sinks[index].CanRetargetDelay(); },
+                    Commit = delegate(int ms)
+                    {
+                        if (!sinks[index].SetDelayMs(ms)) return false;
+                        // 同步运行规格: 之后 SetRouting 的"延迟不可热换"校验、看门狗、日志口径
+                        // 读到的都是这条链路当前的真实延迟 (而不是启动那一刻的旧值)。
+                        specs[index].DelayMs = ms;
+                        return true;
+                    },
+                });
             }
-            return true;
+
+            return DelayBatch.Apply(routes, wanted, log);
         }
 
         static SinkSpec FindSinkByKey(IList<SinkSpec> list, string key)
