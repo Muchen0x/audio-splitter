@@ -31,6 +31,10 @@ namespace StereoSplitter
         // 批196: 用 PostMessage 投滚轮, 绕开"探针窗口抢不到前台"这个环境噪音
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        // 批213 续: 长跑探针必须阻止系统待机 —— 待机唤醒会重置全部音频端点
+        // (上一轮 2 小时就是被 01:40:33「退出待机」打断的: 两路输出 + 捕获端同时 DEVICE_INVALIDATED)。
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern uint SetThreadExecutionState(uint esFlags);
         static void Main(string[] args)
         {
             Console.Out.Flush();   // 探针可能被 timeout 掐死: 关掉块缓冲才看得到挂在哪一步
@@ -1490,6 +1494,327 @@ namespace StereoSplitter
                     (victimBackR3 ? "OK" : "FAIL<<<"));
                 Console.Out.WriteLine("HWR3 END verdict=" + (okR3 ? "OK" : "FAIL<<<"));
                 Environment.Exit(okR3 ? 0 : 1);
+            }
+
+            // 批213 续: 共享时钟组**长期**发散验证 (补 docs §5 局限 2) —— **硬件探针, 需真实声卡**。
+            // 用产品真实 AudioEngine + LaneRouting.Build (specIndex=0 → 共享时钟组 g0) 跑两路 2ch 输出,
+            // 环回捕获 + 两台不同端点输出, 长时间周期采样各成员 RegulatedMs, 看组内水位差是否随时间发散。
+            // 全程静音 (无音源时捕获端是静音) —— 不出声、不改音量、不动默认输出、不隐藏端点。
+            //
+            // **driftMode 必须传 1 (自适应)**: 传 0 时共享 ratio 根本不参与, 结论无效 (探针会自检这条前提)。
+            //
+            // 采样逐条落盘 <仓库根>/probe-grouplive213.txt (append + flush) —— 长跑中途被掐也能拿到已有数据。
+            //
+            // **批214 修的三处** (上一轮 2 小时实测暴露):
+            // ① **活性检测**: 每条样本额外取 `LastCaptureTick` 与各路 `BufferedBytes`/`Healthy` 做独立于
+            //    水位读数的存活探测; 连续 ≥10 条签名完全相同且持续 ≥300 秒 → verdict=`STALE`
+            //    (上一轮后 95 分钟是引擎死后的陈旧读数, 当时靠 fault 事件兜住才没误判 STABLE)。
+            // ② **FAULT 行补时间戳** (相对 t= + 墙上时钟) —— 上一轮只能靠读数冻结点反推 t≈1500s。
+            // ③ **阻止系统待机** (`SetThreadExecutionState` ES_CONTINUOUS|ES_SYSTEM_REQUIRED, 结束还原):
+            //    上一轮三路端点同时 `AUDCLNT_E_DEVICE_INVALIDATED` 的诱因已查明是 **Modern Standby 唤醒**
+            //    (01:40:33 退出待机 ↔ t≈1514s 读数冻结)。不阻止待机, 复跑还会被同一原因打断。
+            //    探针直连 AudioEngine, **绕过 MainForm 的自动重建/唤醒重建**, 所以端点失效后不会自愈 —— 这是探针局限, 不是产品缺陷。
+            //
+            // 用法: uidump.exe grouplive213 [秒=7200] [间隔秒=30] [缓冲ms=60] [driftMode=1]
+            //                          [输出A名字片段] [输出B名字片段] [捕获端名字片段]
+            // 片段省略时: 捕获端 = 系统默认输出, 输出 = 其余两台 (顺序不保证, 端点枚举顺序会变)。
+            if (args.Length >= 1 && args[0] == "grouplive213")
+            {
+                int secs213 = 7200, gap213 = 30, lat213 = 60, drift213 = 1;
+                if (args.Length >= 2) int.TryParse(args[1], out secs213);
+                if (args.Length >= 3) int.TryParse(args[2], out gap213);
+                if (args.Length >= 4) int.TryParse(args[3], out lat213);
+                if (args.Length >= 5) int.TryParse(args[4], out drift213);
+                string fragA213 = args.Length >= 6 ? args[5] : null;
+                string fragB213 = args.Length >= 7 ? args[6] : null;
+                string fragCap213 = args.Length >= 8 ? args[7] : null;
+                if (secs213 < 10) secs213 = 10;
+                if (gap213 < 1) gap213 = 1;
+                if (lat213 < 10) lat213 = 10;
+
+                System.IO.StreamWriter logG213 = null;
+                Action<string> sayG213 = delegate(string m)
+                {
+                    Console.Out.WriteLine(m);
+                    try { if (logG213 != null) { logG213.WriteLine(m); logG213.Flush(); } } catch { }
+                };
+                try
+                {
+                    logG213 = new System.IO.StreamWriter(System.IO.Path.Combine(
+                        FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), ""),
+                        "probe-grouplive213.txt"), true, new UTF8Encoding(false));
+                }
+                catch { logG213 = null; }
+
+                sayG213("GROUPLIVE213 BEGIN secs=" + secs213 + " gap=" + gap213 + " latencyMs=" + lat213 +
+                    " driftMode=" + drift213 + " at=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+
+                // ---- 选设备: 端点枚举顺序在两次运行间会变 → 优先按名字片段, 绝不按序号 ----
+                var enG213 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                var idsG213 = new List<string>();
+                var namesG213 = new List<string>();
+                string defIdG213 = null;
+                try
+                {
+                    using (var dG = enG213.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defIdG213 = dG == null ? null : dG.ID;
+                    var cG = enG213.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < cG.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dvG = null;
+                        try { dvG = cG[i]; idsG213.Add(dvG.ID); namesG213.Add(DeviceCatalog.SafeName(dvG)); }
+                        catch { }
+                        finally { if (dvG != null) { try { dvG.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { sayG213("GROUPLIVE213 ENUM_ERR " + ex.Message); }
+                finally { try { enG213.Dispose(); } catch { } }
+
+                Func<string, int> pickG213 = delegate(string frag)
+                {
+                    if (string.IsNullOrEmpty(frag)) return -1;
+                    for (int i = 0; i < namesG213.Count; i++)
+                        if (namesG213[i] != null &&
+                            namesG213[i].IndexOf(frag, StringComparison.OrdinalIgnoreCase) >= 0) return i;
+                    return -1;
+                };
+
+                int capIdxG = pickG213(fragCap213);
+                if (capIdxG < 0 && defIdG213 != null) capIdxG = idsG213.IndexOf(defIdG213);
+                int aIdxG = pickG213(fragA213);
+                int bIdxG = pickG213(fragB213);
+                if (aIdxG < 0 || bIdxG < 0)
+                {
+                    for (int i = 0; i < idsG213.Count && (aIdxG < 0 || bIdxG < 0); i++)
+                    {
+                        if (i == capIdxG) continue;
+                        if (aIdxG < 0) { aIdxG = i; continue; }
+                        if (bIdxG < 0 && i != aIdxG) bIdxG = i;
+                    }
+                }
+
+                if (capIdxG < 0 || aIdxG < 0 || bIdxG < 0 ||
+                    aIdxG == bIdxG || aIdxG == capIdxG || bIdxG == capIdxG)
+                {
+                    sayG213("GROUPLIVE213 INSUFFICIENT 需要 1 路捕获 + 2 台不同输出端点, 本机当前不够");
+                    for (int i = 0; i < idsG213.Count; i++)
+                        sayG213("GROUPLIVE213 AVAILABLE[" + i + "] " + namesG213[i]);
+                    sayG213("GROUPLIVE213 END verdict=SKIPPED");
+                    try { if (logG213 != null) logG213.Close(); } catch { }
+                    Environment.Exit(0);
+                }
+
+                string capIdG = idsG213[capIdxG], idAG = idsG213[aIdxG], idBG = idsG213[bIdxG];
+                sayG213("GROUPLIVE213 CAPTURE name=" + namesG213[capIdxG] + " id=" + capIdG);
+                sayG213("GROUPLIVE213 SINK_A name=" + namesG213[aIdxG] + " id=" + idAG);
+                sayG213("GROUPLIVE213 SINK_B name=" + namesG213[bIdxG] + " id=" + idBG);
+
+                // ---- 路由: 两台设备各送**同一对**立体声 (FL→phys0, FR→phys1) ----
+                // 这正是共享 ratio 的前提 ("所有设备送的都是同一对相关声"), 与真实左/右分离用法同组。
+                var lanesG = new List<OutputLane>
+                {
+                    new OutputLane { ChannelKey = "FL", DeviceId = idAG, DelayMs = 0, Volume = 100, PhysIndex = 0 },
+                    new OutputLane { ChannelKey = "FR", DeviceId = idAG, DelayMs = 0, Volume = 100, PhysIndex = 1 },
+                    new OutputLane { ChannelKey = "FL", DeviceId = idBG, DelayMs = 0, Volume = 100, PhysIndex = 0 },
+                    new OutputLane { ChannelKey = "FR", DeviceId = idBG, DelayMs = 0, Volume = 100, PhysIndex = 1 }
+                };
+                bool conflictG;
+                RoutingModel modelG = LaneRouting.Build(lanesG, 0, 2,
+                    delegate(string id) { int k = idsG213.IndexOf(id); return k < 0 ? id : namesG213[k]; },
+                    delegate(string id) { return idsG213.IndexOf(id); },
+                    out conflictG);
+                sayG213("GROUPLIVE213 MODEL sinks=" + modelG.SinkSpecs.Count +
+                    " groups=" + (modelG.SinkSpecs.Count > 0 ? modelG.SinkSpecs[0].ClockGroupId : "-") +
+                    "/" + (modelG.SinkSpecs.Count > 1 ? modelG.SinkSpecs[1].ClockGroupId : "-") +
+                    " delayConflict=" + conflictG);
+
+                var logsG = new List<string>();
+                var faultsG = new List<string>();
+                // 提前启动计时: 故障回调要打**相对时间戳 + 墙上时钟** (上一轮 FAULT 行无时间,
+                // 只能靠读数冻结点反推发生在 t≈1500s, 定位极其被动)。
+                var swG = System.Diagnostics.Stopwatch.StartNew();
+                AudioEngine engG = null;
+                string verdictG = "INVALID";
+                double maxDiffG = 0, lastDiffG = -1;
+                long underrunFirstG = -1, underrunLastG = 0;
+                int samplesG = 0;
+                // 活性检测: 连续同一签名 (含捕获 tick 与各路缓冲字节) 的样本数与起始时刻
+                int sameCountG = 0, staleSinceG = -1;
+                string prevKeyG = null;
+                int lastCapTickG = 0;
+                int[] lastBufG = new int[0];
+                bool capAliveLastG = false, sinkAliveLastG = false;
+                uint keepAwakeG = 0;
+                try
+                {
+                    // 长跑必需品: 阻止系统待机。Modern Standby 唤醒会把全部音频端点重置一遍,
+                    // 引擎直接用 (绕过 MainForm 的自动重建/唤醒重建) 时就再也起不来。
+                    try { keepAwakeG = SetThreadExecutionState(0x80000001u); } catch { }   // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                    sayG213("GROUPLIVE213 KEEPAWAKE " + (keepAwakeG != 0 ? "ON" : "FAILED"));
+
+                    engG = new AudioEngine(delegate(string m) { lock (logsG) logsG.Add(m); }, drift213, 0);
+                    engG.SinkStalled += delegate(AudioEngine src, int idx, string why)
+                    {
+                        lock (faultsG) faultsG.Add("t=" + (int)swG.Elapsed.TotalSeconds + "s @" +
+                            DateTime.Now.ToString("HH:mm:ss") + " sink" + idx + ": " + why);
+                    };
+                    engG.Stalled += delegate(AudioEngine src, string why)
+                    {
+                        lock (faultsG) faultsG.Add("t=" + (int)swG.Elapsed.TotalSeconds + "s @" +
+                            DateTime.Now.ToString("HH:mm:ss") + " engine: " + why);
+                    };
+
+                    AudioEngine.StartOutcome ocG = engG.Start(modelG, 1f, 1f, 60, lat213,
+                        delegate { return false; }, capIdG);
+                    sayG213("GROUPLIVE213 START outcome=" + ocG + " sinks=" + engG.SinkCount);
+
+                    // 进稳态 (无音源时捕获端是静音, 但链路在跑)
+                    for (int i = 0; i < 30; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    // ---- 前提自检: 共享 ratio 必须真的在参与, 否则结论无效 ----
+                    string allLogsG;
+                    lock (logsG) allLogsG = string.Join("\n", logsG.ToArray());
+                    bool driftOnG = allLogsG.Contains("时钟漂移补偿: 自适应") ||
+                        (drift213 == 2 && allLogsG.Contains("固定"));
+                    bool sharedG = modelG.SinkSpecs.Count >= 2 &&
+                        modelG.SinkSpecs[0].ClockGroupId == modelG.SinkSpecs[1].ClockGroupId &&
+                        modelG.SinkSpecs[0].ClockGroupId != "";
+                    sayG213("GROUPLIVE213 PRECOND driftActive=" + driftOnG + " groupShared=" + sharedG +
+                        " groupId=" + (modelG.SinkSpecs.Count > 0 ? modelG.SinkSpecs[0].ClockGroupId : "-"));
+                    if (!driftOnG || !sharedG)
+                    {
+                        sayG213("GROUPLIVE213 前提不成立 (driftMode=" + drift213 +
+                            "): 共享 ratio 未参与, 本次结论无效");
+                        for (int i = 0; i < logsG.Count; i++) sayG213("GROUPLIVE213 LOG " + logsG[i]);
+                        verdictG = "INVALID";
+                    }
+                    else
+                    {
+                        while (swG.Elapsed.TotalSeconds < secs213)
+                        {
+                            for (int waitG = 0; waitG < gap213 * 10 && swG.Elapsed.TotalSeconds < secs213; waitG++)
+                            { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                            List<AudioEngine.WaterReading> rdG;
+                            if (!engG.TryWaterReadings(out rdG) || rdG.Count < 2)
+                            {
+                                sayG213("GROUPLIVE213 READ_FAIL t=" + (int)swG.Elapsed.TotalSeconds +
+                                    "s readings=" + (rdG == null ? 0 : rdG.Count));
+                                continue;
+                            }
+
+                            int loG = int.MaxValue, hiG = int.MinValue;
+                            long urG = 0;
+                            var sbG = new StringBuilder();
+                            for (int i = 0; i < rdG.Count; i++)
+                            {
+                                if (rdG[i].RegMs < loG) loG = rdG[i].RegMs;
+                                if (rdG[i].RegMs > hiG) hiG = rdG[i].RegMs;
+                                urG += rdG[i].Underrun;
+                                sbG.Append(" " + rdG[i].Label + "=" + rdG[i].RegMs + "ms/t" +
+                                    rdG[i].TargetMs + "/ur" + rdG[i].Underrun);
+                            }
+                            double diffG = hiG - loG;
+                            if (diffG > maxDiffG) maxDiffG = diffG;
+                            lastDiffG = diffG;
+                            if (underrunFirstG < 0) underrunFirstG = urG;
+                            underrunLastG = urG;
+                            samplesG++;
+
+                            // ---- 真实存活探测: 捕获 tick 是否推进 + 各路缓冲是否在动 ----
+                            // 只看水位读数会把"引擎死后的陈旧读数"当成稳定 —— 上一轮后 95 分钟
+                            // 就是这种陈旧读数。必须有**独立于读数**的活性证据才能判活。
+                            int capTickG = engG.LastCaptureTick;
+                            capAliveLastG = lastCapTickG != 0 && capTickG != lastCapTickG;
+                            lastCapTickG = capTickG;
+                            if (lastBufG.Length != engG.SinkCount)
+                            {
+                                lastBufG = new int[engG.SinkCount];
+                                for (int i = 0; i < lastBufG.Length; i++) lastBufG[i] = -1;
+                            }
+                            sinkAliveLastG = false;
+                            var liveSbG = new StringBuilder();
+                            for (int i = 0; i < engG.SinkCount; i++)
+                            {
+                                SinkRuntime rtG = engG.SinkAt(i);
+                                int bbG = rtG == null ? -1 : rtG.BufferedBytes;
+                                if (bbG != lastBufG[i]) sinkAliveLastG = true;
+                                lastBufG[i] = bbG;
+                                // 只用 BufferedBytes 判活: `SinkRuntime.Healthy` 是 { get; set; } 但**全项目
+                                // 没有任何写入点** (恒 false), 拿它判活会把活着的路全打成 BAD。
+                                liveSbG.Append(" buf" + i + "=" + bbG);
+                            }
+
+                            // 冻结签名: 捕获 tick + 水位 + 欠载 + 各路缓冲字节全部不变才算"同一条"
+                            string keyG = capTickG + "|" + loG + "/" + hiG + "/" + urG + liveSbG.ToString();
+                            if (keyG == prevKeyG)
+                            {
+                                sameCountG++;
+                                if (staleSinceG < 0) staleSinceG = (int)swG.Elapsed.TotalSeconds;
+                            }
+                            else { sameCountG = 0; staleSinceG = -1; prevKeyG = keyG; }
+
+                            sayG213("GROUPLIVE213 SAMPLE t=" + (int)swG.Elapsed.TotalSeconds +
+                                "s diff=" + diffG.ToString("0") + "ms underrunSum=" + urG +
+                                " capAlive=" + capAliveLastG + " sinkAlive=" + sinkAliveLastG +
+                                " same=" + sameCountG + sbG.ToString() + liveSbG.ToString());
+                        }
+
+                        int faultCountG;
+                        lock (faultsG) faultCountG = faultsG.Count;
+                        for (int i = 0; i < faultCountG; i++)
+                        {
+                            string faultLineG;
+                            lock (faultsG) faultLineG = faultsG[i];
+                            sayG213("GROUPLIVE213 FAULT " + faultLineG);
+                        }
+                        long urDeltaG = underrunLastG - (underrunFirstG < 0 ? 0 : underrunFirstG);
+                        // 冻结判据: 连续 ≥10 条样本签名完全相同 **且** 持续 ≥300 秒。
+                        // 签名含捕获 tick 与各路缓冲字节 —— 引擎活着时 tick 必然推进, 所以正常稳态
+                        // 不会触发; 只有"引擎死了只剩陈旧读数"才会命中 (上一轮后 95 分钟就是这种)。
+                        bool staleG = sameCountG >= 10 && staleSinceG >= 0 &&
+                            ((int)swG.Elapsed.TotalSeconds - staleSinceG) >= 300;
+                        // 判定阈值: 3 分钟回归门槛是 20ms (批213 自检); 长时间运行允许更大的瞬时抖动,
+                        // 但末态差持续偏大或出现新增欠载就必须报出来, 不能因为"跑完了"就判 OK。
+                        if (faultCountG > 0) verdictG = "FAULT";
+                        else if (staleG) verdictG = "STALE";
+                        else if (maxDiffG > 50 || lastDiffG > 30) verdictG = "DIVERGED";
+                        else if (urDeltaG > 0) verdictG = "DEGRADED";
+                        else verdictG = "STABLE";
+                        sayG213("GROUPLIVE213 SUMMARY samples=" + samplesG + " maxDiff=" +
+                            maxDiffG.ToString("0") + "ms lastDiff=" + lastDiffG.ToString("0") +
+                            "ms underrunDelta=" + urDeltaG + " faults=" + faultCountG +
+                            " sinksAlive=" + engG.SinkCount + " sameTail=" + sameCountG +
+                            " staleSince=" + staleSinceG + "s capAliveLast=" + capAliveLastG +
+                            " sinkAliveLast=" + sinkAliveLastG + " stale=" + staleG);
+                        if (staleG)
+                            sayG213("GROUPLIVE213 STALE 自 t=" + staleSinceG + "s 起读数与存活量完全不再变化 " +
+                                "(连续 " + sameCountG + " 条): 这些样本是引擎停止后的陈旧读数, 不计入结论");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    sayG213("GROUPLIVE213 EX " + ex.GetType().Name + ": " + ex.Message);
+                    verdictG = "EXCEPTION";
+                }
+                finally
+                {
+                    if (engG != null)
+                    {
+                        try { engG.Stop(); } catch { }
+                        try { engG.Dispose(); } catch { }
+                    }
+                    // 还原执行状态: 不把 SYSTEM_REQUIRED 留在系统里 (探针结束后用户该能正常待机)
+                    try { if (keepAwakeG != 0) SetThreadExecutionState(0x80000000u); } catch { }   // ES_CONTINUOUS
+                    try { lock (logsG) for (int i = 0; i < logsG.Count; i++) sayG213("GROUPLIVE213 LOG " + logsG[i]); }
+                    catch { }
+                    sayG213("GROUPLIVE213 END verdict=" + verdictG + " at=" +
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    try { if (logG213 != null) logG213.Close(); } catch { }
+                }
+                Environment.Exit(verdictG == "STABLE" ? 0 : 1);
             }
 
             // 批210: R4 —— 运行中把系统默认输出切到第三方设备再切回。
