@@ -231,6 +231,12 @@ namespace StereoSplitter
         /// <summary>累计渲染样本数 (只增不减), 看门狗用它判定输出线程是否还在跑。</summary>
         public long RenderedSamples { get { return Interlocked.Read(ref renderedSamples); } }
 
+        /// <summary>输出线程累计迟到次数。长跑探针按相邻样本求增量，定位水位阶跃是否与取数重排同刻。</summary>
+        public int LateReadCount { get { return lateReads; } }
+
+        /// <summary>输出线程相邻两次 Read 的最大间隔 (ms)，只增不减；0 = 尚未观测到迟到。</summary>
+        public double MaxReadGapMs { get { return maxGapMs; } }
+
         public string TimingInfo
         {
             get

@@ -681,6 +681,51 @@ namespace StereoSplitter
                 Environment.Exit(all213 ? 0 : 1);
             }
 
+            // 批217: t=2100s 阶跃归因所需的只读观测。自检覆盖真实迟到计数；这里固定
+            // provider → WaterReading → grouplive213 SAMPLE 的结构化接线，避免退化成解析中文日志。
+            if (args.Length >= 1 && args[0] == "grouplivestats217")
+            {
+                bool all217 = true;
+                Action<string, bool> check217 = (name, ok) =>
+                {
+                    all217 &= ok;
+                    Console.Out.WriteLine("GROUPLIVESTATS217 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                string repo217 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string provider217 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo217,
+                    "src", "Audio", "DriftCorrectingProvider.cs"));
+                string engine217 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo217,
+                    "src", "Audio", "AudioEngine.cs"));
+                string dump217 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo217,
+                    "tools", "uidump", "Dump.cs"));
+
+                check217("provider 暴露结构化迟到计数与最大取数间隔",
+                    provider217.Contains("public int LateReadCount") &&
+                    provider217.Contains("public double MaxReadGapMs"));
+                check217("水位快照携带 ratio 与每路时序观测",
+                    engine217.Contains("public double RatioPpm;") &&
+                    engine217.Contains("public int LateReads;") &&
+                    engine217.Contains("public double MaxGapMs;") &&
+                    engine217.Contains("RatioPpm = p.RatioPpm") &&
+                    engine217.Contains("LateReads = p.LateReadCount") &&
+                    engine217.Contains("MaxGapMs = p.MaxReadGapMs"));
+                // 断言词在运行时拼接: 直接写字面量会让探针自身文本被扫到 —— 前三条假 OK,
+                // 第四条断言"不含取数重置 API"则必然 FAIL。拼出的 token 只在真实接线处匹配。
+                Func<string, string, string> concat217 = (a, b) => a + b;
+                string ppmTok = concat217("\"/pp", "m\" + rdG[i].RatioPpm");
+                string lateTok = concat217("\"/la", "te\" + rdG[i].LateReads");
+                string gapTok = concat217("\"/ma", "xGap\" + rdG[i].MaxGapMs");
+                string takeTok = concat217("Take", "Timing");
+                string resetTok = concat217("Reset", "Timing");
+                check217("grouplive213 每条 SAMPLE 落盘 ppm/late/maxGap",
+                    dump217.Contains(ppmTok) && dump217.Contains(lateTok) && dump217.Contains(gapTok));
+                check217("观测只读，不在采样时清零或改写 provider",
+                    !dump217.Contains(takeTok) && !dump217.Contains(resetTok));
+
+                Console.Out.WriteLine("GROUPLIVESTATS217 TOTAL verdict=" + (all217 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all217 ? 0 : 1);
+            }
+
             // 批207: 资源释放 / 异常关停 / 配置事务 / 日志与目录回退 (审查 P2-9 ~ P2-13)。
             // 纯逻辑语义已由自检第 51~53 组覆盖; 这里固定真实接线, 防止以后某处又绕过去。
             if (args.Length >= 1 && args[0] == "release207")
@@ -1530,6 +1575,9 @@ namespace StereoSplitter
             //    静态偏移大但稳定 → `OFFSET` (单独报, 不等同发散)。绝对值阈值与配置强相关
             //    (换捕获端后偏移从 2ms 变 36~51ms, 且两次运行哪一路偏高会互换), 会误判。
             // ⑥ **欠载看稳态区间** (t>=60s): 启动期冷启动欠载不算长期劣化; 全程增量与变化点明细都输出。
+            //
+            // **批217 阶跃归因观测**: SAMPLE 为每路追加 ppm / late / maxGap。三者都是只读累计值;
+            // 相邻样本的 late 增量用于判断水位阶跃是否与输出线程取数重排同刻, 不参与 verdict。
             if (args.Length >= 1 && args[0] == "grouplive213")
             {
                 int secs213 = 7200, gap213 = 30, lat213 = 60, drift213 = 1;
@@ -1811,7 +1859,10 @@ namespace StereoSplitter
                                 if (rdG[i].RegMs > hiG) hiG = rdG[i].RegMs;
                                 urG += rdG[i].Underrun;
                                 sbG.Append(" " + rdG[i].Label + "=" + rdG[i].RegMs + "ms/t" +
-                                    rdG[i].TargetMs + "/ur" + rdG[i].Underrun);
+                                    rdG[i].TargetMs + "/ur" + rdG[i].Underrun +
+                                    "/ppm" + rdG[i].RatioPpm.ToString("+0.0;-0.0;0.0") +
+                                    "/late" + rdG[i].LateReads +
+                                    "/maxGap" + rdG[i].MaxGapMs.ToString("0") + "ms");
                             }
                             double diffG = hiG - loG;
                             if (diffG > maxDiffG) maxDiffG = diffG;

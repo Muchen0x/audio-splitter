@@ -65,6 +65,7 @@ namespace StereoSplitter
                 CaseCommandLineParsing,
                 CaseTrimWindowWatchdog,
                 CaseDriftProviderOverfill,
+                CaseOutputTimingTelemetry,
                 CasePcmRingBufferShortRead,
                 CaseDelayLineRetarget,
                 CaseSeamCrossfade,
@@ -1004,6 +1005,34 @@ namespace StereoSplitter
             Check("水位压在 " + maxMs + "ms ≤ 目标 2 倍", maxMs <= targetMs * 2);
             Check("削峰后水位贴近目标 (" + p.BufferedMs + "ms)", Math.Abs(p.BufferedMs - targetMs) <= 25);
             Check("削峰后仍非静音 (RMS " + lastRms.ToString("0.00") + ")", lastRms > 0.05);
+        }
+
+        /// <summary>
+        /// 批217: 长跑阶跃诊断读取已有的输出线程时序统计，不在探针里解析中文日志。
+        /// 两次 10ms Read 之间明确休眠 80ms，必然越过 1.5×块时长+15ms 的迟到门槛；
+        /// 只验证计数/最大值可读且保持累计，不改变实时控制路径。
+        /// </summary>
+        static void CaseOutputTimingTelemetry()
+        {
+            Begin("输出线程时序观测 (迟到计数 / 最大取数间隔)");
+            const int sr = 48000, ch = 2;
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+            var buf = new PcmRingBuffer(fmt, 1000);
+            var group = new ClockGroup(sr * 65 / 1000, sr, null) { MemberCount = 1 };
+            var p = new DriftCorrectingProvider(buf, sr * 65 / 1000, ch, 1, 0, null, "T", 0, group);
+            var block = new float[sr * 10 / 1000 * ch];
+
+            Check("初始无迟到且 ratio 读数可用",
+                p.LateReadCount == 0 && p.MaxReadGapMs == 0 && p.TimingInfo == null &&
+                Math.Abs(p.RatioPpm) < 0.001);
+            p.Read(block, 0, block.Length);
+            System.Threading.Thread.Sleep(80);
+            p.Read(block, 0, block.Length);
+            Check("跨过迟到门槛后累计计数恰为 1", p.LateReadCount == 1);
+            Check("最大取数间隔记录真实停顿 (" + p.MaxReadGapMs.ToString("0") + "ms)",
+                p.MaxReadGapMs >= 30);
+            Check("结构化读数与原有 TimingInfo 同源",
+                p.TimingInfo != null && p.TimingInfo.Contains("迟到 1次"));
         }
 
         /// <summary>

@@ -771,6 +771,11 @@ namespace StereoSplitter
             public int RegMs;
             public int TargetMs;
             public long Underrun;
+            // 批217: 阶跃归因需要的只读观测。共享组各路 RatioPpm 应一致；迟到计数/最大间隔
+            // 是累计值，探针按相邻样本求增量，不改写 provider，也不参与任何控制判据。
+            public double RatioPpm;
+            public int LateReads;
+            public double MaxGapMs;
         }
 
         /// <summary>
@@ -793,7 +798,10 @@ namespace StereoSplitter
                         Label = specs[i] != null ? specs[i].Label : "[" + (i + 1) + "]",
                         RegMs = p.RegulatedMs,
                         TargetMs = t,
-                        Underrun = p.UnderrunSamples
+                        Underrun = p.UnderrunSamples,
+                        RatioPpm = p.RatioPpm,
+                        LateReads = p.LateReadCount,
+                        MaxGapMs = p.MaxReadGapMs
                     });
                 }
                 return readings.Count > 0;
