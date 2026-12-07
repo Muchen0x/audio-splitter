@@ -17,6 +17,19 @@ namespace StereoSplitter
 {
     partial class MainForm
     {
+        /// <summary>
+        /// 「启动中止」提示统一走圆角弹窗 (批218): 与「添加设备」同款自绘标题栏/圆角边框,
+        /// 按主窗口 Bounds 算中心 (CenterParent 在本项目会退化成屏幕居中, 见批169)。
+        /// </summary>
+        void ShowStartupAbort(string message)
+        {
+            using (var dlg = new NoticeDialog(message, "启动中止", Bounds))
+            {
+                try { dlg.ShowDialog(this); }
+                catch { /* 弹窗自身异常不影响已经中止的启动流程 */ }
+            }
+        }
+
         void BtnStart_Click(object sender, EventArgs e)
         {
             // 过渡态防重复触发: 按钮本身已置为不可点 (见 ApplyUiLock), 但托盘菜单、快捷键、
@@ -50,8 +63,7 @@ namespace StereoSplitter
             {
                 string reason = AudioErrors.Describe(ex);
                 Log("[错误] 捕获格式预检未通过，未更改系统默认输出或端点音量: " + reason);
-                MessageBox.Show("捕获格式预检未通过，已中止启动；系统默认输出和端点音量均未更改。\n\n" + reason,
-                    "启动中止");
+                ShowStartupAbort("捕获格式预检未通过，已中止启动；系统默认输出和端点音量均未更改。\n\n" + reason);
                 return;
             }
 
@@ -84,7 +96,7 @@ namespace StereoSplitter
                 // 失败原因直接进弹窗 (用户要求, 不再让用户去翻日志)
                 string msg = "自动配置失败，已中止启动。";
                 if (!string.IsNullOrEmpty(autoCfgFailReason)) msg += "\n\n原因: " + autoCfgFailReason;
-                MessageBox.Show(msg, "启动中止");
+                ShowStartupAbort(msg);
                 return;
             }
 
@@ -146,7 +158,7 @@ namespace StereoSplitter
                     string msg = "路由校验未通过，已中止启动。";
                     if (routeErrors != null && routeErrors.Count > 0)
                         msg += "\n\n" + string.Join("\n", routeErrors.ToArray());
-                    MessageBox.Show(msg, "启动中止");
+                    ShowStartupAbort(msg);
                     return;
                 }
                 LaunchEngine(runCaptureId, params0, false);

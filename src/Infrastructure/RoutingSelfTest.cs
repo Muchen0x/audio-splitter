@@ -60,6 +60,7 @@ namespace StereoSplitter
                 CaseLaneSettingsCodecBounds,
                 CaseSpecProfileStore,
                 CaseSpecConfirmDialog,
+                CaseNoticeDialog,
                 CaseCompileUsesFreshSinkVolume,
                 CaseCommandLineParsing,
                 CaseTrimWindowWatchdog,
@@ -783,6 +784,27 @@ namespace StereoSplitter
                 new System.Drawing.Rectangle(3000, 2000, 900, 600), size, work);
             Check("越界夹到工作区右下",
                 rightBottom.X == work.Right - size.Width && rightBottom.Y == work.Bottom - size.Height);
+        }
+
+        /// <summary>批218: 启动中止弹窗的尺寸/居中纯函数 —— 无 UI 也能断言布局不会变回系统 MessageBox。</summary>
+        static void CaseNoticeDialog()
+        {
+            Begin("启动中止弹窗布局 (批218)");
+            Check("短消息有高度下限", NoticeDialog.BodyHeight(1) >= 110);
+            // 120px 文本: 12 + 120 + 20 + 28 + 16 = 196; 下限档 110 → 差 86
+            Check("长消息按测量高度伸长", NoticeDialog.BodyHeight(120) == 196
+                && NoticeDialog.BodyHeight(120) - NoticeDialog.BodyHeight(20) == 86);
+            Check("极短文本不塌缩", NoticeDialog.BodyHeight(1) == NoticeDialog.BodyHeight(20));
+
+            // 同一个 CenterOver: 主窗口在屏内 → 正中; 主窗口半在屏外 → 夹进工作区。
+            var work = new System.Drawing.Rectangle(0, 0, 1920, 1040);
+            var size = new System.Drawing.Size(420, 172);
+            var p = SpecConfirmDialog.CenterOver(
+                new System.Drawing.Rectangle(120, 100, 900, 620), size, work);
+            Check("弹窗落在主窗口中心", p.X == 360 && p.Y == 324);
+            var clamp = SpecConfirmDialog.CenterOver(
+                new System.Drawing.Rectangle(-800, -600, 900, 620), size, work);
+            Check("主窗口部分出屏时夹到工作区", clamp.X == work.Left && clamp.Y == work.Top);
         }
 
         /// <summary>

@@ -4535,6 +4535,77 @@ namespace StereoSplitter
                 Environment.Exit(0);
             }
 
+            // 批218: 「启动中止」弹窗 —— 与「添加设备」同款圆角自绘窗, 落点在主窗口中心。
+            if (args.Length >= 1 && args[0] == "notice218")
+            {
+                string msg217 = "自动配置失败，已中止启动。\n\n原因: 第 1 张卡片（2 声道(左前/右前)）"
+                    + "与捕获设备相同 [5] OF24Q (NVIDIA High Definition Audio) —— 会造成回环，请改选输出设备。";
+                var anchor217 = new Rectangle(120, 100, 900, 620);
+                using (var dlg217 = new NoticeDialog(msg217, "启动中止", anchor217))
+                {
+                    dlg217.Show();
+                    dlg217.Activate();
+                    for (int i217 = 0; i217 < 10; i217++)
+                    { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                    var ok217 = Field(dlg217, "btnOk") as RoundButton;
+                    var close217 = Field(dlg217, "titleClose") as CaptionButton;
+                    Control label217 = null;
+                    foreach (Control c217 in dlg217.Controls)
+                        if (c217 is Label && ((Label)c217).Text == msg217) label217 = c217;
+
+                    bool style217 = dlg217.Text == "启动中止"
+                        && dlg217.FormBorderStyle == FormBorderStyle.None && dlg217.TopMost
+                        && close217 != null && close217.Visible
+                        && close217.Top == 0 && close217.Height == Dpi.S(32)
+                        && close217.Right <= dlg217.ClientSize.Width;
+                    bool text217 = label217 != null
+                        && label217.Left == Dpi.S(16)
+                        && label217.Right <= dlg217.ClientSize.Width - Dpi.S(16);
+                    bool button217 = ok217 != null && ok217.Text == "确定" && ok217.Outline
+                        && Math.Abs(ok217.Left - (dlg217.ClientSize.Width - Dpi.S(78)) / 2) <= 2
+                        && label217 != null && label217.Bottom <= ok217.Top;
+                    Rectangle work217 = Screen.FromRectangle(anchor217).WorkingArea;
+                    Point expected217 = SpecConfirmDialog.CenterOver(anchor217, dlg217.Size, work217);
+                    bool centered217 = Math.Abs(dlg217.Location.X - expected217.X) <= 2
+                        && Math.Abs(dlg217.Location.Y - expected217.Y) <= 2;
+
+                    // 实拍一张, 与「添加设备」截图对照观感 (CWD 已被 Main 切到 test-screenshots)。
+                    string shot217 = "notice218.png";
+                    using (var bmp217 = new Bitmap(dlg217.Width, dlg217.Height))
+                    {
+                        using (var g217 = Graphics.FromImage(bmp217))
+                            g217.CopyFromScreen(dlg217.Location, Point.Empty, dlg217.Size);
+                        bmp217.Save(shot217, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    Console.Out.WriteLine("NOTICE218 style=" + style217 + " text=" + text217
+                        + " button=" + button217 + " centered=" + centered217
+                        + " loc=" + dlg217.Location + " expected=" + expected217
+                        + " shot=" + shot217
+                        + " verdict=" + (style217 && text217 && button217 && centered217 ? "OK" : "FAIL<<<"));
+                }
+
+                string repo217 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string engine217 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo217, "src", "UI", "MainForm.Engine.cs"));
+                string dlgSrc217 = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    repo217, "src", "UI", "NoticeDialog.cs"));
+                int msgAt217 = engine217.IndexOf("ShowStartupAbort(msg);");
+                bool wired217 = engine217.Contains("void ShowStartupAbort(string message)")
+                    && engine217.Contains("new NoticeDialog(message, \"启动中止\", Bounds)")
+                    && engine217.Contains("ShowStartupAbort(\"捕获格式预检未通过")
+                    && msgAt217 >= 0 && engine217.IndexOf("ShowStartupAbort(msg);", msgAt217 + 1) >= 0
+                    && !engine217.Contains("MessageBox.Show(msg, \"启动中止\")")
+                    && dlgSrc217.Contains("CaptionButton(CaptionGlyph.Close)")
+                    && dlgSrc217.Contains("RoundButton")
+                    && dlgSrc217.Contains("TextRenderer.MeasureText")
+                    && dlgSrc217.Contains("CenterOver(parentBounds")
+                    && dlgSrc217.Contains("TopMost = true");
+                Console.Out.WriteLine("NOTICE218 wire=" + wired217
+                    + " verdict=" + (wired217 ? "OK" : "FAIL<<<"));
+                Environment.Exit(0);
+            }
+
             if (args.Length >= 1 && args[0] == "subpickdiag")
             {
                 string dpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
