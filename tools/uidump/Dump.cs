@@ -1516,8 +1516,20 @@ namespace StereoSplitter
             //    探针直连 AudioEngine, **绕过 MainForm 的自动重建/唤醒重建**, 所以端点失效后不会自愈 —— 这是探针局限, 不是产品缺陷。
             //
             // 用法: uidump.exe grouplive213 [秒=7200] [间隔秒=30] [缓冲ms=60] [driftMode=1]
-            //                          [输出A名字片段] [输出B名字片段] [捕获端名字片段]
+            //                          [输出A名字片段] [输出B名字片段] [捕获端名字片段] [切默认输出到片段]
             // 片段省略时: 捕获端 = 系统默认输出, 输出 = 其余两台 (顺序不保证, 端点枚举顺序会变)。
+            // 第 9 参: 运行期间把**系统默认输出**切到该设备并让捕获端取它 —— 引擎只认默认输出做环回捕获,
+            //          不切就只能让捕获端与某路输出是同一台设备 (与 §2.2 基线不可比)。
+            //          **会改三角色 (连带通话设备)**, finally 必定切回; 进程被强杀则需人工改回。
+            //
+            // **批215 再修的三处**:
+            // ④ **捕获端预热**: 环回捕获需要目标设备上有**活动播放会话**才产数据。捕获端不参与输出时
+            //    (如本机默认输出是蓝牙而捕获端选 Realtek) 环回一直"没有音频数据", 两路缓冲全空、
+            //    欠载 30 秒涨到 135 万样本 —— 测量完全无效。探针给捕获端挂一个**静音**播放流补上会话。
+            // ⑤ **判定改趋势**: 发散 = 组内差**随时间净增长** (后 1/3 均值 - 前 1/3 均值 > 10ms);
+            //    静态偏移大但稳定 → `OFFSET` (单独报, 不等同发散)。绝对值阈值与配置强相关
+            //    (换捕获端后偏移从 2ms 变 36~51ms, 且两次运行哪一路偏高会互换), 会误判。
+            // ⑥ **欠载看稳态区间** (t>=60s): 启动期冷启动欠载不算长期劣化; 全程增量与变化点明细都输出。
             if (args.Length >= 1 && args[0] == "grouplive213")
             {
                 int secs213 = 7200, gap213 = 30, lat213 = 60, drift213 = 1;
@@ -1528,6 +1540,10 @@ namespace StereoSplitter
                 string fragA213 = args.Length >= 6 ? args[5] : null;
                 string fragB213 = args.Length >= 7 ? args[6] : null;
                 string fragCap213 = args.Length >= 8 ? args[7] : null;
+                // 第 9 参: 运行期间把**系统默认输出**切到该片段的设备 (捕获端随之取它)。
+                // 引擎只认系统默认输出做环回捕获, 不切就只能让捕获端与某路输出同设备。
+                // **会改三角色 (连带通话设备)**, 无论成败 finally 必定切回原默认。
+                string fragDef213 = args.Length >= 9 ? args[8] : null;
                 if (secs213 < 10) secs213 = 10;
                 if (gap213 < 1) gap213 = 1;
                 if (lat213 < 10) lat213 = 10;
@@ -1583,6 +1599,22 @@ namespace StereoSplitter
 
                 int capIdxG = pickG213(fragCap213);
                 if (capIdxG < 0 && defIdG213 != null) capIdxG = idsG213.IndexOf(defIdG213);
+                // 指定了要切到的默认输出 → 捕获端强制取它 (引擎只认系统默认输出做环回捕获)
+                bool wantSwitchDefG = !string.IsNullOrEmpty(fragDef213);
+                if (wantSwitchDefG)
+                {
+                    int diG = pickG213(fragDef213);
+                    if (diG < 0)
+                    {
+                        sayG213("GROUPLIVE213 SETDEFAULT 找不到片段为 \"" + fragDef213 + "\" 的输出端点");
+                        for (int i = 0; i < idsG213.Count; i++)
+                            sayG213("GROUPLIVE213 AVAILABLE[" + i + "] " + namesG213[i]);
+                        sayG213("GROUPLIVE213 END verdict=SKIPPED");
+                        try { if (logG213 != null) logG213.Close(); } catch { }
+                        Environment.Exit(0);
+                    }
+                    capIdxG = diG;
+                }
                 int aIdxG = pickG213(fragA213);
                 int bIdxG = pickG213(fragB213);
                 if (aIdxG < 0 || bIdxG < 0)
@@ -1610,6 +1642,30 @@ namespace StereoSplitter
                 sayG213("GROUPLIVE213 CAPTURE name=" + namesG213[capIdxG] + " id=" + capIdG);
                 sayG213("GROUPLIVE213 SINK_A name=" + namesG213[aIdxG] + " id=" + idAG);
                 sayG213("GROUPLIVE213 SINK_B name=" + namesG213[bIdxG] + " id=" + idBG);
+
+                // ---- 需要时把系统默认输出切到捕获端 (引擎只认默认输出做环回捕获) ----
+                // **会改三角色 (连带通话设备)**, 无论成败 finally 必定切回原默认。
+                string origDefIdG = defIdG213;
+                bool switchedDefG = false;
+                if (wantSwitchDefG)
+                {
+                    string errDefG;
+                    bool commDefG;
+                    switchedDefG = StereoSplitter.Devices.SystemDefaultPolicy.TrySetDefault(
+                        capIdG, out errDefG, out commDefG);
+                    sayG213("GROUPLIVE213 SETDEFAULT to=" + namesG213[capIdxG] + " ok=" + switchedDefG +
+                        " commRoleSwitched=" + commDefG + " err=" + (errDefG ?? "(无)") +
+                        " orig=" + (origDefIdG ?? "(无)"));
+                    if (!switchedDefG)
+                    {
+                        sayG213("GROUPLIVE213 切默认输出失败, 不再继续 (否则捕获端仍是参与输出的那台, 与基线不可比)");
+                        sayG213("GROUPLIVE213 END verdict=SKIPPED");
+                        try { if (logG213 != null) logG213.Close(); } catch { }
+                        Environment.Exit(0);
+                    }
+                    // 等 COM 通知落地, 让引擎启动时读到的是新默认
+                    for (int i = 0; i < 30; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                }
 
                 // ---- 路由: 两台设备各送**同一对**立体声 (FL→phys0, FR→phys1) ----
                 // 这正是共享 ratio 的前提 ("所有设备送的都是同一对相关声"), 与真实左/右分离用法同组。
@@ -1639,6 +1695,16 @@ namespace StereoSplitter
                 string verdictG = "INVALID";
                 double maxDiffG = 0, lastDiffG = -1;
                 long underrunFirstG = -1, underrunLastG = 0;
+                // 稳态区间 (t >= SteadyStartSec) 的欠载首末 —— 启动期冷启动欠载不算"长期劣化",
+                // 但两个口径都输出, 不靠改口径让结果变好看。
+                const int SteadyStartSec = 60;
+                long urSteadyFirstG = -1, urSteadyLastG = 0;
+                long prevUrG = -1;
+                var urChgG = new List<string>();
+                // 组内差序列 —— 判定"发散"要看**趋势** (随时间增长), 不是绝对值:
+                // 绝对值阈值与配置强相关 (换捕获端后静态偏移就从 2ms 变 36ms), 会把稳定的静态偏移误判成发散。
+                var diffListG = new List<double>();
+                var tListG = new List<double>();
                 int samplesG = 0;
                 // 活性检测: 连续同一签名 (含捕获 tick 与各路缓冲字节) 的样本数与起始时刻
                 int sameCountG = 0, staleSinceG = -1;
@@ -1647,6 +1713,9 @@ namespace StereoSplitter
                 int[] lastBufG = new int[0];
                 bool capAliveLastG = false, sinkAliveLastG = false;
                 uint keepAwakeG = 0;
+                // 捕获端预热用的静音播放流 (只有捕获端不参与输出时才需要, 见 CAPWARM 处说明)
+                NAudio.CoreAudioApi.MMDevice capDevG = null;
+                NAudio.Wave.WasapiOut capPlayerG = null;
                 try
                 {
                     // 长跑必需品: 阻止系统待机。Modern Standby 唤醒会把全部音频端点重置一遍,
@@ -1666,10 +1735,38 @@ namespace StereoSplitter
                             DateTime.Now.ToString("HH:mm:ss") + " engine: " + why);
                     };
 
+                    // ---- 捕获端预热: 环回捕获需要目标设备上有**活动播放会话**才产数据 ----
+                    // 实测 (批215): 捕获端换成不参与输出的 Realtek 后, 环回一直"没有音频数据",
+                    // 两路缓冲全空、欠载 30 秒涨到 135 万样本 —— 测量完全无效。上一轮能跑只是因为
+                    // 捕获端恰好也是输出[2], 引擎自己在它上面播放。这里挂一个**静音**播放流补上会话。
+                    bool needWarmG = !string.Equals(capIdG, idAG, StringComparison.OrdinalIgnoreCase) &&
+                                     !string.Equals(capIdG, idBG, StringComparison.OrdinalIgnoreCase);
+                    if (needWarmG)
+                    {
+                        try
+                        {
+                            using (var enW = new NAudio.CoreAudioApi.MMDeviceEnumerator())
+                                capDevG = enW.GetDevice(capIdG);
+                            RenderStreamSettings stW = RenderStreamSettings.Create(60,
+                                capDevG.AudioClient.MixFormat.SampleRate, 2);
+                            capPlayerG = stW.CreatePlayer(capDevG);
+                            capPlayerG.Init(new SilenceProvider215(stW.ToWaveFormat()));
+                            capPlayerG.Play();
+                            sayG213("GROUPLIVE213 CAPWARM 已在捕获端 " + namesG213[capIdxG] +
+                                " 挂静音播放流 (" + stW.Describe() + "), 让环回捕获有活动会话");
+                            // 给环回一点时间开始产数据
+                            for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                        }
+                        catch (Exception ex)
+                        {
+                            sayG213("GROUPLIVE213 CAPWARM_EX " + ex.GetType().Name + ": " + ex.Message +
+                                " (继续跑; 若读数异常会自己暴露)");
+                        }
+                    }
+
                     AudioEngine.StartOutcome ocG = engG.Start(modelG, 1f, 1f, 60, lat213,
                         delegate { return false; }, capIdG);
                     sayG213("GROUPLIVE213 START outcome=" + ocG + " sinks=" + engG.SinkCount);
-
                     // 进稳态 (无音源时捕获端是静音, 但链路在跑)
                     for (int i = 0; i < 30; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
 
@@ -1721,6 +1818,18 @@ namespace StereoSplitter
                             lastDiffG = diffG;
                             if (underrunFirstG < 0) underrunFirstG = urG;
                             underrunLastG = urG;
+                            int tNowG = (int)swG.Elapsed.TotalSeconds;
+                            if (tNowG >= SteadyStartSec)
+                            {
+                                if (urSteadyFirstG < 0) urSteadyFirstG = urG;
+                                urSteadyLastG = urG;
+                            }
+                            // 欠载变化点逐条记 (带时间), 便于区分"启动期冷启动"与"运行期真实劣化"
+                            if (prevUrG >= 0 && urG != prevUrG)
+                                urChgG.Add("t=" + tNowG + "s +" + (urG - prevUrG));
+                            prevUrG = urG;
+                            diffListG.Add(diffG);
+                            tListG.Add(tNowG);
                             samplesG++;
 
                             // ---- 真实存活探测: 捕获 tick 是否推进 + 各路缓冲是否在动 ----
@@ -1771,24 +1880,55 @@ namespace StereoSplitter
                             sayG213("GROUPLIVE213 FAULT " + faultLineG);
                         }
                         long urDeltaG = underrunLastG - (underrunFirstG < 0 ? 0 : underrunFirstG);
+                        long urSteadyDeltaG = urSteadyFirstG < 0 ? 0 : urSteadyLastG - urSteadyFirstG;
                         // 冻结判据: 连续 ≥10 条样本签名完全相同 **且** 持续 ≥300 秒。
                         // 签名含捕获 tick 与各路缓冲字节 —— 引擎活着时 tick 必然推进, 所以正常稳态
                         // 不会触发; 只有"引擎死了只剩陈旧读数"才会命中 (上一轮后 95 分钟就是这种)。
                         bool staleG = sameCountG >= 10 && staleSinceG >= 0 &&
                             ((int)swG.Elapsed.TotalSeconds - staleSinceG) >= 300;
-                        // 判定阈值: 3 分钟回归门槛是 20ms (批213 自检); 长时间运行允许更大的瞬时抖动,
-                        // 但末态差持续偏大或出现新增欠载就必须报出来, 不能因为"跑完了"就判 OK。
+                        // 判定语义 (批215 起): **发散 = 组内差随时间净增长**, 不是绝对值大。
+                        // 绝对值阈值与配置强相关 —— 换捕获端后静态偏移就从 2ms 变 36~51ms, 且两次运行里
+                        // 哪一路偏高还会互换 (取决于各设备 Play()/首帧时序), 用绝对值会把稳定的静态偏移误判成发散。
+                        // 趋势: 后 1/3 均值 - 前 1/3 均值 (净增长), 以及折算成每小时的斜率
+                        double firstThirdG = 0, lastThirdG = 0, trendG = 0, slopePerHourG = 0;
+                        if (diffListG.Count >= 6)
+                        {
+                            int thirdG = diffListG.Count / 3;
+                            double sumFG = 0, sumLG = 0;
+                            for (int i = 0; i < thirdG; i++) sumFG += diffListG[i];
+                            for (int i = diffListG.Count - thirdG; i < diffListG.Count; i++) sumLG += diffListG[i];
+                            firstThirdG = sumFG / thirdG;
+                            lastThirdG = sumLG / thirdG;
+                            trendG = lastThirdG - firstThirdG;
+                            double spanHoursG = (tListG[tListG.Count - 1] - tListG[0]) / 3600.0;
+                            slopePerHourG = spanHoursG > 0 ? trendG / spanHoursG : 0;
+                        }
                         if (faultCountG > 0) verdictG = "FAULT";
                         else if (staleG) verdictG = "STALE";
-                        else if (maxDiffG > 50 || lastDiffG > 30) verdictG = "DIVERGED";
-                        else if (urDeltaG > 0) verdictG = "DEGRADED";
+                        // 发散 = 组内差**随时间净增长** (后 1/3 比前 1/3 高 10ms 以上)
+                        else if (trendG > 10) verdictG = "DIVERGED";
+                        // 静态偏移大但稳定: 不叫发散, 但声像偏移是真实影响, 单独报出来
+                        else if (lastDiffG > 50) verdictG = "OFFSET";
+                        // 欠载只看**稳态区间**增量: 启动期冷启动欠载 (蓝牙建链/首帧) 不算长期劣化。
+                        // 全程增量 urDeltaG 仍然输出, 两者不一致时以变化点明细为准。
+                        else if (urSteadyDeltaG > 0) verdictG = "DEGRADED";
                         else verdictG = "STABLE";
                         sayG213("GROUPLIVE213 SUMMARY samples=" + samplesG + " maxDiff=" +
                             maxDiffG.ToString("0") + "ms lastDiff=" + lastDiffG.ToString("0") +
-                            "ms underrunDelta=" + urDeltaG + " faults=" + faultCountG +
+                            "ms staticOffset=" + lastDiffG.ToString("0") + "ms" +
+                            " trend=" + trendG.ToString("0.0") + "ms (first1/3=" + firstThirdG.ToString("0.0") +
+                            " last1/3=" + lastThirdG.ToString("0.0") + " slope=" + slopePerHourG.ToString("0.0") +
+                            "ms/h) underrunDelta=" + urDeltaG + " underrunSteadyDelta=" + urSteadyDeltaG +
+                            " (steadyFrom=" + SteadyStartSec + "s) faults=" + faultCountG +
                             " sinksAlive=" + engG.SinkCount + " sameTail=" + sameCountG +
                             " staleSince=" + staleSinceG + "s capAliveLast=" + capAliveLastG +
                             " sinkAliveLast=" + sinkAliveLastG + " stale=" + staleG);
+                        var urSbG = new StringBuilder();
+                        for (int i = 0; i < urChgG.Count && i < 30; i++) urSbG.Append(" ").Append(urChgG[i]);
+                        sayG213("GROUPLIVE213 UNDERRUN_CHANGES count=" + urChgG.Count + urSbG.ToString());
+                        if (urDeltaG > 0 && urSteadyDeltaG == 0)
+                            sayG213("GROUPLIVE213 NOTE 欠载新增全部发生在启动期 (t<" + SteadyStartSec +
+                                "s), 稳态区间零新增");
                         if (staleG)
                             sayG213("GROUPLIVE213 STALE 自 t=" + staleSinceG + "s 起读数与存活量完全不再变化 " +
                                 "(连续 " + sameCountG + " 条): 这些样本是引擎停止后的陈旧读数, 不计入结论");
@@ -1806,8 +1946,22 @@ namespace StereoSplitter
                         try { engG.Stop(); } catch { }
                         try { engG.Dispose(); } catch { }
                     }
+                    // 捕获端预热流: 先停再放, 别把会话留在系统里
+                    if (capPlayerG != null) { try { capPlayerG.Stop(); } catch { } try { capPlayerG.Dispose(); } catch { } }
+                    if (capDevG != null) { try { capDevG.Dispose(); } catch { } }
                     // 还原执行状态: 不把 SYSTEM_REQUIRED 留在系统里 (探针结束后用户该能正常待机)
                     try { if (keepAwakeG != 0) SetThreadExecutionState(0x80000000u); } catch { }   // ES_CONTINUOUS
+                    // 还原系统默认输出 —— 切过就必须还原, 否则用户回来发现默认设备变了
+                    if (switchedDefG && origDefIdG != null)
+                    {
+                        string errBackG;
+                        bool commBackG;
+                        bool backG = StereoSplitter.Devices.SystemDefaultPolicy.TrySetDefault(
+                            origDefIdG, out errBackG, out commBackG);
+                        sayG213("GROUPLIVE213 RESTORE_DEFAULT to=" + origDefIdG + " ok=" + backG +
+                            " commRoleSwitched=" + commBackG + " err=" + (errBackG ?? "(无)") +
+                            (backG ? "" : "  <<< 默认输出未还原, 需人工在系统声音设置里改回"));
+                    }
                     try { lock (logsG) for (int i = 0; i < logsG.Count; i++) sayG213("GROUPLIVE213 LOG " + logsG[i]); }
                     catch { }
                     sayG213("GROUPLIVE213 END verdict=" + verdictG + " at=" +
@@ -10887,6 +11041,24 @@ namespace StereoSplitter
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        /// <summary>
+        /// 批215: 无限静音源 —— 只为让**环回捕获**有活动播放会话, 不出声。
+        /// <para>实测: 捕获端换成不参与输出的端点后, 环回一直"没有音频数据", 两路缓冲全空、
+        /// 欠载 30 秒涨到 135 万样本 —— 测量完全无效。上一轮能跑只是因为捕获端恰好也是输出[2],
+        /// 引擎自己在它上面播放。给捕获端挂一个静音播放流, 环回就有数据了。</para>
+        /// </summary>
+        sealed class SilenceProvider215 : NAudio.Wave.IWaveProvider
+        {
+            readonly NAudio.Wave.WaveFormat fmt;
+            public SilenceProvider215(NAudio.Wave.WaveFormat f) { fmt = f; }
+            public NAudio.Wave.WaveFormat WaveFormat { get { return fmt; } }
+            public int Read(byte[] buffer, int offset, int count)
+            {
+                Array.Clear(buffer, offset, count);   // float32 全 0 = 静音
+                return count;
+            }
+        }
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         struct RECT { public int Left, Top, Right, Bottom; }
