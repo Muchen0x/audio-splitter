@@ -942,21 +942,13 @@ namespace StereoSplitter
             bool handedOff = false;
             try
             {
-                // F-02: 共享时钟组的恢复单位必须是"组", 不能只重建这一路。
-                // 单路重建只等新管自己的预缓冲 (含额外的 PrePullGuardMs), 健康旧路已在
-                // 低水位稳态; 两路随后共享同一 ratio, 水位差没有独立控制量能消除。
-                // 返回 false 且 endpointGone=false → UI 走整链路重建, 复用 StartCore 已
-                // 验证过的"统一预缓冲 + TrimToFill + 一起起播"对齐路径。
-                // 独立组 (MemberCount==1) 仍走下面的单路重建, 其它路不断音。
-                if (rt.Group != null && rt.Group.MemberCount > 1)
-                {
-                    // 这条分支不会调用 Rebuild, dev 的所有权仍在自己手里 → 就地释放
-                    if (dev != null) { try { dev.Dispose(); } catch { } dev = null; }
-                    handedOff = true;
-                    rt.SuspendForMissingEndpoint();
-                    error = "共享时钟组需整组对齐（升级为整链路重建）";
-                    return false;
-                }
+                // 方案B (批216): 共享组**允许**单路重建 —— F-02 当初拒绝的理由是"重建后水位差没有
+                // 独立控制量能消除", 实测证明那只是"不补偿"时的结论: 新路起播时水位 = 填充目标
+                // (目标 + PrePullGuardMs), 健康路在 ≈目标, 差值是可算的常量, 重建后做一次
+                // **只削新路** 的对齐补偿即可 (见 AlignRebuiltSinkToGroup / ComputeRebuildAlignDrop)。
+                // 之所以值得: 实测 (2026-12-07 16:08) 单路堆积 289ms 时, 旧行为是把**整条链路**重建,
+                // 两路一起断音约 0.7~1.6 秒; 单路重建只让堆积那一路断一下, 健康路继续出声。
+                // 兜底仍在: 对齐不成立 (没有可参考的活跃成员) 或重建失败 → 返回 false → UI 升级整链路。
 
                 // dev 的所有权在这里转移给 rt.Rebuild: 无论成功、失败还是中途被取消,
                 // 都由它就地完整回收, 调用方不再碰 dev。F-03 原实现在失败分支用
@@ -973,6 +965,7 @@ namespace StereoSplitter
                     return false;
                 }
                 ResetStallFlag(index);
+                try { AlignRebuiltSinkToGroup(index); } catch { }
                 return true;
             }
             finally
@@ -980,6 +973,57 @@ namespace StereoSplitter
                 // 只有"尚未移交、也尚未就地释放"的端点归这里兜底
                 if (!handedOff && dev != null) { try { dev.Dispose(); } catch { } }
             }
+        }
+
+        /// <summary>
+        /// 方案B (批216): 共享组内单路重建成功后, 把**刚重建的这一路**削到与组内其它活跃成员同水位。
+        /// <para>只削新路, 绝不碰健康路 —— 健康路一旦被削, 它与其它成员的时间轴就永久错开 (F-01)。</para>
+        /// <para>参考水位取组内其它活跃成员的**最低**值: 削到最低值后, 新路与最低成员完全对齐,
+        /// 与更高的成员还差一个"组内原有离散度" (通常几毫秒), 那部分只能靠共享 ratio 一起收敛。</para>
+        /// <para>安全下限 = 本路时钟目标的一半: 其它成员若本身水位很低 (接近欠载), 就不把新路削到那么低,
+        /// 宁可留着偏差并记日志, 也不能为了对齐制造一次新的欠载。</para>
+        /// </summary>
+        void AlignRebuiltSinkToGroup(int index)
+        {
+            Action<string> Say = delegate(string m) { if (log != null) { try { log(m); } catch { } } };
+            if (index < 0 || index >= sinks.Count) return;
+            var rt = sinks[index];
+            if (rt == null) return;
+            var g = rt.Group;
+            if (g == null || !g.SharedGroupActive) return;      // 独立组本来就没有对齐问题
+            var mine = rt.Provider;
+            if (mine == null) return;
+
+            int othersMin = int.MaxValue;
+            for (int i = 0; i < sinks.Count; i++)
+            {
+                if (i == index) continue;
+                var o = sinks[i];
+                if (o == null || !ReferenceEquals(o.Group, g)) continue;
+                var op = o.Provider;
+                if (op == null) continue;                       // 停用/挂起的成员 (管线已拆) 不作参考
+                int f = op.BufferedFrames;
+                if (f > 0 && f < othersMin) othersMin = f;
+            }
+            if (othersMin == int.MaxValue)
+            {
+                Say("[对齐] 单路重建后组内没有可参考的活跃成员, 跳过对齐 (该路按自身预缓冲运行)");
+                return;
+            }
+
+            int mineFrames = mine.BufferedFrames;
+            int floor = rt.DriftTargetFrames / 2;
+            int drop = ClockGroup.ComputeRebuildAlignDrop(mineFrames, othersMin, floor);
+            if (drop <= 0)
+            {
+                Say("[对齐] 单路重建后无需削帧 (本路 " + mineFrames + " 帧 ≤ 参考 " + othersMin + " 帧)");
+                return;
+            }
+            int dropped = mine.GroupTrim(drop);
+            Say("[对齐] 单路重建后组级对齐: 本路 " + mineFrames + " 帧 → 参考 " + othersMin +
+                " 帧, 丢弃 " + dropped + " 帧" +
+                (dropped < drop ? " (请求 " + drop + ", 实际不足额)" : "") +
+                (mineFrames - dropped < othersMin ? " (受安全下限保护, 仍有残留偏差)" : ""));
         }
 
         public void Stop()

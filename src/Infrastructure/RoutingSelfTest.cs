@@ -91,6 +91,7 @@ namespace StereoSplitter
                 CaseHotUpdateAtomicity,
                 CaseRenderStreamSettings,
                 CaseRenderRateSource,
+                CaseRebuildAlign,
                 CaseControlledShutdown,
                 CaseLogLimits,
                 CaseSpecCandidate,
@@ -3051,6 +3052,64 @@ namespace StereoSplitter
         /// <para>只钉死纯函数 <see cref="MicLatencyProbe.ResolveRenderRate"/> 的边界 (不开任何端点);
         /// 真实接线由 <c>renderrate213</c> 探针用源码断言固定。</para>
         /// </summary>
+        static void CaseRebuildAlign()
+        {
+            Begin("方案B: 共享组单路重建后的组级对齐补偿 (只削新路)");
+
+            // 实测口径 (2026-12-07): 目标 100ms / 填充目标 140ms (= 目标 + PrePullGuardMs 40ms)。
+            // 48kHz 下 1ms = 48 帧。
+            int target = 100 * 48, fill = 140 * 48, healthy = 85 * 48;
+
+            Check("典型场景: 新路在填充目标、健康路在稳态 → 削掉差额",
+                ClockGroup.ComputeRebuildAlignDrop(fill, healthy, target / 2) == fill - healthy);
+
+            Check("新路已经比健康路低 → 不削 (只能等它自己涨)",
+                ClockGroup.ComputeRebuildAlignDrop(healthy, fill, target / 2) == 0 &&
+                ClockGroup.ComputeRebuildAlignDrop(healthy, healthy, target / 2) == 0);
+
+            Check("没有可参考的活跃成员 (0 / 负) → 不削, 宁可留着偏差",
+                ClockGroup.ComputeRebuildAlignDrop(fill, 0, target / 2) == 0 &&
+                ClockGroup.ComputeRebuildAlignDrop(fill, -5, target / 2) == 0);
+
+            Check("本路水位为 0 / 负 → 不削",
+                ClockGroup.ComputeRebuildAlignDrop(0, healthy, target / 2) == 0 &&
+                ClockGroup.ComputeRebuildAlignDrop(-3, healthy, target / 2) == 0);
+
+            // 健康路自己就快欠载时, 不能把新路削到那么低 —— 对齐不能制造新的欠载。
+            int veryLow = 20 * 48;
+            Check("健康路水位极低 → 夹到安全下限 (目标的一半), 残留偏差由调用方记日志",
+                ClockGroup.ComputeRebuildAlignDrop(fill, veryLow, target / 2) == fill - target / 2);
+
+            Check("安全下限为 0 (不设下限) → 允许削到与健康路完全一致",
+                ClockGroup.ComputeRebuildAlignDrop(fill, veryLow, 0) == fill - veryLow);
+
+            Check("下限高于本路水位 → 不削 (不会削成负数)",
+                ClockGroup.ComputeRebuildAlignDrop(healthy, veryLow, fill) == 0);
+
+            Check("差值只有 1 帧也要削 (对齐不设最小阈值)",
+                ClockGroup.ComputeRebuildAlignDrop(healthy + 1, healthy, target / 2) == 1);
+
+            // 方向性: 返回值恒 ≥ 0; 无参考时恒不削; **一旦削了**, 削完的水位必须不低于
+            // max(参考, 下限) —— 参考比下限高时正好对齐到参考; 参考比下限低时只能削到下限
+            // (留残留偏差), 绝不能为了对齐把刚起播的这一路削进欠载区。
+            bool sane = true;
+            int[] mines = { 0, 1, healthy, fill, fill * 2 };
+            int[] refs = { -1, 0, 1, healthy, fill, fill * 2 };
+            int[] floors = { 0, target / 2, fill };
+            foreach (int m in mines)
+                foreach (int r in refs)
+                    foreach (int f in floors)
+                    {
+                        int d = ClockGroup.ComputeRebuildAlignDrop(m, r, f);
+                        if (d < 0) sane = false;                       // 恒非负
+                        if (m - d < 0) sane = false;                   // 不会削成负水位
+                        if (r <= 0 && d != 0) sane = false;            // 无参考时恒不削
+                        if (d > 0 && m - d < Math.Max(r, f)) sane = false;   // 削完不低于 max(参考, 下限)
+                        if (d > 0 && f <= 0 && m - d != r) sane = false;     // 不设下限时正好对齐到参考
+                    }
+            Check("网格扫描: 恒非负 / 无参考不削 / 削完不低于 max(参考,下限) / 无下限时正好对齐", sane);
+        }
+
         static void CaseRenderRateSource()
         {
             Begin("校准播放采样率来源 (以真实分流捕获端为准)");

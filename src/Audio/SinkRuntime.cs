@@ -129,6 +129,8 @@ namespace StereoSplitter
         public ClockGroup Group { get { return group; } }
         /// <summary>本路在组内的成员编号, 供组级停用/激活使用。</summary>
         public int MemberId { get { return memberId; } }
+        /// <summary>时钟环稳态目标 (帧)。方案B 单路重建后的对齐补偿用它算安全下限。</summary>
+        internal int DriftTargetFrames { get { return driftTargetSamples; } }
         public bool Healthy { get; set; }
         public bool ReachedFill { get { return Buffer != null && Buffer.BufferedBytes >= FillBytes; } }
 

@@ -1971,6 +1971,623 @@ namespace StereoSplitter
                 Environment.Exit(verdictG == "STABLE" ? 0 : 1);
             }
 
+            // 批216: **走 MainForm** 的恢复路径探针 (硬件探针, 需真实声卡)。
+            //
+            // grouplive213 直连 AudioEngine, **绕过了 MainForm 的全部恢复层** —— OnSinkStalled 单路重建 /
+            // OnEngineStalled 整链路重建 / OnPowerModeChanged 唤醒重建 —— 所以两个问题两次长跑都没验证到:
+            //   ① 「端点失效 / 待机唤醒后能否自愈」: 真实使用会自愈 (代码路径在), 但从未实测;
+            //   ② 方案B「堆积路单路重建」可行性: AudioEngine.RestartSink 在共享组下**明确拒绝**单路重建
+            //      (F-02: 新路预缓冲含 PrePullGuardMs、健康旧路已在低水位稳态, 水位差无独立控制量可消除)。
+            // 本探针驱动**真实 MainForm** 启动两路共享组, 从 MainForm.engine 读状态, 观察 UI 层恢复行为。
+            //
+            // **阶段 1 (mode=start)**: 只验证基础设施 —— 能否经 MainForm 真实启动两路共享组、读到水位、
+            //   正常停止。**不改端点可见性、不切默认输出、不注入故障**, 风险最低。
+            // **阶段 2 (mode=resume / mode=stall)**: 反射调用 UI 层的恢复入口, 观察真实自愈行为 ——
+            //   resume = OnPowerModeChanged(Resume) → powerTimer(2.5s) → RestartEngine;
+            //   stall  = OnEngineStalled(why) → autoRestartCount 预算 → RestartEngine。
+            //   两者都**不改动任何系统状态** (不隐藏端点、不切默认输出、不改音量), 只驱动产品自己的恢复代码。
+            //   判定顺序最坏优先: 没注入 → 没重建 → 没回到 Running → 共享组丢了 → 捕获 tick 不动 → RECOVERED。
+            //
+            // **规格索引必须 <= 1** (立体声/单声道) 才会形成共享时钟组 —— LaneRouting: `shareClock = specIndex <= 1`;
+            // 多声道规格各设备独立组, 共享组行为不适用, 探针会自检这条前提并判 INVALID。
+            //
+            // 用法: uidump.exe mainrecover216 [模式=start|resume|stall] [秒=90] [间隔秒=10] [输出A片段] [输出B片段] [规格索引=0]
+            //   捕获端固定取系统默认输出 (引擎只认它做环回捕获), **不改默认输出**。
+            //   采样逐条落盘 <仓库根>/probe-mainrecover216.txt (append + flush)。
+            if (args.Length >= 1 && args[0] == "mainrecover216")
+            {
+                string modeM = args.Length >= 2 ? args[1] : "start";
+                int secsM = 90, gapM = 10, specM = 0;
+                if (args.Length >= 3) int.TryParse(args[2], out secsM);
+                if (args.Length >= 4) int.TryParse(args[3], out gapM);
+                string fragAM = args.Length >= 5 ? args[4] : null;
+                string fragBM = args.Length >= 6 ? args[5] : null;
+                if (args.Length >= 7) int.TryParse(args[6], out specM);
+                if (secsM < 10) secsM = 10;
+                if (gapM < 1) gapM = 1;
+
+                System.IO.StreamWriter logM = null;
+                Action<string> sayM = delegate(string m)
+                {
+                    Console.Out.WriteLine(m);
+                    try { if (logM != null) { logM.WriteLine(m); logM.Flush(); } } catch { }
+                };
+                try
+                {
+                    logM = new System.IO.StreamWriter(System.IO.Path.Combine(
+                        FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), ""),
+                        "probe-mainrecover216.txt"), true, new UTF8Encoding(false));
+                }
+                catch { logM = null; }
+
+                sayM("MAINRECOVER216 BEGIN mode=" + modeM + " secs=" + secsM + " gap=" + gapM +
+                    " specIndex=" + specM + " at=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+
+                // 模式:
+                //   start  —— 只验证"经 MainForm 能真实启动两路共享组" (阶段 1)。
+                //   resume —— 启动后反射调用 MainForm.OnPowerModeChanged(Resume), 验证
+                //             powerTimer → RestartEngine 这条**唤醒自愈**路径 (阶段 2)。
+                //   stall  —— 启动后反射调用 MainForm.OnEngineStalled(why), 验证
+                //             "引擎整体失效 → 整链路重建"路径 (与 resume 同一个 RestartEngine,
+                //             但走的是 autoRestartCount 预算与放弃/监听回归分支)。
+                // 三者都**不改动任何系统状态** (不隐藏端点、不切默认输出、不改音量)。
+                if (modeM != "start" && modeM != "resume" && modeM != "stall" && modeM != "sinkrestart")
+                {
+                    sayM("MAINRECOVER216 未实现的模式 \"" + modeM + "\" (可用: start / resume / stall / sinkrestart)");
+                    sayM("MAINRECOVER216 END verdict=SKIPPED");
+                    try { if (logM != null) logM.Close(); } catch { }
+                    Environment.Exit(0);
+                }
+
+                // ---- 选设备: 端点枚举顺序在两次运行间会变 → 按名字片段, 绝不按序号 ----
+                var enM = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+                var idsM = new List<string>();
+                var namesM = new List<string>();
+                string defIdM = null;
+                try
+                {
+                    using (var dM = enM.GetDefaultAudioEndpoint(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia))
+                        defIdM = dM == null ? null : dM.ID;
+                    var cM = enM.EnumerateAudioEndPoints(
+                        NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+                    for (int i = 0; i < cM.Count; i++)
+                    {
+                        NAudio.CoreAudioApi.MMDevice dv = null;
+                        try { dv = cM[i]; idsM.Add(dv.ID); namesM.Add(DeviceCatalog.SafeName(dv)); }
+                        catch { }
+                        finally { if (dv != null) { try { dv.Dispose(); } catch { } } }
+                    }
+                }
+                catch (Exception ex) { sayM("MAINRECOVER216 ENUM_ERR " + ex.Message); }
+                finally { try { enM.Dispose(); } catch { } }
+
+                Func<string, int> pickM = delegate(string frag)
+                {
+                    if (string.IsNullOrEmpty(frag)) return -1;
+                    for (int i = 0; i < namesM.Count; i++)
+                        if (namesM[i] != null &&
+                            namesM[i].IndexOf(frag, StringComparison.OrdinalIgnoreCase) >= 0) return i;
+                    return -1;
+                };
+
+                int capIdxM = defIdM == null ? -1 : idsM.IndexOf(defIdM);
+                int aIdxM = pickM(fragAM);
+                int bIdxM = pickM(fragBM);
+                // **产品有回环检查: 捕获设备不能与任何输出卡片相同** (MainForm 启动预检, 违反则直接
+                // "回环检查未通过" 启动失败)。所以输出 A/B 必须从**非捕获端**里选。
+                // 这一点 grouplive213 探针发现不了 —— 它直连 AudioEngine 绕过了 UI 预检,
+                // 第 1 次长跑用的"捕获端=输出[2]=3178"在真实产品里根本不允许。
+                if (aIdxM == capIdxM) aIdxM = -1;
+                if (bIdxM == capIdxM) bIdxM = -1;
+                if (aIdxM < 0 || bIdxM < 0)
+                {
+                    for (int i = 0; i < idsM.Count && (aIdxM < 0 || bIdxM < 0); i++)
+                    {
+                        if (i == capIdxM) continue;
+                        if (aIdxM < 0) { aIdxM = i; continue; }
+                        if (bIdxM < 0 && i != aIdxM) bIdxM = i;
+                    }
+                }
+                if (aIdxM < 0 || bIdxM < 0 || aIdxM == bIdxM)
+                {
+                    sayM("MAINRECOVER216 可用输出端点不足两台 (a=" + aIdxM + " b=" + bIdxM + ")");
+                    for (int i = 0; i < idsM.Count; i++) sayM("MAINRECOVER216 AVAILABLE[" + i + "] " + namesM[i]);
+                    sayM("MAINRECOVER216 END verdict=SKIPPED");
+                    try { if (logM != null) logM.Close(); } catch { }
+                    Environment.Exit(0);
+                }
+                sayM("MAINRECOVER216 CAPTURE name=" + (capIdxM >= 0 ? namesM[capIdxM] : "(无默认输出)") +
+                    " id=" + (capIdxM >= 0 ? idsM[capIdxM] : "(无)"));
+                sayM("MAINRECOVER216 SINK_A name=" + namesM[aIdxM] + " id=" + idsM[aIdxM]);
+                sayM("MAINRECOVER216 SINK_B name=" + namesM[bIdxM] + " id=" + idsM[bIdxM]);
+
+                // ---- 隔离配置目录: 不污染用户真实配置 (与 hwr4default210 同一做法) ----
+                string dirM = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                    "audio-splitter-mr216-" + Guid.NewGuid().ToString("N"));
+                System.IO.Directory.CreateDirectory(dirM);
+                Type apM = typeof(StereoSplitter.Infrastructure.AppPaths);
+                Action<string, object> setM = (fn, v) =>
+                    apM.GetField(fn, BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, v);
+                setM("dataDir", dirM); setM("portable", true);
+                setM("resolved", true); setM("resolveNote", null);
+
+                MainForm mfM = null;
+                string verdictM = "FAIL";
+                bool startedM = false, groupSharedM = false, stoppedM = false;
+                int samplesM = 0;
+                // 阶段 2 (resume / stall) 的观测量: 注入是否发生、引擎是否真的换代、
+                // 重建后共享组是否还在、捕获 tick 是否还在动。
+                bool injectedM = false, engineChangedM = false, groupSharedAfterM = false, capTickMovedM = false;
+                string stateEndM = "";
+                bool runningEndM = false;
+                int postInjectSamplesM = 0;
+                int injectAtM = Math.Min(15, Math.Max(5, secsM / 3));
+                bool warmedM = false;
+                NAudio.CoreAudioApi.MMDevice capDevM = null;
+                NAudio.Wave.WasapiOut capPlayerM = null;
+                string sessionLogPathM = null;
+                // sinkrestart 模式 (方案B) 的观测量
+                bool rsOkM = false, rsDoneM = false, rsGoneM = false;
+                string rsErrM = null;
+                int rsIdxM = -1, rsDiffEndM = -1;
+                long rsHealthyUrDeltaM = 0, rsRebuiltUrDeltaM = 0;
+                long[] rsUrAtInjectM = null;
+                try
+                {
+                    mfM = new MainForm();
+                    mfM.StartPosition = FormStartPosition.Manual;
+                    mfM.Location = new Point(160, 120);
+                    mfM.Show();
+                    for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                    // 规格索引: 必须 <= 1 才会共享时钟组。
+                    // cmbSpec / cmbDefault 的声明类型是 RoundedCombo (自绘 Control, **不继承 ComboBox**),
+                    // 所以 `as ComboBox` 一定是 null —— 必须用反射读写 SelectedIndex / Items。
+                    object rawSpecM = Field(mfM, "cmbSpec");
+                    Func<object, string, object> propM = delegate(object o, string pn)
+                    {
+                        if (o == null) return null;
+                        var pp = o.GetType().GetProperty(pn,
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        return pp == null ? null : pp.GetValue(o, null);
+                    };
+                    Func<object, int> selOfM = delegate(object o)
+                    {
+                        object v = propM(o, "SelectedIndex");
+                        return v is int ? (int)v : -1;
+                    };
+                    Action<object, int> setSelM = delegate(object o, int v)
+                    {
+                        if (o == null) return;
+                        var pp = o.GetType().GetProperty("SelectedIndex",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (pp != null && pp.CanWrite) pp.SetValue(o, v, null);
+                    };
+                    object itemsSpecM = propM(rawSpecM, "Items");
+                    int itemsCntM = (itemsSpecM is System.Collections.ICollection)
+                        ? ((System.Collections.ICollection)itemsSpecM).Count : -1;
+                    sayM("MAINRECOVER216 SPEC raw=" + (rawSpecM == null ? "(null)" : rawSpecM.GetType().Name) +
+                        " items=" + itemsCntM + " selBefore=" + selOfM(rawSpecM));
+                    if (itemsCntM > 0 && specM >= 0 && specM < itemsCntM) setSelM(rawSpecM, specM);
+                    sayM("MAINRECOVER216 SPEC index=" + selOfM(rawSpecM) +
+                        " shareClockExpect=" + (specM <= 1));
+
+                    // 捕获端 = 当前系统默认输出 (引擎只认它做环回捕获)
+                    object rawDefM = Field(mfM, "cmbDefault");
+                    var catM = Field(mfM, "catalog") as DeviceCatalog;
+                    if (rawDefM != null && catM != null && capIdxM >= 0)
+                    {
+                        int ci = catM.IndexOf(idsM[capIdxM]);
+                        if (ci >= 0) setSelM(rawDefM, ci);
+                    }
+                    sayM("MAINRECOVER216 CAPTURE_SEL index=" + selOfM(rawDefM));
+
+                    // 两张卡片绑定两台输出设备 —— **先清空界面默认卡片** (否则会带着默认绑定的设备一起启动,
+                    // 实测会打出 4 个车道并可能触发回环检查)。SyncLanesFromCards 以控件为权威源。
+                    var modelsM = Field(mfM, "models") as System.Collections.IList;
+                    if (modelsM != null)
+                    {
+                        int beforeM = modelsM.Count;
+                        modelsM.Clear();
+                        modelsM.Add(new OutputCardModel { DeviceId = idsM[aIdxM], DelayMs = 0, Volume = 100, Mute = false, Multi = false });
+                        modelsM.Add(new OutputCardModel { DeviceId = idsM[bIdxM], DelayMs = 0, Volume = 100, Mute = false, Multi = false });
+                        var rcM = typeof(MainForm).GetMethod("RebuildCards", BindingFlags.Instance | BindingFlags.NonPublic);
+                        if (rcM != null) rcM.Invoke(mfM, null);
+                        sayM("MAINRECOVER216 CARDS before=" + beforeM + " after=" + modelsM.Count);
+                    }
+                    for (int i = 0; i < 12; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+
+                    // ---- 捕获端预热: 环回捕获需要目标设备上有**活动播放会话**才产数据 ----
+                    // 实测: 捕获端不参与输出且上面没有播放会话时, 产品会「按静音启动」, 水位恒 0ms、
+                    // 欠载暴涨、LastCaptureTick 恒 0 —— 这样"重建成功"只被**结构性**验证 (引擎换代、
+                    // 状态回到 Running、共享组还在), 没有**声学**证据。挂一个静音播放流补上会话。
+                    // 静音流不出声; 它只是让环回有数据可抓, 与被测的恢复逻辑无关。
+                    try
+                    {
+                        using (var enW = new NAudio.CoreAudioApi.MMDeviceEnumerator())
+                            capDevM = enW.GetDevice(idsM[capIdxM]);
+                        RenderStreamSettings stW = RenderStreamSettings.Create(60,
+                            capDevM.AudioClient.MixFormat.SampleRate, 2);
+                        capPlayerM = stW.CreatePlayer(capDevM);
+                        capPlayerM.Init(new SilenceProvider215(stW.ToWaveFormat()));
+                        capPlayerM.Play();
+                        warmedM = true;
+                        sayM("MAINRECOVER216 CAPWARM 已在捕获端 " + namesM[capIdxM] +
+                            " 挂静音播放流 (" + stW.Describe() + ")");
+                        for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                    }
+                    catch (Exception ex)
+                    {
+                        sayM("MAINRECOVER216 CAPWARM_EX " + ex.GetType().Name + ": " + ex.Message +
+                            " (继续跑; 水位/capTick 若异常会自己暴露)");
+                    }
+
+                    // 真实启动 (走 BtnStart_Click, 含 AutoConfigure 与端点绑定)
+                    var btnM = typeof(MainForm).GetMethod("BtnStart_Click", BindingFlags.Instance | BindingFlags.NonPublic);
+                    if (btnM == null) throw new InvalidOperationException("找不到 BtnStart_Click");
+                    btnM.Invoke(mfM, new object[] { mfM, EventArgs.Empty });
+                    for (int i = 0; i < 60; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+
+                    object stateM = Field(mfM, "state");
+                    startedM = stateM != null && stateM.ToString() == "Running";
+                    var engM = Field(mfM, "engine") as AudioEngine;
+                    sayM("MAINRECOVER216 START state=" + stateM + " running=" + Field(mfM, "running") +
+                        " engine=" + (engM == null ? "(null)" : "ok") +
+                        " sinks=" + (engM == null ? -1 : engM.SinkCount));
+
+                    if (engM != null && engM.SinkCount >= 2)
+                    {
+                        // 共享组前提自检: 两路同 ClockGroupId 且 SharedGroupActive
+                        var sbG = new System.Text.StringBuilder();
+                        string gid0 = null; bool same = true;
+                        for (int i = 0; i < engM.SinkCount; i++)
+                        {
+                            SinkRuntime rt = engM.SinkAt(i);
+                            string gid = (rt == null || rt.Spec == null) ? "(无)" : (rt.Spec.ClockGroupId ?? "");
+                            bool act = rt != null && rt.Group != null && rt.Group.SharedGroupActive;
+                            if (i == 0) gid0 = gid; else if (gid != gid0) same = false;
+                            sbG.Append(" [").Append(i).Append("]gid=").Append(gid).Append("/shared=").Append(act);
+                        }
+                        groupSharedM = same && !string.IsNullOrEmpty(gid0);
+                        sayM("MAINRECOVER216 GROUP" + sbG.ToString() + " same=" + same +
+                            " groupShared=" + groupSharedM);
+
+                        // 采样: 每轮**重新取** MainForm.engine —— 重建后旧引擎已 Dispose,
+                        // 继续读它要么抛异常、要么读到陈旧值 (grouplive213 第 1 次长跑就是栽在
+                        // "引擎死后读数冻结 95 分钟" 上, 这次必须让引擎换代的证据落在日志里)。
+                        Func<string, int> readIntM = delegate(string fn)
+                        {
+                            object v = Field(mfM, fn);
+                            return v is int ? (int)v : -1;
+                        };
+                        var swM = System.Diagnostics.Stopwatch.StartNew();
+                        AudioEngine engNowM = engM;
+                        int genBeforeM = readIntM("engineGeneration");
+                        long capPrevM = -1;
+                        List<AudioEngine.WaterReading> lastRdM = null;
+                        while (swM.Elapsed.TotalSeconds < secsM)
+                        {
+                            var curM = Field(mfM, "engine") as AudioEngine;
+                            object stM = Field(mfM, "state");
+                            int genM = readIntM("engineGeneration");
+                            if (curM != null && !ReferenceEquals(curM, engNowM))
+                            {
+                                engineChangedM = true;
+                                engNowM = curM;
+                                sayM("MAINRECOVER216 ENGINE_CHANGED t=" + (int)swM.Elapsed.TotalSeconds +
+                                    "s gen=" + genBeforeM + "->" + genM + " state=" + stM +
+                                    " sinks=" + curM.SinkCount);
+                            }
+
+                            var sbW = new System.Text.StringBuilder();
+                            int rdCntM = -1;
+                            long capTickM = -1;
+                            if (curM != null)
+                            {
+                                try
+                                {
+                                    List<AudioEngine.WaterReading> rd;
+                                    bool okW = curM.TryWaterReadings(out rd);
+                                    rdCntM = okW ? rd.Count : -1;
+                                    if (okW) lastRdM = rd;
+                                    if (okW)
+                                        for (int i = 0; i < rd.Count; i++)
+                                            sbW.Append(" ").Append(rd[i].Label).Append('=').Append(rd[i].RegMs)
+                                              .Append("ms/t").Append(rd[i].TargetMs).Append("/ur").Append(rd[i].Underrun);
+                                    capTickM = curM.LastCaptureTick;
+                                }
+                                catch (Exception ex) { sbW.Append(" READ_EX=").Append(ex.GetType().Name); }
+                            }
+                            // 捕获 tick 必须真的在动 —— 这是"引擎活着"的独立证据 (不看水位读数)
+                            if (capPrevM >= 0 && capTickM != capPrevM) capTickMovedM = true;
+                            capPrevM = capTickM;
+
+                            sayM("MAINRECOVER216 SAMPLE t=" + (int)swM.Elapsed.TotalSeconds +
+                                "s state=" + stM + " gen=" + genM + " readings=" + rdCntM + sbW.ToString() +
+                                " capTick=" + capTickM + " autoRestart=" + readIntM("autoRestartCount"));
+                            samplesM++;
+                            if (injectedM) postInjectSamplesM++;
+
+                            // 注入 (只做一次, 且必须等启动稳定后再做 —— 启动期重建会与启动流程抢端点)
+                            if (!injectedM && swM.Elapsed.TotalSeconds >= injectAtM && modeM != "start")
+                            {
+                                injectedM = true;
+                                try
+                                {
+                                    if (modeM == "resume")
+                                    {
+                                        var pmM = typeof(MainForm).GetMethod("OnPowerModeChanged",
+                                            BindingFlags.Instance | BindingFlags.NonPublic);
+                                        if (pmM == null) throw new InvalidOperationException("找不到 OnPowerModeChanged");
+                                        var argM = new Microsoft.Win32.PowerModeChangedEventArgs(
+                                            Microsoft.Win32.PowerModes.Resume);
+                                        pmM.Invoke(mfM, new object[] { mfM, argM });
+                                        sayM("MAINRECOVER216 INJECT resume at t=" +
+                                            (int)swM.Elapsed.TotalSeconds + "s (OnPowerModeChanged(Resume))");
+                                    }
+                                    else if (modeM == "stall")
+                                    {
+                                        var esM = typeof(MainForm).GetMethod("OnEngineStalled",
+                                            BindingFlags.Instance | BindingFlags.NonPublic);
+                                        if (esM == null) throw new InvalidOperationException("找不到 OnEngineStalled");
+                                        esM.Invoke(mfM, new object[] { "探针注入: 模拟整链路失效" });
+                                        sayM("MAINRECOVER216 INJECT stall at t=" +
+                                            (int)swM.Elapsed.TotalSeconds + "s (OnEngineStalled)");
+                                    }
+                                    else
+                                    {
+                                        // sinkrestart: 直接调引擎的 RestartSink, 验证方案B ——
+                                        // 共享组内**单路**重建 + 重建后组级对齐补偿。
+                                        // 目标选当前水位最高的那一路 (最接近真实的"堆积路")。
+                                        // 必须在后台线程调: RestartSink 会持生命周期锁并等预缓冲 (最长约 5 秒)。
+                                        if (curM == null || lastRdM == null || lastRdM.Count < 2)
+                                            throw new InvalidOperationException("没有可用的两路读数, 无法选目标");
+                                        int tgtM = 0;
+                                        for (int i = 1; i < lastRdM.Count; i++)
+                                            if (lastRdM[i].RegMs > lastRdM[tgtM].RegMs) tgtM = i;
+                                        rsIdxM = tgtM;
+                                        rsUrAtInjectM = new long[lastRdM.Count];
+                                        for (int i = 0; i < lastRdM.Count; i++) rsUrAtInjectM[i] = lastRdM[i].Underrun;
+                                        var engSnapM = curM;
+                                        int idxSnapM = tgtM;
+                                        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                                        {
+                                            string e2 = null; bool g2 = false; bool ok2 = false;
+                                            try { ok2 = engSnapM.RestartSink(idxSnapM, out e2, out g2); }
+                                            catch (Exception ex2) { e2 = ex2.GetType().Name + ": " + ex2.Message; }
+                                            rsOkM = ok2; rsErrM = e2; rsGoneM = g2; rsDoneM = true;
+                                        });
+                                        sayM("MAINRECOVER216 INJECT sinkrestart at t=" +
+                                            (int)swM.Elapsed.TotalSeconds + "s target=[" + tgtM + "] regMs=" +
+                                            lastRdM[tgtM].RegMs + " (RestartSink, 方案B)");
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    sayM("MAINRECOVER216 INJECT_EX " + ex.GetType().Name + " " + ex.Message);
+                                }
+                            }
+
+                            for (int wM = 0; wM < gapM * 10 && swM.Elapsed.TotalSeconds < secsM; wM++)
+                            { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                        }
+
+                        // 循环结束后再确认一次: 重建后的**新引擎**上共享组是否仍然成立。
+                        // 重建若把共享组打散 (各路独立组), 方案 B 与"自愈"结论都要重新判。
+                        stateEndM = (Field(mfM, "state") ?? "(null)").ToString();
+                        runningEndM = Field(mfM, "running") as bool? ?? false;
+
+                        if (modeM == "sinkrestart")
+                        {
+                            // 等后台 RestartSink 收尾 (它可能还在等预缓冲), 再补采几条让对齐稳定下来。
+                            for (int i = 0; i < 100 && !rsDoneM; i++)
+                            { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                            for (int i = 0; i < 6; i++)
+                            {
+                                Application.DoEvents(); System.Threading.Thread.Sleep(1000);
+                                var eM2 = Field(mfM, "engine") as AudioEngine;
+                                if (eM2 == null) continue;
+                                try
+                                {
+                                    List<AudioEngine.WaterReading> rd2;
+                                    if (eM2.TryWaterReadings(out rd2) && rd2 != null && rd2.Count >= 2)
+                                    {
+                                        lastRdM = rd2;
+                                        var sb2 = new System.Text.StringBuilder();
+                                        for (int k = 0; k < rd2.Count; k++)
+                                            sb2.Append(" ").Append(rd2[k].Label).Append('=').Append(rd2[k].RegMs)
+                                               .Append("ms/t").Append(rd2[k].TargetMs).Append("/ur").Append(rd2[k].Underrun);
+                                        sayM("MAINRECOVER216 POST t=+" + (i + 1) + "s readings=" + rd2.Count + sb2.ToString());
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (lastRdM != null && lastRdM.Count >= 2 && rsIdxM >= 0 && rsUrAtInjectM != null)
+                            {
+                                int otherM = rsIdxM == 0 ? 1 : 0;
+                                rsDiffEndM = Math.Abs(lastRdM[rsIdxM].RegMs - lastRdM[otherM].RegMs);
+                                rsHealthyUrDeltaM = lastRdM[otherM].Underrun - rsUrAtInjectM[otherM];
+                                rsRebuiltUrDeltaM = lastRdM[rsIdxM].Underrun - rsUrAtInjectM[rsIdxM];
+                            }
+                            sayM("MAINRECOVER216 SINKRESTART done=" + rsDoneM + " ok=" + rsOkM +
+                                " gone=" + rsGoneM + " err=" + (rsErrM ?? "(无)") +
+                                " target=[" + rsIdxM + "] diffEnd=" + rsDiffEndM + "ms" +
+                                " healthyUrDelta=" + rsHealthyUrDeltaM +
+                                " rebuiltUrDelta=" + rsRebuiltUrDeltaM);
+                        }
+
+                        var finM = Field(mfM, "engine") as AudioEngine;
+                        if (finM != null && finM.SinkCount >= 2)
+                        {
+                            string g0F = null; bool sameF = true;
+                            var sbF = new System.Text.StringBuilder();
+                            for (int i = 0; i < finM.SinkCount; i++)
+                            {
+                                SinkRuntime rt = finM.SinkAt(i);
+                                string gid = (rt == null || rt.Spec == null) ? "(无)" : (rt.Spec.ClockGroupId ?? "");
+                                bool act = rt != null && rt.Group != null && rt.Group.SharedGroupActive;
+                                if (i == 0) g0F = gid; else if (gid != g0F) sameF = false;
+                                sbF.Append(" [").Append(i).Append("]gid=").Append(gid).Append("/shared=").Append(act);
+                            }
+                            groupSharedAfterM = sameF && !string.IsNullOrEmpty(g0F);
+                            sayM("MAINRECOVER216 GROUP_AFTER" + sbF.ToString() + " same=" + sameF +
+                                " groupShared=" + groupSharedAfterM + " state=" + stateEndM +
+                                " running=" + runningEndM + " sinks=" + finM.SinkCount);
+                        }
+                        else
+                        {
+                            sayM("MAINRECOVER216 GROUP_AFTER 引擎为空或不足两路 (engine=" +
+                                (finM == null ? "(null)" : "ok") + " sinks=" +
+                                (finM == null ? -1 : finM.SinkCount) + ") state=" + stateEndM);
+                        }
+                    }
+                    else
+                    {
+                        sayM("MAINRECOVER216 启动后无两路 sink, 无法验证共享组");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    sayM("MAINRECOVER216 EX " + ex.GetType().Name + " " + ex.Message);
+                    try { sayM("MAINRECOVER216 STACK " + ex.StackTrace); } catch { }
+                }
+                finally
+                {
+                    // UI 日志要在关窗之前读 (恢复路径的证据都在这里)。
+                    // txtLog 的声明类型是 LogTextBox (自定义), 不是 TextBox → 用反射取 Text。
+                    try
+                    {
+                        object rawLogM = Field(mfM, "txtLog");
+                        if (rawLogM != null)
+                        {
+                            var pt = rawLogM.GetType().GetProperty("Text",
+                                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                            string logText = pt == null ? null : (pt.GetValue(rawLogM, null) as string);
+                            if (logText != null)
+                            {
+                                var lines = logText.Replace("\r\n", "\n").Split('\n');
+                                int from = Math.Max(0, lines.Length - 40);
+                                for (int i = from; i < lines.Length; i++)
+                                    if (lines[i].Trim().Length > 0)
+                                        sayM("MAINRECOVER216 UI_LOG " + lines[i]);
+                            }
+                            else sayM("MAINRECOVER216 UI_LOG 取不到 Text (type=" + rawLogM.GetType().Name + ")");
+                        }
+                        else sayM("MAINRECOVER216 UI_LOG txtLog 字段取不到");
+                    }
+                    catch (Exception ex) { sayM("MAINRECOVER216 UI_LOG_EX " + ex.Message); }
+
+                    // SessionLog 落盘文件才是**权威**证据: 实测 txtLog 的 Text 会漏掉重建期那几行
+                    // (唤醒注入后 16:05:11 的"[恢复] 系统已从休眠唤醒"在 txtLog 里根本没出现,
+                    // 但 SessionLog 里有), 所以这里把落盘日志的尾部整段抄进探针输出。
+                    try
+                    {
+                        string logDirM = System.IO.Path.Combine(dirM, "log");
+                        if (System.IO.Directory.Exists(logDirM))
+                        {
+                            string[] fsM = System.IO.Directory.GetFiles(logDirM, "session_*.log");
+                            if (fsM.Length > 0)
+                            {
+                                Array.Sort(fsM, StringComparer.Ordinal);
+                                sessionLogPathM = fsM[fsM.Length - 1];
+                                // 产品进程可能还开着这个文件 → 必须共享读, 否则直接抛 IOException
+                                string[] slM;
+                                using (var fsL = new System.IO.FileStream(sessionLogPathM,
+                                    System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                                    System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                                using (var srL = new System.IO.StreamReader(fsL, Encoding.UTF8))
+                                {
+                                    var tmpL = new List<string>();
+                                    string lnL;
+                                    while ((lnL = srL.ReadLine()) != null) tmpL.Add(lnL);
+                                    slM = tmpL.ToArray();
+                                }
+                                int fromM = Math.Max(0, slM.Length - 80);
+                                sayM("MAINRECOVER216 SESSION_LOG file=" + sessionLogPathM +
+                                    " lines=" + slM.Length + " (抄录末 " + (slM.Length - fromM) + " 行)");
+                                for (int i = fromM; i < slM.Length; i++)
+                                    if (slM[i].Trim().Length > 0)
+                                        sayM("MAINRECOVER216 SESSION_LOG_LINE " + slM[i]);
+                            }
+                            else sayM("MAINRECOVER216 SESSION_LOG 目录里没有 session_*.log");
+                        }
+                        else sayM("MAINRECOVER216 SESSION_LOG 目录不存在: " + logDirM);
+                    }
+                    catch (Exception ex) { sayM("MAINRECOVER216 SESSION_LOG_EX " + ex.Message); }
+
+                    // 正常停止 (finally 必定执行, 避免遗留进程占着端点)
+                    try
+                    {
+                        if (mfM != null)
+                        {
+                            var stopM = typeof(MainForm).GetMethod("StopEngine", BindingFlags.Instance | BindingFlags.NonPublic);
+                            if (stopM != null) { stopM.Invoke(mfM, null); stoppedM = true; }
+                            for (int i = 0; i < 30; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
+                        }
+                    }
+                    catch (Exception ex) { sayM("MAINRECOVER216 STOP_EX " + ex.Message); }
+
+                    // 静音预热流必须在产品停流之后再拆 (先拆会让捕获端瞬间失去会话)
+                    try
+                    {
+                        if (capPlayerM != null) { capPlayerM.Stop(); capPlayerM.Dispose(); capPlayerM = null; }
+                        if (capDevM != null) { capDevM.Dispose(); capDevM = null; }
+                    }
+                    catch (Exception ex) { sayM("MAINRECOVER216 CAPWARM_STOP_EX " + ex.Message); }
+
+                    try { if (mfM != null) { mfM.Close(); mfM.Dispose(); } } catch { }
+
+                    if (!startedM) verdictM = "FAIL_START";
+                    else if (!groupSharedM) verdictM = "INVALID";   // 规格索引 >1 等导致没形成共享组
+                    else if (samplesM <= 0) verdictM = "FAIL_NO_SAMPLE";
+                    else if (!stoppedM) verdictM = "FAIL_STOP";
+                    else if (modeM == "start") verdictM = "OK";
+                    else if (modeM == "sinkrestart")
+                    {
+                        // 方案B 的判定: 引擎必须**接受**共享组单路重建; 健康路必须全程没断音
+                        // (欠载零新增); 重建后两路水位差必须回到对齐范围。
+                        if (!injectedM) verdictM = "FAIL_NO_INJECT";
+                        else if (!rsDoneM) verdictM = "FAIL_RS_TIMEOUT";
+                        else if (!rsOkM) verdictM = "FAIL_RS_REFUSED";
+                        else if (!groupSharedAfterM) verdictM = "FAIL_GROUP_LOST";
+                        else if (rsHealthyUrDeltaM > 0) verdictM = "FAIL_HEALTHY_INTERRUPTED";
+                        else if (rsDiffEndM < 0) verdictM = "FAIL_NO_POST_READING";
+                        else if (rsDiffEndM > 20) verdictM = "FAIL_NOT_ALIGNED";
+                        else verdictM = "RECOVERED";
+                    }
+                    // —— 以下只对 resume / stall ——
+                    // 判定顺序刻意"最坏优先": 没重建 ≠ 重建失败, 但两者都必须报出来,
+                    // 绝不能因为"跑完了"就判 OK。
+                    else if (!injectedM) verdictM = "FAIL_NO_INJECT";
+                    else if (postInjectSamplesM <= 0) verdictM = "FAIL_NO_POST_SAMPLE";
+                    else if (!engineChangedM) verdictM = "FAIL_NO_REBUILD";
+                    else if (stateEndM != "Running" || !runningEndM) verdictM = "FAIL_NOT_RUNNING";
+                    else if (!groupSharedAfterM) verdictM = "FAIL_GROUP_LOST";
+                    // 捕获 tick 不动有两种可能, 必须分开报:
+                    //   预热成功却不动 → 真的没在抓 (FAIL_STALE);
+                    //   预热没挂上 → 只是没有活动播放会话, 结构性自愈已确认, 声学未验证。
+                    else if (!capTickMovedM) verdictM = warmedM ? "FAIL_STALE" : "RECOVERED_NO_AUDIO";
+                    else verdictM = "RECOVERED";
+
+                    sayM("MAINRECOVER216 SUMMARY mode=" + modeM + " started=" + startedM +
+                        " groupShared=" + groupSharedM + " samples=" + samplesM + " stopped=" + stoppedM +
+                        " warmed=" + warmedM + " injected=" + injectedM +
+                        " postInjectSamples=" + postInjectSamplesM +
+                        " engineChanged=" + engineChangedM + " stateEnd=" + stateEndM +
+                        " runningEnd=" + runningEndM + " groupSharedAfter=" + groupSharedAfterM +
+                        " capTickMoved=" + capTickMovedM + " sessionLog=" + (sessionLogPathM ?? "(无)") +
+                        (modeM == "sinkrestart"
+                            ? " rsOk=" + rsOkM + " rsIdx=" + rsIdxM + " rsDiffEnd=" + rsDiffEndM +
+                              "ms rsHealthyUrDelta=" + rsHealthyUrDeltaM + " rsRebuiltUrDelta=" + rsRebuiltUrDeltaM
+                            : ""));
+                    sayM("MAINRECOVER216 END verdict=" + verdictM + " at=" +
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    try { if (logM != null) logM.Close(); } catch { }
+                }
+                Environment.Exit(verdictM == "OK" || verdictM == "RECOVERED" || verdictM == "RECOVERED_NO_AUDIO" ? 0 : 1);
+            }
+
             // 批210: R4 —— 运行中把系统默认输出切到第三方设备再切回。
             // 走真实窗体的完整链路: 启动分流 (含端点音量绑定) → 真实切走默认输出 →
             // 验证 ① 分流不停 ② 音量绑定解除且原音量已还原 ③ 记住期望捕获设备 →

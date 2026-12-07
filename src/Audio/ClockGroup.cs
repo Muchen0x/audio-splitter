@@ -346,6 +346,34 @@ namespace StereoSplitter
         /// 静默错位比错位本身更危险。返回等量化后的共同丢弃帧数 (每个成员都至少丢了这么多;
         /// 0 = 全没丢成)。只在持有 trimSync 时调用 (直接由 selftest 调用时单线程即可)。
         /// </summary>
+        /// <summary>
+        /// 方案B (批216): 共享组内**单路重建**后的组级对齐补偿 —— 纯计算, 不碰任何缓冲, 便于自检。
+        /// <para>背景: F-02 原本禁止共享组单路重建, 理由是"新路预缓冲含 PrePullGuardMs、健康旧路已在
+        /// 低水位稳态, 两路共享同一 ratio → 水位差没有独立控制量能消除"。实测 (2026-12-07) 证明这个
+        /// 理由只对"不补偿"成立: 重建后新路水位 = 填充目标 (目标+PrePullGuardMs), 而健康路在 ≈目标,
+        /// 差值是可算的常量, **一次性的对齐削帧就能消掉**, 不需要独立控制量。</para>
+        /// <para>方向只有一种: **只削刚重建的那一路**, 绝不碰健康路 —— F-01 禁止的是"只动一路导致
+        /// 相对时间轴永久错位", 而这里削的正是错位本身 (把新路拉回到与健康路同一条捕获时间轴)。</para>
+        /// <para>参数: <paramref name="mineFrames"/> = 刚重建那一路的当前帧数;
+        /// <paramref name="othersMinFrames"/> = 组内其它**活跃**成员的最低帧数 (0/负 = 没有可参考的成员);
+        /// <paramref name="floorFrames"/> = 安全下限, 不把刚起播的这一路削到可能欠载。</para>
+        /// <para>返回应丢弃的帧数 (0 = 不削)。</para>
+        /// </summary>
+        public static int ComputeRebuildAlignDrop(int mineFrames, int othersMinFrames, int floorFrames)
+        {
+            // 没有可参考的成员 (其它路都停用/挂起) → 无从对齐, 宁可留着偏差也不能瞎削。
+            if (othersMinFrames <= 0) return 0;
+            if (mineFrames <= 0) return 0;
+            int drop = mineFrames - othersMinFrames;
+            if (drop <= 0) return 0;                 // 新路本来就比健康路低 → 只能等它自己涨, 不削
+            if (floorFrames > 0 && mineFrames - drop < floorFrames)
+            {
+                drop = mineFrames - floorFrames;     // 夹到安全下限, 残留偏差由调用方记日志
+                if (drop <= 0) return 0;
+            }
+            return drop;
+        }
+
         internal int CompensateTrim(int[] ids, int[] dropped, int cnt)
         {
             if (ids == null || dropped == null || cnt <= 0) return 0;

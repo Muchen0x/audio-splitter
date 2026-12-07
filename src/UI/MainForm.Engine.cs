@@ -1051,26 +1051,18 @@ namespace StereoSplitter
             int now = Environment.TickCount;
             EnsureSinkRestartArrays(eng.SinkCount);
 
-            // 批180: 共享时钟组的恢复单位必须是"组", 单路重建会被引擎拒绝 (AudioEngine.RestartSink
-            // 里"共享时钟组需整组对齐"分支), 所以这里直接走整链路重建, 省掉"单路重建→被拒→升级"
-            // 那两层注定失败的尝试与重复日志。独立组 (SharedGroupActive=false) 仍走单路重建。
-            // 批180: 先过这两个守卫再决定是否走共享组分支 —— 已在等该路回归 / 该路正在重建时,
-            // 看门狗的重复上报不能触发整链路重建 (会拆掉正在正常出声的其它路)。
+            // 批180 曾在这里把共享时钟组直接升级为整链路重建 (当时引擎 F-02 拒绝共享组单路重建)。
+            // 方案B (批216) 起引擎已支持"共享组单路重建 + 重建后组级对齐补偿", 所以这里不再短路:
+            // 走下面的单路重建, 让引擎自己决定 —— 成功则健康路全程不断音; 引擎判定对齐不成立或
+            // 重建失败时返回 false, BeginSinkRestart 的失败分支会升级为整链路重建 (兜底没丢)。
+            // 独立组 (SharedGroupActive=false) 行为与原来完全一致。
             if (sinkRetryPending.Contains(index) || sinkRestarting[index]) return;
             if (sinkRestartTick[index] != 0 && unchecked(now - sinkRestartTick[index]) < SinkRestartMinGapMs)
                 return;     // 刚重建过, 给它稳定时间
 
-            var stalledRt = eng.SinkAt(index);
-            if (stalledRt != null && stalledRt.Group != null && stalledRt.Group.SharedGroupActive)
-            {
-                Log("[错误] " + why + " → 该路在共享时钟组内, 恢复单位是整组 → 直接重建整条链路");
-                // 批180: 消费速率类故障本质是设备跟不上当前延迟档, 重建治标不治本 → 给可操作建议
-                HintSlowSink();
-                Array.Clear(sinkRestartCount, 0, sinkRestartCount.Length);
-                Array.Clear(sinkRestartTick, 0, sinkRestartTick.Length);
-                OnEngineStalled(why);
-                return;
-            }
+            // 批180: 消费速率类故障本质是设备跟不上当前延迟档, 重建治标不治本 → 给可操作建议。
+            // 以前只在共享组分支里提示; 方案B 之后单路重建也可能是堆积触发, 所以统一提示。
+            HintSlowSink();
 
             if (sinkRestartCount[index] >= MaxSinkRestart)
             {
