@@ -726,6 +726,52 @@ namespace StereoSplitter
                 Environment.Exit(all217 ? 0 : 1);
             }
 
+            // 批219: 发声实测长跑接线。纯函数数学已由自检 CaseToneSweep 覆盖；这里固定
+            // "第10参→扫频源→toneWarm 标记→字节搬运" 的接线，防止长跑时退化成静音却无人发现。
+            if (args.Length >= 1 && args[0] == "grouplivesweep219")
+            {
+                bool all219 = true;
+                Action<string, bool> check219 = (name, ok) =>
+                {
+                    all219 &= ok;
+                    Console.Out.WriteLine("GROUPLIVESWEEP219 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 纯函数产出（不碰声卡）
+                int hz219;
+                float s0 = StereoSplitter.Infrastructure.ToneSweep.Sample(0, 48000, out hz219);
+                check219("第0段 440Hz 且段首零", hz219 == 440 && Math.Abs(s0) < 1e-6);
+                StereoSplitter.Infrastructure.ToneSweep.Sample(96000, 48000, out hz219);
+                check219("第2秒切到 1000Hz", hz219 == 1000);
+                // 取 1000 帧 (≈20.8ms, 已过 10ms 淡入窗), sin(2π·440·1000/48000)≈0.866
+                float mid = StereoSplitter.Infrastructure.ToneSweep.Sample(1000, 48000, out hz219);
+                check219("段中有真实信号且幅度有界",
+                    Math.Abs(mid) > 0.05 && Math.Abs(mid) <= StereoSplitter.Infrastructure.ToneSweep.Amplitude + 1e-6);
+
+                // 源码接线（运行时拼接 token，避免探针自身字面量被扫到）
+                Func<string, string, string> cat219 = (a, b) => a + b;
+                string repo219 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string dump219 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo219,
+                    "tools", "uidump", "Dump.cs"));
+                string toneSrc219 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo219,
+                    "src", "Infrastructure", "ToneSweep.cs"));
+                string initTok = cat219("new ToneSweep", "Provider219(stW.ToWaveFormat())");
+                // 分开检查 token（源码里 && 后换行，拼连续串匹配不到）
+                check219("grouplive213 解析第10参 tone 并在 BEGIN 标记",
+                    dump219.Contains(cat219("args.Length >=", " 10")) &&
+                    dump219.Contains(cat219("toneWarm=", "\" + toneWarmG")));
+                check219("tone=1 时预热流改用扫频源", dump219.Contains(initTok));
+                check219("静音分支仍在 (默认行为不变)",
+                    dump219.Contains(cat219("new Silence", "Provider215(stW.ToWaveFormat())")));
+                check219("扫频数学在 src 且自检覆盖",
+                    toneSrc219.Contains("class ToneSweep") &&
+                    System.IO.File.ReadAllText(System.IO.Path.Combine(repo219,
+                        "src", "Infrastructure", "RoutingSelfTest.cs")).Contains("CaseToneSweep"));
+
+                Console.Out.WriteLine("GROUPLIVESWEEP219 TOTAL verdict=" + (all219 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all219 ? 0 : 1);
+            }
+
             // 批207: 资源释放 / 异常关停 / 配置事务 / 日志与目录回退 (审查 P2-9 ~ P2-13)。
             // 纯逻辑语义已由自检第 51~53 组覆盖; 这里固定真实接线, 防止以后某处又绕过去。
             if (args.Length >= 1 && args[0] == "release207")
@@ -1592,6 +1638,10 @@ namespace StereoSplitter
                 // 引擎只认系统默认输出做环回捕获, 不切就只能让捕获端与某路输出同设备。
                 // **会改三角色 (连带通话设备)**, 无论成败 finally 必定切回原默认。
                 string fragDef213 = args.Length >= 9 ? args[8] : null;
+                // 第 10 参: 发声实测 —— "1"/"tone" 把捕获端预热流从静音换成多频扫频,
+                // 让环回捕获到真实波形、各输出扬声器实际出声; 缺省仍静音, 保持历史长跑可比性。
+                bool toneWarmG = args.Length >= 10 &&
+                    (args[9] == "1" || string.Equals(args[9], "tone", StringComparison.OrdinalIgnoreCase));
                 if (secs213 < 10) secs213 = 10;
                 if (gap213 < 1) gap213 = 1;
                 if (lat213 < 10) lat213 = 10;
@@ -1611,7 +1661,8 @@ namespace StereoSplitter
                 catch { logG213 = null; }
 
                 sayG213("GROUPLIVE213 BEGIN secs=" + secs213 + " gap=" + gap213 + " latencyMs=" + lat213 +
-                    " driftMode=" + drift213 + " at=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    " driftMode=" + drift213 + " toneWarm=" + toneWarmG +
+                    " at=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
 
                 // ---- 选设备: 端点枚举顺序在两次运行间会变 → 优先按名字片段, 绝不按序号 ----
                 var enG213 = new NAudio.CoreAudioApi.MMDeviceEnumerator();
@@ -1798,10 +1849,21 @@ namespace StereoSplitter
                             RenderStreamSettings stW = RenderStreamSettings.Create(60,
                                 capDevG.AudioClient.MixFormat.SampleRate, 2);
                             capPlayerG = stW.CreatePlayer(capDevG);
-                            capPlayerG.Init(new SilenceProvider215(stW.ToWaveFormat()));
+                            if (toneWarmG)
+                            {
+                                capPlayerG.Init(new ToneSweepProvider219(stW.ToWaveFormat()));
+                                sayG213("GROUPLIVE213 CAPWARM 已在捕获端 " + namesG213[capIdxG] +
+                                    " 挂发声扫频流 (440Hz/1000Hz 每 2s 交替, 幅度 " +
+                                    StereoSplitter.Infrastructure.ToneSweep.Amplitude.ToString("0.00") +
+                                    "), (" + stW.Describe() + "), 环回捕获真实波形 → 各输出实际发声");
+                            }
+                            else
+                            {
+                                capPlayerG.Init(new SilenceProvider215(stW.ToWaveFormat()));
+                                sayG213("GROUPLIVE213 CAPWARM 已在捕获端 " + namesG213[capIdxG] +
+                                    " 挂静音播放流 (" + stW.Describe() + "), 让环回捕获有活动会话");
+                            }
                             capPlayerG.Play();
-                            sayG213("GROUPLIVE213 CAPWARM 已在捕获端 " + namesG213[capIdxG] +
-                                " 挂静音播放流 (" + stW.Describe() + "), 让环回捕获有活动会话");
                             // 给环回一点时间开始产数据
                             for (int i = 0; i < 20; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(100); }
                         }
@@ -11796,6 +11858,33 @@ namespace StereoSplitter
             {
                 Array.Clear(buffer, offset, count);   // float32 全 0 = 静音
                 return count;
+            }
+        }
+
+        /// <summary>
+        /// 批219: 发声实测长跑的扫频播放源 —— 把 ToneSweep 的纯函数样本写进 float32 缓冲。
+        /// 只在 grouplive213 第 10 参 tone=1 时替换静音源，让捕获端真的出声；
+        /// 换频/淡入淡出的数学全部在 src/Infrastructure/ToneSweep.cs（自检覆盖），这里只做字节搬运。
+        /// </summary>
+        sealed class ToneSweepProvider219 : NAudio.Wave.IWaveProvider
+        {
+            readonly NAudio.Wave.WaveFormat fmt;
+            long frame;
+            public ToneSweepProvider219(NAudio.Wave.WaveFormat f) { fmt = f; }
+            public NAudio.Wave.WaveFormat WaveFormat { get { return fmt; } }
+            public int Read(byte[] buffer, int offset, int count)
+            {
+                int bytesPerSample = fmt.BitsPerSample / 8;
+                int frames = count / (fmt.Channels * bytesPerSample);
+                for (int i = 0; i < frames; i++)
+                {
+                    int hz;
+                    float s = StereoSplitter.Infrastructure.ToneSweep.Sample(frame++, fmt.SampleRate, out hz);
+                    byte[] raw = BitConverter.GetBytes(s);   // float32 = 4 字节, 与 fmt 一致
+                    for (int c = 0; c < fmt.Channels; c++)
+                        Buffer.BlockCopy(raw, 0, buffer, offset + (i * fmt.Channels + c) * bytesPerSample, bytesPerSample);
+                }
+                return frames * fmt.Channels * bytesPerSample;
             }
         }
 

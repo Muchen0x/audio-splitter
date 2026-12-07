@@ -66,6 +66,7 @@ namespace StereoSplitter
                 CaseTrimWindowWatchdog,
                 CaseDriftProviderOverfill,
                 CaseOutputTimingTelemetry,
+                CaseToneSweep,
                 CasePcmRingBufferShortRead,
                 CaseDelayLineRetarget,
                 CaseSeamCrossfade,
@@ -1033,6 +1034,50 @@ namespace StereoSplitter
                 p.MaxReadGapMs >= 30);
             Check("结构化读数与原有 TimingInfo 同源",
                 p.TimingInfo != null && p.TimingInfo.Contains("迟到 1次"));
+        }
+
+        /// <summary>
+        /// 批219: 发声实测长跑的扫频源纯函数回归。验证频率交替、幅度有界、段首淡入为零；
+        /// 不需要声卡 —— 探针侧只做字节搬运，数学全在这里。
+        /// </summary>
+        static void CaseToneSweep()
+        {
+            Begin("发声扫频源 (440Hz/1000Hz 交替 / 幅度 / 淡入)");
+            const int sr = 48000;
+            int hz;
+
+            // 段长为 2s：第 0s 在 440Hz 段，第 2s 切到 1000Hz，第 4s 回到 440Hz
+            float at0 = ToneSweep.Sample(0, sr, out hz);
+            Check("第 0s 为 440Hz 段", hz == 440);
+            float at2s = ToneSweep.Sample((long)sr * 2, sr, out hz);
+            Check("第 2s 切到 1000Hz 段", hz == 1000);
+            ToneSweep.Sample((long)sr * 4, sr, out hz);
+            Check("第 4s 回到 440Hz 段", hz == 440);
+
+            // 段首因淡入窗恒为 0（换频点无咔哒）
+            Check("段首样本为零 (淡入)", Math.Abs(at0) < 1e-6 && Math.Abs(at2s) < 1e-6);
+
+            // 段中样本非零且有界；扫描整段确认不超幅度
+            double peak = 0;
+            for (long f = sr / 2; f < sr; f++)
+            {
+                float v = ToneSweep.Sample(f, sr, out hz);
+                if (Math.Abs(v) > peak) peak = Math.Abs(v);
+            }
+            Check("段中有真实信号 (峰值 " + peak.ToString("0.000") + ")", peak > 0.05);
+            Check("峰值不超过设定幅度 " + ToneSweep.Amplitude, peak <= ToneSweep.Amplitude + 1e-6);
+
+            // 全周期扫描：样本恒在 [-Amp, +Amp], 频率只取两种
+            bool bounded = true, freqOk = true;
+            for (long f = 0; f < (long)sr * 5; f += 97)
+            {
+                float v = ToneSweep.Sample(f, sr, out hz);
+                if (v < -ToneSweep.Amplitude - 1e-6 || v > ToneSweep.Amplitude + 1e-6) bounded = false;
+                if (hz != 440 && hz != 1000) freqOk = false;
+            }
+            Check("全程幅度有界", bounded);
+            Check("频率只取 440/1000 两种", freqOk);
+            Check("非法采样率安全返回零", ToneSweep.Sample(10, 0, out hz) == 0f);
         }
 
         /// <summary>

@@ -77,7 +77,8 @@ jobs:
             'release207',        # 资源释放 / 受控关停 / 配置事务 / 日志回退
             'dispguard211',      # 校准预热 3 段 + 离散度守卫 (蓝牙冷启动假读数兜底)
             'renderrate213',     # 校准播放采样率以真实分流捕获端为准 (审查 H2)
-            'grouplivestats217'  # 共享组阶跃诊断: ratio + 输出线程时序结构化接线
+            'grouplivestats217', # 共享组阶跃诊断: ratio + 输出线程时序结构化接线
+            'grouplivesweep219'  # 发声实测长跑: 扫频源数学 + tone 接线
           )
           $failed = 0
           foreach ($p in $probes) {
