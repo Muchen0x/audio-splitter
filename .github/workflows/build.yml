@@ -126,6 +126,9 @@ jobs:
           $tag = "$env:GITHUB_REF" -replace '^refs/tags/', ''
           $exe = "./bin/Release/net48/音频分流.exe"
           if (-not (Test-Path $exe)) { Write-Host "::error::exe missing"; exit 1 }
+          # gh 上传中文文件名会被规范化成 default.exe, 先复制成 ASCII 名再上传。
+          $uploadExe = "./bin/Release/net48/audio-splitter.exe"
+          Copy-Item -Path $exe -Destination $uploadExe -Force
 
           $notesFile = ".github/release-notes/$tag.md"
           $title = $tag
@@ -143,9 +146,9 @@ jobs:
 
           Write-Host "publishing release: tag=$tag title=$title"
           if ($useGenerated) {
-            gh release create $tag $exe --title $title --generate-notes
+            gh release create $tag $uploadExe --title $title --generate-notes
           } else {
-            gh release create $tag $exe --title $title --notes-file $bodyFile
+            gh release create $tag $uploadExe --title $title --notes-file $bodyFile
           }
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::gh release create failed ($LASTEXITCODE)"; exit $LASTEXITCODE }
           Write-Host "release published: $tag"
