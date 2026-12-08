@@ -95,6 +95,7 @@ namespace StereoSplitter
                 CaseRenderStreamSettings,
                 CaseRenderRateSource,
                 CaseRebuildAlign,
+                CasePresentationGate,
                 CaseControlledShutdown,
                 CaseLogLimits,
                 CaseSpecCandidate,
@@ -3148,6 +3149,89 @@ namespace StereoSplitter
         /// <para>只钉死纯函数 <see cref="MicLatencyProbe.ResolveRenderRate"/> 的边界 (不开任何端点);
         /// 真实接线由 <c>renderrate213</c> 探针用源码断言固定。</para>
         /// </summary>
+        /// <summary>
+        /// 批223 呈现门: 组内多路从 holding 恢复时对齐到同一呈现时刻再一起淡入。
+        /// <para>纯 ClockGroup 状态机 (不开任何端点)。真实接线由 <c>presentgate223</c> 探针用源码断言固定。</para>
+        /// <para>【P0-1 回归锁】第 ④ 条: 同伴从未 holding 时必须**立即**放行。漏掉
+        /// <c>if (!holding[i]) continue;</c> 会让单路欠载 / 批216 单路重建后的恢复路白等满上限。</para>
+        /// </summary>
+        static void CasePresentationGate()
+        {
+            Begin("批223 呈现门: 组内多路从 holding 恢复时对齐到同一呈现时刻");
+            const int sr = 48000, targetMs = 60;
+            int targetFrames = sr * targetMs / 1000;
+            // 不测超时的用例一律把上限调到极大, 免得机器卡顿把"仍在等待"误判成"已超时放行"。
+            const int NoTimeout = 100000;
+
+            // ① 等待上限与档位挂钩: min(200ms, 1.05 × 目标档位) —— 结构上不可能触发组级削峰
+            var g60 = new ClockGroup(sr * 60 / 1000, sr, null);
+            Check("60ms 档等待上限 = 63ms", g60.PresentationWaitMs == 63);
+            var g100 = new ClockGroup(sr * 100 / 1000, sr, null);
+            Check("100ms 档等待上限 = 105ms", g100.PresentationWaitMs == 105);
+            var g300 = new ClockGroup(sr * 300 / 1000, sr, null);
+            Check("300ms 档被绝对上限 200ms 截断", g300.PresentationWaitMs == 200);
+            g60.PresentationWaitMsOverride = 10;
+            Check("测试钩子可覆盖等待上限", g60.PresentationWaitMs == 10);
+
+            // ② 一路 ready、同伴仍在补水 → 不放行 (这正是偏音窗口的成因)
+            var g = new ClockGroup(targetFrames, sr, null); g.MemberCount = 2;
+            g.PresentationWaitMsOverride = NoTimeout;
+            g.NotifyHolding(0, true); g.NotifyHolding(1, true);
+            Check("L ready 而 R 仍在补水 → L 不放行", !g.CanReleaseHold(0, true));
+
+            // ③ 同伴也 ready → 两路都放行 (不能互相等满超时)
+            Check("R 也 ready → R 放行", g.CanReleaseHold(1, true));
+            Check("R ready 后 L 也放行 (不互等超时)", g.CanReleaseHold(0, true));
+
+            // ④ 【P0-1 回归锁】同伴从未 holding (健康路本来就在出声) → 立即放行
+            var g2 = new ClockGroup(targetFrames, sr, null); g2.MemberCount = 2;
+            g2.PresentationWaitMsOverride = NoTimeout;
+            g2.NotifyHolding(0, true);
+            Check("同伴从未 holding (健康路) → L 立即放行", g2.CanReleaseHold(0, true));
+
+            // ⑤ 离线成员不阻塞
+            var g3 = new ClockGroup(targetFrames, sr, null); g3.MemberCount = 2;
+            g3.PresentationWaitMsOverride = NoTimeout;
+            g3.NotifyHolding(0, true); g3.NotifyHolding(1, true);
+            Check("同伴 holding 且未 ready → 不放行", !g3.CanReleaseHold(0, true));
+            g3.DeactivateMember(1);
+            Check("同伴离线后立即放行", g3.CanReleaseHold(0, true));
+
+            // ⑥ 单成员组 → 立即放行 (独立组 / 拼装环绕保持原行为)
+            var g4 = new ClockGroup(targetFrames, sr, null); g4.MemberCount = 1;
+            g4.NotifyHolding(0, true);
+            Check("单成员组立即放行", g4.CanReleaseHold(0, true));
+
+            // ⑦ 重新 holding 必须撤销就绪标记
+            var g5 = new ClockGroup(targetFrames, sr, null); g5.MemberCount = 2;
+            g5.PresentationWaitMsOverride = NoTimeout;
+            g5.NotifyHolding(0, true); g5.NotifyHolding(1, true);
+            g5.CanReleaseHold(0, true); g5.CanReleaseHold(1, true);
+            Check("两路都 ready → 放行", g5.CanReleaseHold(0, true));
+            g5.NotifyHolding(1, true);   // R 重新 holding → 就绪标记必须被清
+            Check("同伴重新 holding 后就绪标记被清 → 回到等待", !g5.CanReleaseHold(0, true));
+
+            // ⑧ 水位回落撤销自己的就绪标记
+            var g6 = new ClockGroup(targetFrames, sr, null); g6.MemberCount = 2;
+            g6.PresentationWaitMsOverride = NoTimeout;
+            g6.NotifyHolding(0, true); g6.NotifyHolding(1, true);
+            g6.CanReleaseHold(0, true);            // L 标记就绪
+            Check("水位回落 (myLevelOk=false) → 返回 false", !g6.CanReleaseHold(0, false));
+            Check("撤销后同伴不再看到 L 就绪", !g6.CanReleaseHold(1, true));
+
+            // ⑨ 超时兜底: 一路永久不 ready 也不能把同伴拖死
+            var g7 = new ClockGroup(targetFrames, sr, null); g7.MemberCount = 2;
+            g7.PresentationWaitMsOverride = 50;
+            g7.NotifyHolding(0, true); g7.NotifyHolding(1, true);
+            Check("超时前不放行", !g7.CanReleaseHold(0, true));
+            Thread.Sleep(120);
+            Check("超过等待上限 → 兜底放行", g7.CanReleaseHold(0, true));
+
+            // ⑩ 越界成员号 → 退化为本路判断 (与旧行为一致, 不静默丢弃)
+            Check("越界成员号退化为本路判断",
+                g7.CanReleaseHold(99, true) && !g7.CanReleaseHold(99, false));
+        }
+
         static void CaseRebuildAlign()
         {
             Begin("方案B: 共享组单路重建后的组级对齐补偿 (只削新路)");

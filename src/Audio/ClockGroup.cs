@@ -67,6 +67,16 @@ namespace StereoSplitter
         // holding 状态跨线程读写: volatile 数组元素不能直接声明, 用 lock 已足够
         // (写入极稀疏, 读取在采样线程)
         readonly bool[] holding = new bool[MaxMembers];
+        // 批223 呈现门: holdReadyTick[i] != 0 表示成员 i "正在 holding 且水位已补够";
+        // 0 = 未就绪。**未 holding 的成员不需要标记** —— 它本来就在正常出声, 不存在
+        // "只剩单声道"的窗口, CanReleaseHold 直接跳过它 (复核 P0-1: 漏掉这条会让
+        // "一路 holding、一路健康" 时恢复路白等满超时)。
+        readonly int[] holdReadyTick = new int[MaxMembers];
+        /// <summary>呈现门等待上限的绝对上限 (ms)。实际取值还要按目标档位收窄, 见 PresentationWaitMs。</summary>
+        public const int PresentationWaitMaxMs = 200;
+        readonly int presentationWaitMs;
+        /// <summary>测试钩子: &gt;0 时覆盖按档位算出的等待上限 (与 BeforeGroupTrimDrop 同款, 生产恒 0)。</summary>
+        internal int PresentationWaitMsOverride;
         // 1 = 参与共享平均与组级削峰, 0 = 端点缺失/已停用。用 int 是为了能对数组元素
         // 做 Volatile.Read/Write, 使 TrimGroup 无需持有 sync。
         readonly int[] active = new int[MaxMembers];
@@ -111,6 +121,23 @@ namespace StereoSplitter
             this.sampleRate = sampleRate;
             this.log = log;
             for (int i = 0; i < MaxMembers; i++) Volatile.Write(ref active[i], 1);
+            // 批223: 呈现门等待上限 = min(200ms, 1.05 × 目标档位)。
+            // 1.05 的来历: 先 ready 的那一路从 95% 恢复阈值起涨、等待期间不消费, 涨到
+            // OverfillTrigRatio(2.0) 削峰线需要 (2.0 - 0.95) = 1.05 × 目标。在这个上限内
+            // **结构上不可能触发组级同步削峰**, 也就不会累加 provider.trims 去污染看门狗
+            // 判据③ (60 秒窗口削峰 ≥8 次 → 整链路重建)。60/80/100ms 档分别得到 63/84/105ms,
+            // 仍覆盖实机 2~51ms 的路间静态偏移。
+            int tMs = this.sampleRate > 0 ? (int)(this.targetSamples * 1000 / this.sampleRate) : 0;
+            int w = (int)(tMs * 1.05);
+            if (w > PresentationWaitMaxMs) w = PresentationWaitMaxMs;
+            if (w < 1) w = 1;
+            presentationWaitMs = w;
+        }
+
+        /// <summary>呈现门实际等待上限 (ms) = min(200, 1.05 × 目标档位); 测试钩子可覆盖。</summary>
+        public int PresentationWaitMs
+        {
+            get { int o = PresentationWaitMsOverride; return o > 0 ? o : presentationWaitMs; }
         }
 
         /// <summary>组内成员数 (0 表示本组无成员, 供引擎判定是否独立组)。</summary>
@@ -168,6 +195,7 @@ namespace StereoSplitter
                 Volatile.Write(ref active[memberId], 1);
                 err[memberId] = 0;
                 holding[memberId] = false;
+                holdReadyTick[memberId] = 0;   // 批223: 新 provider 不继承旧的就绪标记
             }
         }
 
@@ -185,6 +213,7 @@ namespace StereoSplitter
                 holding[memberId] = false;
                 err[memberId] = 0;
                 clampStreak = 0;
+                holdReadyTick[memberId] = 0;   // 批223: 离线成员不得阻塞其它路放行
             }
         }
 
@@ -197,6 +226,7 @@ namespace StereoSplitter
                 err[memberId] = 0;
                 holding[memberId] = false;
                 clampStreak = 0;
+                holdReadyTick[memberId] = 0;   // 批223: 重新起播要重新攒就绪
             }
         }
 
@@ -264,7 +294,55 @@ namespace StereoSplitter
         public void NotifyHolding(int memberId, bool isHolding)
         {
             if (memberId < 0 || memberId >= MaxMembers) return;
-            lock (sync) holding[memberId] = isHolding;
+            lock (sync)
+            {
+                holding[memberId] = isHolding;
+                // 批223: 进出 holding 都要清就绪标记 —— 重新 holding 时撤销上一次的 ready,
+                // 解除 holding 后不留陈旧标记 (否则下次组内等待会把它误当成"已就绪")。
+                holdReadyTick[memberId] = 0;
+            }
+        }
+
+        /// <summary>
+        /// 批223 呈现门: 本路水位已达恢复阈值, 询问是否可解除 holding 进入呈现。
+        /// <para>背景 (12-08 实测): 捕获源断流 → 两路缓冲同时探底 → 各自 holding; 恢复时
+        /// 先补到 95% 的那一路立即单独淡入 → 瞬时只剩单声道 → 声像偏向先恢复那侧 (方向随机)。
+        /// 呈现门让先恢复的路等组内其它活跃成员也 ready, 两路一起淡入, 偏音窗口从数百 ms 压到
+        /// 一个音频块以内。</para>
+        /// <para>F-01 合规: holding 期间 provider 不消费、head 不动, 本方法只延长先恢复那一路
+        /// head 的停留时间; 两路 head 停在同一捕获起点, 一起放行时内容对齐。不调用任何 Discard、
+        /// 不改 ratio、不碰健康路缓冲 —— 只延迟先到的, 绝不削健康路。</para>
+        /// <para>放行条件: 组内其它活跃成员**要么没在 holding (本来就在正常出声)、要么也已 ready**;
+        /// 或本路已等待超过 <see cref="PresentationWaitMs"/> (兜底, 防止一路永久慢把另一路拖死)。</para>
+        /// <para>为什么不能简化成 <c>!OtherHolding(memberId)</c>: 两路都 holding 且都 ready 时
+        /// OtherHolding 互相为真 → 双方互等 → 只能靠超时同时放行, 等于每次断流恢复都固定静音满上限。
+        /// holdReadyTick 区分"holding 但还没补够水"与"holding 且已 ready", 才能"都 ready 就立刻一起放行"。</para>
+        /// <para>线程: 由各路音频线程在 StepStarved 里**每帧**调用, 临界区仅数次数组读。</para>
+        /// </summary>
+        /// <param name="myLevelOk">本路水位是否已达恢复阈值 (false = 撤销就绪标记)。</param>
+        public bool CanReleaseHold(int memberId, bool myLevelOk)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return myLevelOk;
+            int now = Environment.TickCount;
+            int limit = PresentationWaitMs;
+            lock (sync)
+            {
+                if (!myLevelOk) { holdReadyTick[memberId] = 0; return false; }
+                // TickCount 可能恰好为 0 (每约 24.9 天回绕一次), 用 1 占位表示"已就绪"
+                if (holdReadyTick[memberId] == 0) holdReadyTick[memberId] = now == 0 ? 1 : now;
+
+                int m = members < 1 ? 1 : members;
+                if (m > MaxMembers) m = MaxMembers;
+                for (int i = 0; i < m; i++)
+                {
+                    if (i == memberId || Volatile.Read(ref active[i]) == 0) continue; // 离线不阻塞
+                    // 未 holding = 已在正常出声, 不存在单声道窗口 → 视为已就绪 (复核 P0-1)
+                    if (!holding[i]) continue;
+                    if (holdReadyTick[i] == 0)
+                        return unchecked(now - holdReadyTick[memberId]) >= limit;   // 还在补水的同伴 → 等 (或超时)
+                }
+                return true;
+            }
         }
 
         /// <summary>组内**其他活跃成员**是否有在 holding — 本成员是否应降低联动增益。

@@ -78,7 +78,8 @@ jobs:
             'dispguard211',      # 校准预热 3 段 + 离散度守卫 (蓝牙冷启动假读数兜底)
             'renderrate213',     # 校准播放采样率以真实分流捕获端为准 (审查 H2)
             'grouplivestats217', # 共享组阶跃诊断: ratio + 输出线程时序结构化接线
-            'grouplivesweep219'  # 发声实测长跑: 扫频源数学 + tone 接线
+            'grouplivesweep219', # 发声实测长跑: 扫频源数学 + tone 接线
+            'presentgate223'     # 呈现门: 组内多路从 holding 恢复时对齐到同一呈现时刻
           )
           $failed = 0
           foreach ($p in $probes) {

@@ -2934,6 +2934,81 @@ namespace StereoSplitter
                 Environment.Exit(okR4 ? 0 : 1);
             }
 
+            // 批223: 呈现门 —— 组内多路从 holding 恢复时对齐到同一呈现时刻再一起淡入。
+            // 纯逻辑由自检 CasePresentationGate 覆盖; 这里固定**真实接线**, 防止以后有人
+            // 绕开呈现门直接解除 holding (那正是 12-08 实测的偶发偏音窗口成因)。
+            // 判定口径见 docs/偏音修复详细方案-2026-12-09.md §2.4/§6。
+            if (args.Length >= 1 && args[0] == "presentgate223")
+            {
+                bool all223 = true;
+                Action<string, bool> check223 = (name, ok) =>
+                {
+                    all223 &= ok;
+                    Console.Out.WriteLine("PRESENTGATE223 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 纯逻辑: 状态机 ----
+                const int sr223 = 48000;
+                var ga = new ClockGroup(sr223 * 60 / 1000, sr223, null);
+                check223("60ms 档等待上限 = 63ms (1.05×目标, 结构上不触发削峰)", ga.PresentationWaitMs == 63);
+                var gb = new ClockGroup(sr223 * 100 / 1000, sr223, null);
+                check223("100ms 档等待上限 = 105ms", gb.PresentationWaitMs == 105);
+                var gc = new ClockGroup(sr223 * 300 / 1000, sr223, null);
+                check223("300ms 档被绝对上限 200ms 截断", gc.PresentationWaitMs == 200);
+
+                var gd = new ClockGroup(sr223 * 60 / 1000, sr223, null); gd.MemberCount = 2;
+                gd.PresentationWaitMsOverride = 100000;
+                gd.NotifyHolding(0, true);
+                check223("P0-1 回归: 同伴从未 holding (健康路) → 立即放行",
+                    gd.CanReleaseHold(0, true));
+
+                var ge = new ClockGroup(sr223 * 60 / 1000, sr223, null); ge.MemberCount = 2;
+                ge.PresentationWaitMsOverride = 100000;
+                ge.NotifyHolding(0, true); ge.NotifyHolding(1, true);
+                check223("同伴仍在补水 → 先 ready 的路不放行", !ge.CanReleaseHold(0, true));
+                check223("同伴也 ready → 同伴放行", ge.CanReleaseHold(1, true));
+                check223("两路都 ready → 不互等超时, 一起放行", ge.CanReleaseHold(0, true));
+
+                var gf = new ClockGroup(sr223 * 60 / 1000, sr223, null); gf.MemberCount = 2;
+                gf.PresentationWaitMsOverride = 100000;
+                gf.NotifyHolding(0, true); gf.NotifyHolding(1, true);
+                gf.DeactivateMember(1);
+                check223("同伴离线 → 不阻塞", gf.CanReleaseHold(0, true));
+
+                var gg = new ClockGroup(sr223 * 60 / 1000, sr223, null); gg.MemberCount = 2;
+                gg.PresentationWaitMsOverride = 50;
+                gg.NotifyHolding(0, true); gg.NotifyHolding(1, true);
+                bool before223 = !gg.CanReleaseHold(0, true);
+                System.Threading.Thread.Sleep(120);
+                check223("超时兜底: 超限前不放行 / 超限后放行",
+                    before223 && gg.CanReleaseHold(0, true));
+
+                // ---- 源码接线 ----
+                string repo223 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string groupSrc223 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo223,
+                    "src", "Audio", "ClockGroup.cs"));
+                string provSrc223 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo223,
+                    "src", "Audio", "DriftCorrectingProvider.cs"));
+                string ci223 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo223,
+                    ".github", "workflows", "build.yml"));
+
+                check223("组里有呈现门, 且未 holding 的成员被视为已就绪 (P0-1 那行不能删)",
+                    groupSrc223.Contains("public bool CanReleaseHold(int memberId, bool myLevelOk)") &&
+                    groupSrc223.Contains("if (!holding[i]) continue;"));
+                check223("等待上限与档位挂钩 (min(200ms, 1.05×目标)), 不是写死的 200ms",
+                    groupSrc223.Contains("public const int PresentationWaitMaxMs = 200;") &&
+                    groupSrc223.Contains("int w = (int)(tMs * 1.05);"));
+                check223("进出 holding 都清就绪标记 (不留陈旧 ready)",
+                    groupSrc223.Contains("holdReadyTick[memberId] = 0;"));
+                check223("provider 解除 holding 前必须先问呈现门",
+                    provSrc223.Contains("group.CanReleaseHold(memberId, levelOk)") &&
+                    provSrc223.Contains("bool levelOk = total >= targetSamples * 0.95;"));
+                check223("CI 已登记本探针", ci223.Contains("presentgate223"));
+
+                Console.Out.WriteLine("PRESENTGATE223 TOTAL verdict=" + (all223 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all223 ? 0 : 1);
+            }
+
             // 批211: 校准预热 2 段 → 3 段 + 离散度守卫。批210 实机发现蓝牙端点从休眠唤醒后首轮给出
             // 560~650ms 假读数 (热链路约 300ms), 固定 2 段预热覆盖不了 A2DP 建链。
             // 纯逻辑由自检第 54 组覆盖; 这里再固定真实接线 —— 防止以后某处又写死段数、或绕开守卫

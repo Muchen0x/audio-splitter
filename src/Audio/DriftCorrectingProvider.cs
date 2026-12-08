@@ -413,7 +413,13 @@ namespace StereoSplitter
 
             if (holding)
             {
-                if (total >= targetSamples * 0.95)
+                bool levelOk = total >= targetSamples * 0.95;
+                // 批223 呈现门: 先补够水的路要等组内其它活跃成员也 ready (或超时) 才一起淡入。
+                // 否则先恢复的那一路单独出声 = 瞬时只剩单声道 = 声像偏向先恢复侧 (12-08 实测,
+                // 方向随链路时序随机)。水位又掉下去时 levelOk=false, 顺带撤销就绪标记。
+                // 只延长本路 head 的停留时间, 不碰任何缓冲/ratio —— F-01 合规。
+                if (group != null && !group.CanReleaseHold(memberId, levelOk)) return true;
+                if (levelOk)
                 {
                     holding = false;
                     starveStreak = 0;
