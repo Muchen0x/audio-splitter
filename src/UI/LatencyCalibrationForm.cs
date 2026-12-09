@@ -704,6 +704,18 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批224: 缩放变化/跨屏后按新 DPI 增量缩放并重排 (与 Load 同一套动作)。
+            if (Dpi.HandleDpiChanged(this, ref m, () =>
+            {
+                Padding = new Padding(Dpi.S(6), Padding.Top, Dpi.S(6), Dpi.S(6));
+                LayoutBody();
+                initializing = false;
+                colsUser = false;
+                LayoutListCols();
+                ApplyWindowFrame();
+                CenterOverParent();
+            })) return;
+
             // 批131/134: 整窗合成双缓冲在创建时常开, 缩放期间内容仍逐帧实时重绘。
             if (m.Msg == 0x0231 /* WM_ENTERSIZEMOVE */)
             {

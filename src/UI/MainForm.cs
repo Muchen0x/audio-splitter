@@ -1073,6 +1073,30 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批224: DPI 变化后重排主窗口。Dpi.OnDpiChanged 已经把窗体与子控件按 ratio 放大,
+        /// 这里把"运行时按 Dpi.S 摆"的那几处用新系数重算 —— 顺序与 OnLoad / MainForm_Load
+        /// 一致: 边框 → 分隔条宽度 → 标题栏 → 顶行 → 日志 → 卡片栅格。缓存尺寸要清掉,
+        /// 否则 LayoutXxx 以为尺寸没变会跳过。
+        /// </summary>
+        void OnDpiScaled()
+        {
+            if (!IsHandleCreated) return;
+            splitContainer.SplitterWidth = Dpi.S(SplitterWidthDesign);
+            ReserveResizeBorder();
+            LayoutCaption();
+            SyncCaptionState();
+            lastTopPanelSize = Size.Empty;
+            lastLogHeaderW = -1;
+            LayoutTopRows();
+            LayoutLogHeader();
+            LayoutLogPanel();
+            // 卡片是动态创建的, 内部几何在构造期定死; 按新尺寸整批重建最干净
+            // (RebuildCards 内部会再 FitCardWidths 一次)。
+            if (cards != null && cards.Count > 0) RebuildCards();
+            Invalidate(true);
+        }
+
+        /// <summary>
         /// 把分隔条滑带补进左右那一圈让出去的 ResizeBorder 空隙 —— 滑带是上下两块圆角
         /// 矩形面板之间的**缝**, 两端沿窗口边缘外扩成喇叭口 (用户参考图, "圆角弧度跟随
         /// 窗口")。
@@ -1716,6 +1740,10 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批224: 运行中改缩放 / 跨不同缩放的显示器 → 系统给每个顶层窗口发 WM_DPICHANGED。
+            // 先更新全局系数 + 增量缩放窗体, 再重排所有按 Dpi.S 摆的运行时布局。
+            if (Dpi.HandleDpiChanged(this, ref m, OnDpiScaled)) return;
+
             // 客户区盖满整个窗口, 标题栏与边框一条都不留 —— 全部由 PaintCaption 自己画。
             // wParam=0 的那次是"算窗口矩形"的询问, 必须照常走 (返回 0 会破坏坐标)。
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)

@@ -151,7 +151,7 @@ verify.cmd       :: 构建 + 自检 + 未提交改动检查 + bin\Release\net48\
 
 | 层 | 什么时候跑 | 内容 |
 |---|---|---|
-| 每次提交 / PR | CI `build` job（`contents: read`） | 锁定还原 → Release 构建 → `--selftest`（无硬件自检）→ 12 个确定性探针（纯逻辑 + 源码接线，不开声卡、不用真实鼠标、不截图） |
+| 每次提交 / PR | CI `build` job（`contents: read`） | 锁定还原 → Release 构建 → `--selftest`（无硬件自检）→ 13 个确定性探针（纯逻辑 + 源码接线，不开声卡、不用真实鼠标、不截图） |
 | 发布前（手工） | 打 tag 之前 | 真实 USB / 蓝牙 / 多声道设备的对照实验、校准实测、完整窗口探针回归（34 个窗口场景） |
 | 发布 | CI `release` job（仅 `v*` 标签，`contents: write`） | 复用同一套锁定还原与构建，校验通过后建 Release 并上传 exe |
 

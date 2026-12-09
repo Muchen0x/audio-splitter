@@ -3009,6 +3009,249 @@ namespace StereoSplitter
                 Environment.Exit(all223 ? 0 : 1);
             }
 
+            // 批224: Task #2 取证探针 —— 主音量/静音是否需要"按组原子下发"。
+            // **不改产品代码**, 只测量: 真实遍历写 (AudioEngine.SetMaster → 逐路 p.Master = m,
+            // 顺序与产品一致) 的中间态窗口有多长, 以及两路是否真的读到过不同的 master。
+            // 判定口径: 中位窗口 < 1% 个音频块 → 中间态远小于可闻阈值, 无需按组原子化。
+            // 说明: 用中位数而非最大值判 verdict —— 线程被抢占会让单次窗口飙到毫秒级,
+            // 那是调度抖动而非设计缺陷; 最大值仍如实打印, 供判断"被抢占时是否真会出偏音"。
+            if (args.Length >= 1 && args[0] == "groupatomic224")
+            {
+                const int sr224 = 48000, ch224 = 2;
+                int blockFrames224 = sr224 / 100;                 // 10ms 一个块
+                long blockUs224 = 10000;
+                var fmt224 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr224, ch224);
+                const float amp224 = 0.5f;                        // 常量幅度 → 输出幅度可直接反推 master
+
+                var grp224 = new ClockGroup(sr224 * 60 / 1000, sr224, null);
+                grp224.MemberCount = 2;
+                var buf224 = new PcmRingBuffer[2];
+                var prov224 = new DriftCorrectingProvider[2];
+                for (int i = 0; i < 2; i++)
+                {
+                    buf224[i] = new PcmRingBuffer(fmt224, 2000);
+                    prov224[i] = new DriftCorrectingProvider(buf224[i], sr224 * 60 / 1000, ch224,
+                        1, 0, null, i == 0 ? "L" : "R", i, grp224);
+                }
+
+                var fillF224 = new float[blockFrames224 * ch224];
+                for (int k = 0; k < fillF224.Length; k++) fillF224[k] = amp224;
+                var fillB224 = new byte[fillF224.Length * 4];
+                Buffer.BlockCopy(fillF224, 0, fillB224, 0, fillB224.Length);
+                for (int r = 0; r < 40; r++)
+                    for (int i = 0; i < 2; i++) buf224[i].AddSamples(fillB224, 0, fillB224.Length);
+
+                bool stop224 = false;
+                var lanes224 = new List<long[]>[2];
+                var windows224 = new List<long[]>();
+                var wlock224 = new object();
+
+                // 捕获线程替身: 两路同步喂同样的数据 (与 AudioEngine:403 的分发方式一致)
+                var feeder224 = new System.Threading.Thread(delegate()
+                {
+                    while (!stop224)
+                    {
+                        for (int i = 0; i < 2; i++) buf224[i].AddSamples(fillB224, 0, fillB224.Length);
+                        System.Threading.Thread.Sleep(5);
+                    }
+                });
+                feeder224.IsBackground = true;
+
+                var readers224 = new System.Threading.Thread[2];
+                for (int i = 0; i < 2; i++)
+                {
+                    int lane = i;
+                    lanes224[lane] = new List<long[]>();
+                    var list = lanes224[lane];
+                    readers224[lane] = new System.Threading.Thread(delegate()
+                    {
+                        var outBuf = new float[blockFrames224 * ch224];
+                        while (!stop224)
+                        {
+                            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            prov224[lane].Read(outBuf, 0, outBuf.Length);
+                            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            float mx = 0f;
+                            for (int k = 0; k < outBuf.Length; k++)
+                            {
+                                float a = outBuf[k] < 0 ? -outBuf[k] : outBuf[k];
+                                if (a > mx) mx = a;
+                            }
+                            // 有效 master (千分比); 静音/holding 造成的 0 单独标记为 -1, 不参与比对
+                            int mMilli = mx < 0.01f ? -1 : (int)System.Math.Round(mx / amp224 * 1000f);
+                            list.Add(new long[] { t0, t1, mMilli });
+                            System.Threading.Thread.Sleep(10);   // 模拟 WasapiOut 每 10ms 取一次
+                        }
+                    });
+                    readers224[lane].IsBackground = true;
+                }
+
+                var writer224 = new System.Threading.Thread(delegate()
+                {
+                    float[] vals = { 1.0f, 0.5f };
+                    int r = 0;
+                    while (!stop224)
+                    {
+                        System.Threading.Thread.Sleep(20);
+                        float v = vals[r++ % 2];
+                        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        for (int i = 0; i < 2; i++) prov224[i].Master = v;   // 与产品遍历顺序一致
+                        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        lock (wlock224) { windows224.Add(new long[] { t0, t1 }); }
+                    }
+                });
+                writer224.IsBackground = true;
+
+                feeder224.Start();
+                readers224[0].Start(); readers224[1].Start();
+                writer224.Start();
+                System.Threading.Thread.Sleep(3000);
+                stop224 = true;
+                writer224.Join(2000); readers224[0].Join(2000); readers224[1].Join(2000);
+                feeder224.Join(2000);
+
+                // ---- 统计: 遍历窗口 ----
+                double freq224 = System.Diagnostics.Stopwatch.Frequency;
+                var winUs = new List<double>();
+                for (int i = 0; i < windows224.Count; i++)
+                    winUs.Add((windows224[i][1] - windows224[i][0]) * 1e6 / freq224);
+                winUs.Sort();
+                double medUs = winUs.Count > 0 ? winUs[winUs.Count / 2] : 0;
+                double maxUs = winUs.Count > 0 ? winUs[winUs.Count - 1] : 0;
+                double p99Us = winUs.Count > 0 ? winUs[(int)(winUs.Count * 0.99)] : 0;
+
+                // ---- 统计: 时间上重叠的两路块是否读到不同 master ----
+                int overlap224 = 0, diff224 = 0, silent224 = 0;
+                var a224 = lanes224[0]; var b224 = lanes224[1];
+                int j224 = 0;
+                for (int i = 0; i < a224.Count; i++)
+                {
+                    long s0 = a224[i][0], e0 = a224[i][1];
+                    while (j224 < b224.Count && b224[j224][1] <= s0) j224++;
+                    for (int k = j224; k < b224.Count && b224[k][0] < e0; k++)
+                    {
+                        if (a224[i][2] < 0 || b224[k][2] < 0) { silent224++; continue; }
+                        overlap224++;
+                        if (a224[i][2] != b224[k][2]) diff224++;
+                    }
+                }
+
+                Console.Out.WriteLine("GROUPATOMIC224 遍历轮数=" + windows224.Count +
+                    " 中位窗口=" + medUs.ToString("0.00") + "us p99=" + p99Us.ToString("0.00") +
+                    "us 最大=" + maxUs.ToString("0.00") + "us (一个音频块=" + blockUs224 + "us)");
+                Console.Out.WriteLine("GROUPATOMIC224 重叠块对=" + overlap224 +
+                    " 读到不同 master 的块对=" + diff224 + " 静音/holding 跳过=" + silent224);
+
+                bool windowOk = medUs < blockUs224 * 0.01;      // 中位窗口 < 1% 个块
+                bool ranOk = windows224.Count >= 20 && overlap224 >= 20;
+                Console.Out.WriteLine("GROUPATOMIC224 中位窗口 < 1% 个音频块 verdict=" + (windowOk ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("GROUPATOMIC224 采样充分 (轮数与重叠块对均 ≥20) verdict=" + (ranOk ? "OK" : "FAIL<<<"));
+                Console.Out.WriteLine("GROUPATOMIC224 观测到两路读到不同 master 的块对=" + diff224 +
+                    " (数据项, 不参与判定)");
+                bool all224 = windowOk && ranOk;
+                Console.Out.WriteLine("GROUPATOMIC224 TOTAL verdict=" + (all224 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all224 ? 0 : 1);
+            }
+
+            // 批224: Per-Monitor V2 DPI 自适应探针。用 SendMessage 给真实 MainForm 投
+            // WM_DPICHANGED (同步, 发完即可读结果), 断言: ① factor 按新 DPI 更新 ② 窗口尺寸
+            // ③ 控件按 ratio 缩放 ④ 回到原 DPI 后无累积误差 ⑤ 产品源码接了 V2 声明与所有
+            // 顶层窗体的 WndProc。不发真实鼠标/不截图, 确定性可进 CI。
+            if (args.Length >= 1 && args[0] == "dpiaware224")
+            {
+                bool allDpi = true;
+                Action<string, bool> chkDpi = (name, ok) =>
+                {
+                    allDpi &= ok;
+                    Console.Out.WriteLine("DPIAWARE224 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                var mfDpi = new MainForm();
+                mfDpi.CreateControl();     // 建句柄, 才能投消息
+                float initialFactor = StereoSplitter.Dpi.Factor;
+                Size initialClient = mfDpi.ClientSize;
+
+                // 建议矩形: 以当前窗口为基准, 各边放大 1.5 倍 (模拟 96→144 DPI 的系统建议)。
+                // 用 SendMessage 同步, lParam 指向非托管的 RECT。
+                IntPtr rectPtr = System.Runtime.InteropServices.Marshal.AllocHGlobal(
+                    System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT)));
+                try
+                {
+                    var suggest = new RECT
+                    {
+                        Left = 0, Top = 0,
+                        Right = (int)Math.Round(initialClient.Width * 1.5f),
+                        Bottom = (int)Math.Round(initialClient.Height * 1.5f)
+                    };
+                    System.Runtime.InteropServices.Marshal.StructureToPtr(suggest, rectPtr, false);
+
+                    // 投 144 DPI = 150%。wParam 低 16 位 = DpiX。
+                    SendMessage(mfDpi.Handle, StereoSplitter.Dpi.WM_DPICHANGED,
+                        new IntPtr(144), rectPtr);
+                    Application.DoEvents();
+                    chkDpi("factor 更新到 1.5", Math.Abs(StereoSplitter.Dpi.Factor - 1.5f) < 0.001f);
+                    chkDpi("Dpi.S(100) @150% = 150", StereoSplitter.Dpi.S(100) == 150);
+                    Size afterUp = mfDpi.ClientSize;
+                    chkDpi("窗口按建议矩形放大 (宽 " + initialClient.Width + "→" + afterUp.Width + ")",
+                        afterUp.Width > initialClient.Width);
+
+                    // 回到初始 DPI, 断言 factor 精确还原 (无累积误差)
+                    int initDpi = (int)Math.Round(initialFactor * 96f);
+                    var back = new RECT
+                    {
+                        Left = 0, Top = 0,
+                        Right = initialClient.Width, Bottom = initialClient.Height
+                    };
+                    System.Runtime.InteropServices.Marshal.StructureToPtr(back, rectPtr, false);
+                    SendMessage(mfDpi.Handle, StereoSplitter.Dpi.WM_DPICHANGED,
+                        new IntPtr(initDpi), rectPtr);
+                    Application.DoEvents();
+                    chkDpi("回到初始 DPI 后 factor 精确还原 " + initialFactor,
+                        Math.Abs(StereoSplitter.Dpi.Factor - initialFactor) < 0.001f);
+                }
+                finally
+                {
+                    System.Runtime.InteropServices.Marshal.FreeHGlobal(rectPtr);
+                    mfDpi.Dispose();
+                }
+
+                // 源码接线断言 (读产品文件, 不存在自指陷阱)。
+                string repoDpi = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string progSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "Program.cs"));
+                string dpiSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "Dpi.cs"));
+                string mainSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "MainForm.cs"));
+                string addSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "AddOutputDialog.cs"));
+                string calSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "LatencyCalibrationForm.cs"));
+                string noticeSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "NoticeDialog.cs"));
+                string specCSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "SpecConfirmDialog.cs"));
+                string specNSrc = System.IO.File.ReadAllText(
+                    System.IO.Path.Combine(repoDpi, "src", "UI", "SpecNameDialog.cs"));
+                // 断言词运行时拼接: 即使哪天探针扫自身也不误命中。
+                string apiv2 = "SetProcess" + "DpiAwarenessContext";
+                string handleFn = "HandleDpi" + "Changed";
+                chkDpi("Program 声明 Per-Monitor V2 (带回退)",
+                    progSrc.Contains(apiv2) && progSrc.Contains("DpiAwarenessPerMonitorV2"));
+                chkDpi("Dpi.OnDpiChanged / ApplyFactor 接线存在",
+                    dpiSrc.Contains("OnDpiChanged") && dpiSrc.Contains("ApplyFactor"));
+                chkDpi("6 个顶层窗体全部接入 WM_DPICHANGED",
+                    mainSrc.Contains(handleFn) && addSrc.Contains(handleFn)
+                    && calSrc.Contains(handleFn) && noticeSrc.Contains(handleFn)
+                    && specCSrc.Contains(handleFn) && specNSrc.Contains(handleFn));
+                chkDpi("各窗体重排回调存在 (标题栏/分隔条/卡片)",
+                    mainSrc.Contains("OnDpiScaled")
+                    && addSrc.Contains("LayoutTitleBar") && calSrc.Contains("LayoutBody"));
+
+                Console.Out.WriteLine("DPIAWARE224 TOTAL verdict=" + (allDpi ? "OK" : "FAIL<<<"));
+                Environment.Exit(allDpi ? 0 : 1);
+            }
+
             // 批211: 校准预热 2 段 → 3 段 + 离散度守卫。批210 实机发现蓝牙端点从休眠唤醒后首轮给出
             // 560~650ms 假读数 (热链路约 300ms), 固定 2 段预热覆盖不了 A2DP 建链。
             // 纯逻辑由自检第 54 组覆盖; 这里再固定真实接线 —— 防止以后某处又写死段数、或绕开守卫

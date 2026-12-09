@@ -166,6 +166,15 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批224: 缩放变化/跨屏后按新 DPI 增量缩放并重排 (与 Load 同一套动作)。
+            if (Dpi.HandleDpiChanged(this, ref m, () =>
+            {
+                titleClose.SetBounds(ClientSize.Width - Dpi.S(46), 0, Dpi.S(46), Padding.Top);
+                Location = SpecConfirmDialog.CenterOver(parentBounds, Size,
+                    Screen.FromRectangle(parentBounds.IsEmpty
+                        ? Screen.PrimaryScreen.WorkingArea : parentBounds).WorkingArea);
+                ApplyWindowFrame();
+            })) return;
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero) { m.Result = IntPtr.Zero; return; }
             if (m.Msg == WM_NCACTIVATE) { m.Result = (IntPtr)1; Invalidate(new Rectangle(0, 0, ClientSize.Width, Padding.Top)); return; }
             if (m.Msg == WM_NCPAINT) { m.Result = IntPtr.Zero; return; }

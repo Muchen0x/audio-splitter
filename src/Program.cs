@@ -28,6 +28,33 @@ namespace StereoSplitter
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
 
+        // Per-Monitor DPI Awareness V2 (Win10 1703+): 让窗口在每个显示器各自的缩放下
+        // 以物理像素绘制, 并在缩放变化/跨屏时收到 WM_DPICHANGED。V2 还会让系统按 DPI
+        // 缩放非客户区, 避免旧 System-Aware 在混合 DPI 下被位图拉伸 (模糊)。
+        // 旧系统没有这个 API 时逐级回退到 PMv1 / System-Aware / user32 的老入口。
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        static readonly IntPtr DpiAwarenessPerMonitorV2 = new IntPtr(-4);
+        static readonly IntPtr DpiAwarenessPerMonitor = new IntPtr(-3);
+        static readonly IntPtr DpiAwarenessSystem = new IntPtr(-2);
+
+        /// <summary>
+        /// 在任何窗口/DC 创建前声明进程 DPI 感知。必须在最优先的位置调用 —— 一旦创建过
+        /// 窗口, 系统就不再接受感知等级变更。每级都 try/catch 是因为老 Windows 上
+        /// SetProcessDpiAwarenessContext 这个导出根本不存在 (DllNotFoundException)。
+        /// </summary>
+        static void SetDpiAwareness()
+        {
+            IntPtr[] levels = { DpiAwarenessPerMonitorV2, DpiAwarenessPerMonitor, DpiAwarenessSystem };
+            for (int i = 0; i < levels.Length; i++)
+            {
+                try { if (SetProcessDpiAwarenessContext(levels[i])) return; }
+                catch { }
+            }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         // ASFW_ANY: 把"允许抢前台"的许可发给本会话里的任意进程
         const int ASFW_ANY = -1;
 
@@ -232,8 +259,9 @@ namespace StereoSplitter
             // DPI 感知必须在**任何窗口 / DC 创建之前**声明。此前进程是 unaware 的: 系统 125% 缩放时
             // Windows 把整个窗口当位图放大 1.25 倍显示 (实测 500 逻辑像素的窗口占 625 物理像素),
             // 于是 1px 边框被插值拉粗、6px 圆角拉成一圈台阶 —— 这就是"圆角明显锯齿"的根因。
-            // 声明之后由 GDI 按真实 DPI 绘制; 界面尺寸交给 MainForm 的 AutoScaleMode.Dpi 放大。
-            try { SetProcessDPIAware(); } catch { }
+            // 批224 起用 Per-Monitor V2: 除了按真实 DPI 绘制, 改动缩放/跨不同缩放的显示器时
+            // 每个顶层窗口还会收到 WM_DPICHANGED, 由各窗体 WndProc 调用 Dpi.OnDpiChanged 跟随。
+            SetDpiAwareness();
 
             // 兜底: 静态构造理论上已装好, 这里再确保一次 (幂等), 让后续任何分支都安全。
             InstallAssemblyResolver();

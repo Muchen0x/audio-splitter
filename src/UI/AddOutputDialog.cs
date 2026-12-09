@@ -261,6 +261,13 @@ namespace StereoSplitter
 
         protected override void WndProc(ref Message m)
         {
+            // 批224: 缩放变化/跨屏后按新 DPI 增量缩放并重排 (与 Load 同一套动作)。
+            if (Dpi.HandleDpiChanged(this, ref m, () =>
+            {
+                LayoutTitleBar();
+                ApplyWindowFrame();
+            })) return;
+
             // 批131/134: 合成双缓冲创建时常开, 缩放期间子控件逐帧实时绘制。
             bool enterResize = m.Msg == 0x0231, exitResize = m.Msg == 0x0232;
             if (enterResize)

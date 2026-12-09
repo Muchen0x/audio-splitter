@@ -99,7 +99,8 @@ namespace StereoSplitter
                 CaseControlledShutdown,
                 CaseLogLimits,
                 CaseSpecCandidate,
-                CaseCardGrid
+                CaseCardGrid,
+                CaseDpiRescale
             };
 
             int aborted = 0;
@@ -3620,6 +3621,64 @@ namespace StereoSplitter
                 !CardGrid.NeedsVScroll(3, 2, mixed, 0, 500, 4));
             Check("同一布局压到 400 → 需要",
                 CardGrid.NeedsVScroll(3, 2, mixed, 0, 400, 4));
+        }
+
+        /// <summary>
+        /// 批224: DPI 运行中变更的纯算术部分 —— 阈值必须按同一系数同比例缩放, 且反复
+        /// 切换不能累积误差 (100%→125%→100% 后必须回到原值)。自检不调 Dpi.Init,
+        /// 这里显式 ApplyFactor 并在 finally 里还原到 1.0, 不污染后续用例。
+        /// </summary>
+        static void CaseDpiRescale()
+        {
+            Begin("DPI 运行中重算 (阈值同比例 / 幂等无累积误差)");
+
+            int baseW = CardGrid.BaseW, minW = CardGrid.MinW, gapX = CardGrid.GapX;
+            int baseCardW = OutputCardControl.CardWidth, baseRowH = OutputCardControl.RowHeight;
+            try
+            {
+                Dpi.ApplyFactor(1.25f);
+                Check("factor=1.25 → Dpi.Factor 精确", Math.Abs(Dpi.Factor - 1.25f) < 0.0001f);
+                Check("CardGrid.BaseW 同比例 490→" + (int)Math.Round(490 * 1.25f),
+                    CardGrid.BaseW == (int)Math.Round(490 * 1.25f));
+                Check("CardGrid.MinW 同比例 360→" + (int)Math.Round(360 * 1.25f),
+                    CardGrid.MinW == (int)Math.Round(360 * 1.25f));
+                Check("CardGrid.GapX 同比例 10→" + (int)Math.Round(10 * 1.25f),
+                    CardGrid.GapX == (int)Math.Round(10 * 1.25f));
+                Check("CardWidth 同比例 500→" + (int)Math.Round(500 * 1.25f),
+                    OutputCardControl.CardWidth == (int)Math.Round(500 * 1.25f));
+                Check("RowHeight 同比例 24→" + (int)Math.Round(24 * 1.25f),
+                    OutputCardControl.RowHeight == (int)Math.Round(24 * 1.25f));
+                Check("Dpi.S(26) @125% = 32 (Math.Round 银行家舍入)",
+                    Dpi.S(26) == (int)Math.Round(26 * 1.25f));
+                Check("Dpi.F(8) @125% = 10", Math.Abs(Dpi.F(8) - 10f) < 0.0001f);
+
+                // 五个阈值必须共享同一系数 (若某个漏乘, 换列点会偏移)
+                bool sameRatio = CardGrid.BaseW == baseW * 5 / 4
+                    && CardGrid.MinW == minW * 5 / 4 && CardGrid.GapX == gapX * 5 / 4;
+                Check("五个阈值共享同一系数 (换列点不偏移)", sameRatio);
+
+                Dpi.ApplyFactor(1.5f);
+                Check("factor=1.5 → BaseW=" + (int)Math.Round(490 * 1.5f),
+                    CardGrid.BaseW == (int)Math.Round(490 * 1.5f));
+
+                Dpi.ApplyFactor(1f);
+                Check("回到 100% → BaseW 精确还原 " + baseW, CardGrid.BaseW == baseW);
+                Check("回到 100% → MinW 精确还原 " + minW, CardGrid.MinW == minW);
+                Check("回到 100% → GapX 精确还原 " + gapX, CardGrid.GapX == gapX);
+                Check("回到 100% → CardWidth 精确还原 " + baseCardW,
+                    OutputCardControl.CardWidth == baseCardW);
+                Check("回到 100% → RowHeight 精确还原 " + baseRowH,
+                    OutputCardControl.RowHeight == baseRowH);
+
+                // 反复切换 10 次不应有任何漂移
+                for (int i = 0; i < 10; i++) { Dpi.ApplyFactor(1.25f); Dpi.ApplyFactor(1f); }
+                Check("10 轮 100%↔125% 后 BaseW 仍为 " + baseW, CardGrid.BaseW == baseW);
+                Check("10 轮后 CardWidth 仍为 " + baseCardW, OutputCardControl.CardWidth == baseCardW);
+            }
+            finally
+            {
+                Dpi.ApplyFactor(1f);
+            }
         }
 
         /// <summary>
