@@ -2339,6 +2339,16 @@ namespace StereoSplitter
                 // 日志框统一由 LayoutLogPanel() 按面板实际尺寸摆放 (以前这里还手工算一次高度,
                 // 与 LayoutLogPanel 的边距不一致, 先设一个值又被覆盖)
                 LayoutLogPanel();
+                // 批228: 卡片在构造期(LoadSettings→LoadLanes→RebuildCards, 构造函数第903行)
+                // 就已建好, 那时 Dpi.Factor 已是 1.25, 控件按 Dpi.S 换算成 32px。随后 OnLoad 的
+                // Dpi.ScaleForm 又对整窗 Scale(1.25), 把这张已存在的卡片再乘一遍 → 40px
+                // (设计 26 × 1.25²)。"调整一下缩放就恢复"是因为那条路径走 OnDpiScaled→
+                // RebuildCards, 卡片在缩放完成后才构造, 只换算一次 → 32px。
+                // 这里在缩放与设备枚举/选择恢复都完成后无条件重建一次, 让冷启动与调整缩放
+                // 走同一条"缩放后构造"路径, 整排控件回到 32px (不再需要一个去迁就 40px 的
+                // FixedHeight 补丁)。RefreshDevices 已把设备 ID 写回 models, 重建时按 model
+                // 重新填充, 设备选择与车道绑定不受影响。
+                if (cards != null && cards.Count > 0) RebuildCards();
                 SetAppState(AppState.Ready);
                 RegisterActivateHandler();
                 // 休眠唤醒后 WASAPI 端点已失效且不会自己回来 → 主动重建 (SystemEvents 需消息泵, 放 Load 里注册)

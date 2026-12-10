@@ -3311,6 +3311,73 @@ namespace StereoSplitter
                 Environment.Exit(all ? 0 : 1);
             }
 
+            // 批228: 冷启动 125% 完整缩放时序回归。探针进程跑在 100% 系统 DPI, 在构造前用
+            // ApplyFactor(1.25) 模拟"进程启动即 125%"(真实场景由 Dpi.Init 读系统 DPI 得到,
+            // 在任何窗口创建前)。精确复现 bug 链: 构造期卡片按 Dpi.S 换算(26×1.25=32) →
+            // OnLoad 的 ScaleForm 对已存在卡片再乘 1.25(26×1.25²=40, 双重缩放) → 修法是在
+            // MainForm_Load 设备初始化后无条件重建 → 卡片在缩放完成后构造, 只换算一次(32)。
+            // 这条链前两批靠孤立 card+Scale 测不出, 因为探针系统 DPI 恒为 100%。
+            if (args.Length >= 1 && args[0] == "cardboot228")
+            {
+                bool allBoot = true;
+                Action<string, bool> chkBoot = (name, ok) =>
+                {
+                    allBoot &= ok;
+                    Console.Out.WriteLine("CARDBOOT228 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                Func<OutputCardControl, int[]> dimsBoot = c => new[]
+                {
+                    (Field(c, "cmbDevice") as Control).Height,
+                    (Field(c, "cmbChannel") as Control).Height,
+                    (Field(c, "nudShell") as Control).Height
+                };
+                Action<int[], string, int, bool> dims = (d, tag, expect, exact) =>
+                {
+                    bool ok = d[0] == d[1] && d[1] == d[2] && (!exact || d[0] == expect);
+                    Console.Out.WriteLine("  " + tag + " dev=" + d[0] + " ch=" + d[1]
+                        + " shell=" + d[2] + " expect=" + (exact ? expect.ToString() : "齐平即可"));
+                    chkBoot(tag, ok);
+                };
+
+                // 用宿主窗体给卡片创建真实句柄, Recalc 才会把壳高摆对 (无句柄时壳停在 23 的假值)。
+                var hostBoot = new Form { ClientSize = new Size(420, 200) };
+                Func<OutputCardControl> mkCard = () => new OutputCardControl(new OutputCardModel
+                { DeviceId = "devA", DelayMs = 0, Volume = 100, Mute = false, Multi = false });
+                Action<OutputCardControl> showBoot = c =>
+                { hostBoot.Controls.Add(c); hostBoot.Show(); Application.DoEvents(); };
+
+                Dpi.ApplyFactor(1f);
+                Dpi.ApplyFactor(1.25f);   // 构造前即 125% —— 模拟冷启动
+                var cardBootA = mkCard();
+                showBoot(cardBootA);
+                dims(dimsBoot(cardBootA), "构造期卡片 32px 齐平", 32, true);
+
+                // 模拟 OnLoad 的 Dpi.ScaleForm(ratio=1.25) 对已存在卡片的二次放大 —— bug 态(40px)
+                hostBoot.Scale(new SizeF(1.25f, 1.25f));
+                Application.DoEvents();
+                dims(dimsBoot(cardBootA), "ScaleForm 二次放大到 40px(bug 链复现)", 40, true);
+                hostBoot.Controls.Clear();
+
+                // 模拟修复: MainForm_Load 末尾的无条件重建 → 缩放后构造, 只换算一次(32px)。
+                // 宿主已被 Scale 过但不再 Scale, 新卡片在 factor=1.25 下构造, 不再被二次放大。
+                var cardBootR = mkCard();
+                showBoot(cardBootR);
+                dims(dimsBoot(cardBootR), "重建后回到 32px 齐平(修复)", 32, true);
+
+                // 源码接线断言: MainForm_Load 里必须有缩放后的无条件重建 (OnDpiScaled 已有一处,
+                // 故该语句至少出现 2 次)。读产品源码, 探针源码不含此串, 无自指陷阱。
+                string mfSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(
+                    FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), ""), "src", "UI", "MainForm.cs"));
+                int rebuildCalls = mfSrc.Split(new[] { "if (cards != null && cards.Count > 0) RebuildCards();" },
+                    StringSplitOptions.None).Length - 1;
+                chkBoot("MainForm_Load 新增缩放后无条件重建(语句出现≥2次)", rebuildCalls >= 2);
+
+                cardBootA.Dispose(); cardBootR.Dispose(); hostBoot.Dispose();
+                Dpi.ApplyFactor(1f);
+                Console.Out.WriteLine("TOTAL verdict=" + (allBoot ? "OK" : "FAIL"));
+                Environment.Exit(allBoot ? 0 : 1);
+            }
+
             // 批224: Per-Monitor V2 DPI 自适应探针。用 SendMessage 给真实 MainForm 投
             // WM_DPICHANGED (同步, 发完即可读结果), 断言: ① factor 按新 DPI 更新 ② 窗口尺寸
             // ③ 控件按 ratio 缩放 ④ 回到原 DPI 后无累积误差 ⑤ 产品源码接了 V2 声明与所有
