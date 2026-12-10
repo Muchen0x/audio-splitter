@@ -3674,6 +3674,29 @@ namespace StereoSplitter
                 for (int i = 0; i < 10; i++) { Dpi.ApplyFactor(1.25f); Dpi.ApplyFactor(1f); }
                 Check("10 轮 100%↔125% 后 BaseW 仍为 " + baseW, CardGrid.BaseW == baseW);
                 Check("10 轮后 CardWidth 仍为 " + baseCardW, OutputCardControl.CardWidth == baseCardW);
+
+                // 批225: RoundedCombo.ItemHeight 必须存设计值、读时按当前 factor 换算。
+                // 旧实现赋值时固化物理值 —— 冷启动(构造期已1.25)存30、100%构造后调到125%存24,
+                // 两条路径给出不同行高。这里直接钉死"读值随 factor 变、赋值与 factor 无关"。
+                var rc = new RoundedCombo();
+                try
+                {
+                    Dpi.ApplyFactor(1f);
+                    rc.ItemHeight = 24;
+                    Check("ItemHeight @100% = 24", rc.ItemHeight == 24);
+                    Dpi.ApplyFactor(1.25f);
+                    Check("同一实例 ItemHeight 随 factor 升到 125% = 30", rc.ItemHeight == 30);
+                    Dpi.ApplyFactor(1.5f);
+                    Check("ItemHeight @150% = 36", rc.ItemHeight == 36);
+                    Dpi.ApplyFactor(1f);
+                    Check("回到 100% ItemHeight 精确还原 24 (无累积)", rc.ItemHeight == 24);
+                    // 冷启动等价: 先设高 factor 再赋值, 结果必须与 100% 赋值后升上来一致
+                    Dpi.ApplyFactor(1.25f);
+                    rc.ItemHeight = 24;
+                    Check("冷启动等价 (高 factor 下赋 24) → 30, 与调整路径一致",
+                        rc.ItemHeight == (int)Math.Round(24 * 1.25f));
+                }
+                finally { rc.Dispose(); }
             }
             finally
             {

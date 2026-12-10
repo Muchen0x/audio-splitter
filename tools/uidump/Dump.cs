@@ -3153,6 +3153,91 @@ namespace StereoSplitter
                 Environment.Exit(all224 ? 0 : 1);
             }
 
+            // 批225: DPI 冷启动取证 —— 对比「进程启动即 125%(factor 先设再构造窗体)」与
+            // 「100% 构造后经 WM_DPICHANGED 调整到 125%」两条路径下两个下拉框 + 字体的实际尺寸。
+            // 用户反馈: 125% 打开时下拉框偏大, 调整缩放后才恢复 —— 说明两条路径结果不一致。
+            if (args.Length >= 1 && args[0] == "dpiboot225")
+            {
+                bool allBoot = true;
+                Action<string, bool> chkBoot = (name, ok) =>
+                {
+                    allBoot &= ok;
+                    Console.Out.WriteLine("DPIBOOT225 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                Func<MainForm, string, RoundedCombo> getCombo = (mf, name) =>
+                    (RoundedCombo)typeof(MainForm).GetField(name, bf).GetValue(mf);
+                Action<string, RoundedCombo> dump = (tag, c) =>
+                {
+                    if (c == null) { Console.Out.WriteLine(tag + " combo=NULL"); return; }
+                    Console.Out.WriteLine(tag + " Bounds=" + c.Bounds
+                        + " FontPt=" + c.Font.SizeInPoints.ToString("0.##")
+                        + " ItemH=" + c.ItemHeight
+                        + " FormFontPt=" + (c.FindForm() != null ? c.FindForm().Font.SizeInPoints.ToString("0.##") : "?"));
+                };
+
+                // CreateControl 不触发 Load 事件 (Load 在首次 Show 时才发)。用反射直接调
+                // OnLoad, 才能走到真实冷启动的 ScaleForm 路径 —— 否则量到的是"未缩放设计值",
+                // 会把探针自身的模拟缺陷误判成产品 bug。
+                MethodInfo onLoad = typeof(Form).GetMethod("OnLoad", bf);
+                Action<MainForm> fireLoad = mf => onLoad.Invoke(mf, new object[] { EventArgs.Empty });
+
+                // 场景A: 冷启动 —— 构造前 factor 已经是 1.25, OnLoad 时一次缩放到位
+                Dpi.ApplyFactor(1f);
+                Dpi.ApplyFactor(1.25f);
+                var mfA = new MainForm();
+                mfA.CreateControl();
+                fireLoad(mfA);
+                Application.DoEvents();
+                dump("A.cold125.cmbDefault", getCombo(mfA, "cmbDefault"));
+                dump("A.cold125.cmbSpec", getCombo(mfA, "cmbSpec"));
+                Console.Out.WriteLine("A.cold125.FormSize=" + mfA.Size + " factor=" + Dpi.Factor);
+
+                // 场景B: 100% 构造 + OnLoad(factor=1 不变) → 发 WM_DPICHANGED(120) 调整到 125%
+                Dpi.ApplyFactor(1f);
+                var mfB = new MainForm();
+                mfB.CreateControl();
+                fireLoad(mfB);
+                Application.DoEvents();
+                IntPtr bootRect = System.Runtime.InteropServices.Marshal.AllocHGlobal(
+                    System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT)));
+                try
+                {
+                    var suggest = new RECT
+                    {
+                        Left = 0, Top = 0, Right = mfB.Width, Bottom = mfB.Height
+                    };
+                    System.Runtime.InteropServices.Marshal.StructureToPtr(suggest, bootRect, false);
+                    SendMessage(mfB.Handle, Dpi.WM_DPICHANGED, new IntPtr(120), bootRect);
+                    Application.DoEvents();
+                }
+                finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(bootRect); }
+                var bDef = getCombo(mfB, "cmbDefault");
+                var bSpec = getCombo(mfB, "cmbSpec");
+                dump("B.adjust125.cmbDefault", bDef);
+                dump("B.adjust125.cmbSpec", bSpec);
+                Console.Out.WriteLine("B.adjust125.FormSize=" + mfB.Size + " factor=" + Dpi.Factor);
+
+                // 核心断言: 两条路径 (冷启动 vs 调整缩放) 到同一 factor 后, 下拉框行高/本体高度必须一致。
+                // 修复前: A.ItemH=30 (构造期固化) vs B.ItemH=24 (构造期=1 固化后不随缩放) → FAIL。
+                int aDefH = getCombo(mfA, "cmbDefault").ItemHeight;
+                int aSpecH = getCombo(mfA, "cmbSpec").ItemHeight;
+                chkBoot("冷启动与调整缩放: cmbDefault 行高一致 (实测 " + aDefH + " vs " + bDef.ItemHeight + ")",
+                    aDefH == bDef.ItemHeight && aDefH == (int)Math.Round(24 * 1.25f));
+                chkBoot("冷启动与调整缩放: cmbSpec 行高一致 (实测 " + aSpecH + " vs " + bSpec.ItemHeight + ")",
+                    aSpecH == bSpec.ItemHeight && aSpecH == (int)Math.Round(24 * 1.25f));
+                chkBoot("两路径本体高度一致 (cmbDefault)",
+                    getCombo(mfA, "cmbDefault").Height == bDef.Height);
+                chkBoot("两路径窗口尺寸一致 (实测 " + mfA.Size + " vs " + mfB.Size + ")",
+                    mfA.Size == mfB.Size);
+
+                mfA.Dispose();
+                mfB.Dispose();
+                Dpi.ApplyFactor(1f);
+                Console.Out.WriteLine("DPIBOOT225 TOTAL verdict=" + (allBoot ? "OK" : "FAIL<<<"));
+                Environment.Exit(allBoot ? 0 : 1);
+            }
+
             // 批224: Per-Monitor V2 DPI 自适应探针。用 SendMessage 给真实 MainForm 投
             // WM_DPICHANGED (同步, 发完即可读结果), 断言: ① factor 按新 DPI 更新 ② 窗口尺寸
             // ③ 控件按 ratio 缩放 ④ 回到原 DPI 后无累积误差 ⑤ 产品源码接了 V2 声明与所有

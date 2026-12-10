@@ -254,17 +254,27 @@ namespace StereoSplitter
         /// <summary>弹层最多显示多少行, 超过就用滚动条。</summary>
         public int MaxDropDownItems { get; set; }
 
-        int itemHeight = Dpi.S(24);
+        // 批225: 存**设计像素**, 取值时才按当前 factor 换算。
+        // 旧实现是"赋值时 Dpi.S 换算后固化物理值" —— 那只在 factor 启动定一次、永不变化的
+        // 旧模型下成立。批224 起 DPI 可运行中变化 (WM_DPICHANGED), 固化值就错了:
+        //   冷启动 (构造前 factor 已是 1.25) → 固化成 30;
+        //   100% 构造后调到 125% → 构造时固化成 24, Form.Scale 不碰这个 int 字段,
+        //   ApplyFactor 也不重算它 → 永远停在 24。
+        // 两条路径于是给出不同的行高 (30 vs 24), 正是用户"125% 打开时下拉框偏大、
+        // 调整缩放后才恢复"的根因。改存设计值后, 两条路径读取时都按当前 factor 换算,
+        // 恒得 30, 且与 WinForms 缩放 Bounds 的时机无关。
+        int itemHeightDesign = 24;
 
         /// <summary>
         /// 弹层行高。本体高度由 <see cref="Control.Height"/> 单独决定, 两者互不影响。
         /// <para>赋值按设计像素处理 (调用点一律写 24), 取值拿到的是按当前 DPI 换算后的实际像素 ——
-        /// 它不参与 WinForms 的 Bounds 缩放, 不换算的话 125% 下行高还是 24, 15px 的字会顶到行边。</para>
+        /// 它不参与 WinForms 的 Bounds 缩放, 不换算的话 125% 下行高还是 24, 15px 的字会顶到行边。
+        /// 设计值在字段里保存、每次读取时换算, 才能在 DPI 运行中变化后仍跟随 (批225)。</para>
         /// </summary>
         public int ItemHeight
         {
-            get { return itemHeight; }
-            set { itemHeight = Dpi.S(value); }
+            get { return Dpi.S(itemHeightDesign); }
+            set { itemHeightDesign = value; }
         }
 
         /// <summary>
