@@ -1276,6 +1276,24 @@ namespace StereoSplitter
             BeginInvoke((Action)Recalc);
         }
 
+        /// <summary>
+        /// 批227: 让外壳高度跟着 WinForms 的整体缩放一起走。
+        /// <para>问题: 卡片在构造期用 Dpi.S 把 FixedHeight 换算成物理值 (125% → 32), 而主窗体
+        /// OnLoad 的 ScaleForm 又对已存在的卡片 Scale(1.25) —— 下拉框的 Bounds 被放大到 40,
+        /// 但 FixedHeight 是普通 int, base.ScaleControl 不碰它, 仍停在 32; 随后 FontChanged 触发
+        /// 的 Recalc 用这个旧值把壳拉回 32, 于是同一行里下拉框 40、壳 32 —— 冷启动 125% 实测
+        /// 下拉 39 / 壳 31, 差 8px ("两个下拉框偏大")。调整缩放路径的卡片是缩放后重建的, 不经过
+        /// 这里, 所以"动一下缩放就恢复"。</para>
+        /// <para>修法: 按与 Bounds 相同的 ratio 同步放大 FixedHeight, 壳就恒与相邻下拉框齐平。
+        /// 只在构造期已换算过、又被整体 Scale 的路径上生效; 100%(ratio=1) 与重建路径无副作用。</para>
+        /// </summary>
+        protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+        {
+            base.ScaleControl(factor, specified);
+            if (FixedHeight > 0 && !float.IsNaN(factor.Height) && factor.Height > 0f)
+                FixedHeight = (int)Math.Round(FixedHeight * factor.Height);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;

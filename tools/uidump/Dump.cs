@@ -3238,6 +3238,79 @@ namespace StereoSplitter
                 Environment.Exit(allBoot ? 0 : 1);
             }
 
+            // 批227: 输出卡片"两个下拉框偏大"回归探针 (确定性, 可进 CI)。
+            // 用户确认"偏大"指卡片内设备/声道下拉框 (非顶部捕获/规格)。根因: 卡片在构造期用
+            // Dpi.S 把延迟壳的 FixedHeight 换算成物理值(125%→32)并固化, 主窗体 OnLoad 的
+            // ScaleForm 又对已存在卡片 Scale(1.25) —— 下拉框 Bounds 放大到 40, 但 FixedHeight
+            // 是普通 int 不随 Scale 走, 随后 FontChanged→Recalc 把壳拉回 32 → 同行下拉40/壳32
+            // 分叉 8px。修法: RoundNumericShell.ScaleControl 按 ratio 同步放大 FixedHeight。
+            // 本探针强制走完整时序(构造+Scale+Recalc)并断言三者恒齐平; 同时验证 100% 与
+            // "调整缩放后重建"两条路径不受影响。
+            if (args.Length >= 1 && args[0] == "cardscale227")
+            {
+                bool all = true;
+                Action<string, bool> chk = (name, ok) =>
+                {
+                    all &= ok;
+                    Console.Out.WriteLine("CARDSCALE227 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                Func<string, OutputCardModel> mk = devName => new OutputCardModel
+                { DeviceId = devName, DelayMs = 0, Volume = 100, Mute = false, Multi = false };
+                Func<OutputCardControl, string, Control> fld = (c, fname) => Field(c, fname) as Control;
+                Func<OutputCardControl, int[]> dims = c => new[]
+                {
+                    fld(c, "cmbDevice").Height, fld(c, "cmbChannel").Height, fld(c, "nudShell").Height
+                };
+                Func<int[], string, bool> same = (d, tag) =>
+                {
+                    bool ok = d[0] == d[1] && d[1] == d[2];
+                    Console.Out.WriteLine("  " + tag + " dev=" + d[0] + " ch=" + d[1] + " shell=" + d[2]);
+                    return ok;
+                };
+
+                var hostF = new Form { ClientSize = new Size(420, 200) };
+                Action<OutputCardControl> show = c => { hostF.Controls.Add(c); hostF.Show(); Application.DoEvents(); };
+
+                // 路径A: 冷启动 125% —— 构造期已换算(32) → ScaleForm 再乘 1.25(40) → Recalc
+                Dpi.ApplyFactor(1f);
+                Dpi.ApplyFactor(1.25f);
+                var cardA = new OutputCardControl(mk("A"));
+                show(cardA);
+                chk("构造期换算后三者齐平(32)", same(dims(cardA), "A.cold125"));
+                cardA.Scale(new SizeF(1.25f, 1.25f));   // 模拟 OnLoad 的 Dpi.ScaleForm
+                Application.DoEvents();
+                var shellA = fld(cardA, "nudShell");
+                // 模拟 FontChanged→Recalc (旧实现会在这里把壳拉回 32, 造成分叉)
+                typeof(RoundNumericShell).GetMethod("Recalc", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(shellA, null);
+                var dA = dims(cardA);
+                chk("ScaleForm 二次放大 + Recalc 后三者仍齐平(40)", same(dA, "A.afterScale+Recalc"));
+                chk("FixedHeight 随 Scale 放大到 40(修复机制)",
+                    (int)Field(shellA, "FixedHeight") == 40);
+                hostF.Controls.Clear();
+
+                // 路径B: 100% 构造 —— 三者应齐平且为设计值 26
+                Dpi.ApplyFactor(1f);
+                var cardB = new OutputCardControl(mk("B"));
+                show(cardB);
+                var dB = dims(cardB);
+                chk("100% 三者齐平(26)", same(dB, "B.before100"));
+                chk("100% 高度=设计值 26", dB[0] == 26);
+                hostF.Controls.Clear();
+
+                // 路径C: 调整缩放到 125% —— 卡片缩放后重建, 只换算一次(32)
+                Dpi.ApplyFactor(1.25f);
+                var cardC = new OutputCardControl(mk("C"));
+                show(cardC);
+                chk("调整缩放重建后三者齐平(32)", same(dims(cardC), "C.rebuilt125"));
+
+                hostF.Dispose();
+                cardA.Dispose(); cardB.Dispose(); cardC.Dispose();
+                Dpi.ApplyFactor(1f);
+                Console.Out.WriteLine("TOTAL verdict=" + (all ? "OK" : "FAIL"));
+                Environment.Exit(all ? 0 : 1);
+            }
+
             // 批224: Per-Monitor V2 DPI 自适应探针。用 SendMessage 给真实 MainForm 投
             // WM_DPICHANGED (同步, 发完即可读结果), 断言: ① factor 按新 DPI 更新 ② 窗口尺寸
             // ③ 控件按 ratio 缩放 ④ 回到原 DPI 后无累积误差 ⑤ 产品源码接了 V2 声明与所有

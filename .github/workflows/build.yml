@@ -81,7 +81,8 @@ jobs:
             'grouplivesweep219', # 发声实测长跑: 扫频源数学 + tone 接线
             'presentgate223',    # 呈现门: 组内多路从 holding 恢复时对齐到同一呈现时刻
             'dpiaware224',       # Per-Monitor V2: 运行中改缩放/跨屏时各窗跟随 (WM_DPICHANGED)
-            'dpiboot225'         # 冷启动 vs 调整缩放: 下拉框 ItemHeight 两条路径一致 (存设计值读时换算)
+            'dpiboot225',        # 冷启动 vs 调整缩放: 下拉框 ItemHeight 两条路径一致 (存设计值读时换算)
+            'cardscale227'       # 冷启动 125%: 延迟壳 FixedHeight 随 ScaleForm 一起放大, 与相邻下拉恒齐平
           )
           $failed = 0
           foreach ($p in $probes) {
