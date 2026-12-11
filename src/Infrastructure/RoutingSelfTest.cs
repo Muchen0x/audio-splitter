@@ -101,6 +101,7 @@ namespace StereoSplitter
                 CaseSpecCandidate,
                 CaseCardGrid,
                 CaseClipAttribution,
+                CaseClipPeakFormat,
                 CaseDpiRescale
             };
 
@@ -3755,6 +3756,57 @@ namespace StereoSplitter
                 SessionLog.Classify(gain) == LogLevel.Warning &&
                 LogTextBox.KindFor(src) == LogTextBox.LogKind.Warning &&
                 LogTextBox.KindFor(gain) == LogTextBox.LogKind.Warning);
+        }
+
+        /// <summary>
+        /// 批231: 限幅告警的显示口径必须与归因口径一致。
+        /// <para>归因阈值是严格大于 1, 而文案原先固定两位小数 —— 峰值落在 (1.0, 1.005) 时
+        /// 归因判"源超幅"、显示却四舍五入成 1.00, 读起来就是「1.00 &gt; 1.0」自相矛盾
+        /// (12-11 实机会话 441 条限幅告警里 327 条如此)。</para>
+        /// <para>同时把限流从 10 秒放宽到 60 秒: 限幅是持续性事件, 58 分钟里占了日志 72.5%,
+        /// 真正的事件 (低水位/欠载/丢弃) 被淹没; 累计样本数不丢, 下一条里仍能读到总量。</para>
+        /// </summary>
+        static void CaseClipPeakFormat()
+        {
+            Begin("批231 限幅显示精度: 不得出现「1.00 > 1.0」自相矛盾");
+
+            // 落在两位小数盲区 (1.0, 1.005) 的峰值: 归因判源超幅, 显示就必须真的 > 1
+            float[] blind = { 1.001f, 1.002f, 1.004f, 1.0049f };
+            for (int i = 0; i < blind.Length; i++)
+            {
+                string s = SinkRuntime.FormatPeak(blind[i]);
+                double back;
+                bool parsed = double.TryParse(s, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out back);
+                Check("盲区峰值 " + blind[i].ToString("0.0000") + " 显示为 " + s + " 且解析后严格 > 1",
+                    parsed && back > 1.0);
+                Check("盲区峰值 " + blind[i].ToString("0.0000") + " 与归因口径一致 (仍归源超幅)",
+                    SinkRuntime.ClassifyClipCause(blind[i]) == 0);
+            }
+
+            // 正常区间保持两位小数, 不要把日志写成 1.1300000
+            Check("1.34 仍显示两位小数", SinkRuntime.FormatPeak(1.34f) == "1.34");
+            Check("1.13 仍显示两位小数", SinkRuntime.FormatPeak(1.13f) == "1.13");
+            Check("未超幅 0.99 仍显示两位小数", SinkRuntime.FormatPeak(0.99f) == "0.99");
+            Check("恰好满幅 1.00 显示 1.00 (不超幅, 归本路增益)",
+                SinkRuntime.FormatPeak(1.00f) == "1.00" && SinkRuntime.ClassifyClipCause(1.00f) == 1);
+
+            // 极限: 只比 1 大一个 float 间隔, 也必须解析出 > 1 (靠 R 兜底)
+            float tiny = 1f + 1.1920929E-07f;
+            string ts = SinkRuntime.FormatPeak(tiny);
+            double tback;
+            Check("极小超幅 " + tiny.ToString("R") + " 兜底后仍 > 1 (显示 " + ts + ")",
+                double.TryParse(ts, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out tback) && tback > 1.0);
+
+            // 文案整体: 盲区峰值进 ClipMessage 后不得再出现 "1.00 >"
+            string msg = SinkRuntime.ClipMessage("[9]", 0, 12, 345, 1.004f);
+            Check("盲区峰值的告警全文不含「1.00 > 1.0」",
+                !msg.Contains("1.00 > 1.0") && msg.Contains("> 1.0"));
+
+            // 限流间隔: 10s → 60s (常量, 不开音频端点即可断言)
+            Check("限幅告警间隔由 10 秒放宽到 60 秒",
+                SinkRuntime.ClipWarnIntervalMs == 60000);
         }
 
         /// <summary>

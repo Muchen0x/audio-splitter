@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Threading;
 using NAudio.Wave;
 using NAudio.CoreAudioApi;
@@ -603,6 +604,14 @@ namespace StereoSplitter
 
         long clippedSamples;
         int lastClipWarnTick;
+
+        /// <summary>
+        /// 批231: 限幅告警的最小间隔。限幅是持续性事件 (58 分钟实机会话里 441 条、占日志 72.5%),
+        /// 10 秒一条仍把真正的事件 (低水位、欠载、丢弃) 淹没。首次立即报, 之后 60 秒一条;
+        /// 累计样本数不丢, 下一条里能看到这段时间一共削了多少。
+        /// </summary>
+        internal const int ClipWarnIntervalMs = 60000;
+
         /// <summary>本路累计被限幅的样本数 (UI 可据此判断是否该降增益)。</summary>
         public long ClippedSamples { get { return clippedSamples; } }
 
@@ -610,8 +619,8 @@ namespace StereoSplitter
         {
             clippedSamples += n;
             int now = Environment.TickCount;
-            // 限幅是持续性的, 10 秒一条就够, 别把日志刷满
-            if (lastClipWarnTick != 0 && unchecked(now - lastClipWarnTick) < 10000) return;
+            // 限幅是持续性的: 首次立即报, 之后按 ClipWarnIntervalMs 限流, 别把日志刷满
+            if (lastClipWarnTick != 0 && unchecked(now - lastClipWarnTick) < ClipWarnIntervalMs) return;
             lastClipWarnTick = now;
 
             // 批230: 用解码后的源峰值归因。srcPeak > 1 只可能来自 float32 源本身超满幅
@@ -633,6 +642,25 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批231: 峰值的显示格式。归因阈值是**严格大于 1**, 文案若按固定两位小数四舍五入,
+        /// 落在 (1.0, 1.005) 的峰值会被显示成 "1.00 &gt; 1.0" —— 自己说自己不成立
+        /// (12-11 实机会话 441 条限幅告警里 327 条如此)。精度自适应: 从 2 位起逐级加位,
+        /// 直到格式化结果**解析回来仍严格大于 1**, 保证显示口径与归因口径永远一致。
+        /// </summary>
+        internal static string FormatPeak(float peak)
+        {
+            if (peak <= 1f) return peak.ToString("0.00", CultureInfo.InvariantCulture);
+            for (int d = 2; d <= 7; d++)
+            {
+                string s = peak.ToString("0." + new string('0', d), CultureInfo.InvariantCulture);
+                double back;
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out back) && back > 1.0)
+                    return s;
+            }
+            return peak.ToString("R", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
         /// 限幅告警全文 (批230)。两类归因为不同的可操作建议; 前缀 "[警告] " 不变,
         /// 不影响分级与去重键。文案不做数值开关, 便于自检/探针直接断言。
         /// </summary>
@@ -641,7 +669,7 @@ namespace StereoSplitter
             string head = "[警告] " + label + " 峰值被限幅 (本块 " + blockSamples +
                 " 样本, 本路累计 " + total + " 样本)。";
             if (cause == 0)
-                return head + "原因是捕获源信号自身超过满幅 (源峰值 " + srcPeak.ToString("0.00") +
+                return head + "原因是捕获源信号自身超过满幅 (源峰值 " + FormatPeak(srcPeak) +
                     " > 1.0)，请调低播放器音量或关闭响度增强、均衡器等音效；本程序主音量在限幅之后生效，调它无效";
             return head + "原因是本路混音增益偏大 (源信号未超幅)，请展开该设备卡片、调低对应声道的音量条；" +
                 "本程序主音量在限幅之后生效，调它无效";

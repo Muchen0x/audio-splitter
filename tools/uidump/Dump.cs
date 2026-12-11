@@ -3062,6 +3062,72 @@ namespace StereoSplitter
                 Environment.Exit(all230 ? 0 : 1);
             }
 
+            // 批231: 限幅告警显示精度 —— 归因阈值严格 > 1, 文案不得出现「1.00 > 1.0」。
+            // 断言词运行时拼接构造, 避免自指扫到探针自身 (批217 教训)。
+            if (args.Length >= 1 && args[0] == "clipfmt231")
+            {
+                bool all231 = true;
+                Action<string, bool> check231 = (name, ok) =>
+                {
+                    all231 &= ok;
+                    Console.Out.WriteLine("CLIPFMT231 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                var inv231 = System.Globalization.CultureInfo.InvariantCulture;
+                var nf231 = System.Globalization.NumberStyles.Float;
+
+                // ---- 两位小数盲区 (1.0, 1.005): 显示必须真的 > 1 ----
+                float[] blind231 = { 1.001f, 1.002f, 1.004f, 1.0049f };
+                for (int i = 0; i < blind231.Length; i++)
+                {
+                    string s231 = SinkRuntime.FormatPeak(blind231[i]);
+                    double b231;
+                    check231("盲区峰值 " + blind231[i].ToString("0.0000") + " 显示 " + s231 + " 且解析后 > 1",
+                        double.TryParse(s231, nf231, inv231, out b231) && b231 > 1.0);
+                    check231("盲区峰值 " + blind231[i].ToString("0.0000") + " 归因仍为源超幅",
+                        SinkRuntime.ClassifyClipCause(blind231[i]) == 0);
+                }
+
+                // ---- 正常区间保持两位小数, 不把日志写成 1.1300000 ----
+                check231("1.34 仍显示两位小数", SinkRuntime.FormatPeak(1.34f) == "1.34");
+                check231("1.13 仍显示两位小数", SinkRuntime.FormatPeak(1.13f) == "1.13");
+                check231("未超幅 0.99 仍显示两位小数", SinkRuntime.FormatPeak(0.99f) == "0.99");
+                check231("恰好满幅 1.00 显示 1.00 且归本路增益",
+                    SinkRuntime.FormatPeak(1.00f) == "1.00" && SinkRuntime.ClassifyClipCause(1.00f) == 1);
+
+                // ---- 极限: 只比 1 大一个 float 间隔 ----
+                float tiny231 = 1f + 1.1920929E-07f;
+                string ts231 = SinkRuntime.FormatPeak(tiny231);
+                double tb231;
+                check231("极小超幅兜底后仍 > 1 (显示 " + ts231 + ")",
+                    double.TryParse(ts231, nf231, inv231, out tb231) && tb231 > 1.0);
+
+                // ---- 告警全文不再自相矛盾 ----
+                string msg231 = SinkRuntime.ClipMessage("[9]", 0, 12, 345, 1.004f);
+                string bad231 = "1.00 " + "> 1.0";
+                check231("盲区峰值的告警全文不含自相矛盾的读数",
+                    !msg231.Contains(bad231) && msg231.Contains("> 1.0"));
+
+                // ---- 限流间隔 10s → 60s ----
+                check231("限幅告警间隔为 60 秒", SinkRuntime.ClipWarnIntervalMs == 60000);
+
+                // ---- 源码接线 ----
+                string repo231 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sinkSrc231 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo231,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string ci231 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo231,
+                    ".github", "workflows", "build.yml"));
+                check231("文案改用 FormatPeak (不再固定两位小数)",
+                    sinkSrc231.Contains("FormatPeak(srcPeak)") &&
+                    !sinkSrc231.Contains("srcPeak.ToString(\"0.00\")"));
+                check231("限流走 ClipWarnIntervalMs 常量",
+                    sinkSrc231.Contains("ClipWarnIntervalMs") &&
+                    !sinkSrc231.Contains("< 10000) return;"));
+                check231("CI 已登记本探针", ci231.Contains("clipfmt231"));
+
+                Console.Out.WriteLine("CLIPFMT231 TOTAL verdict=" + (all231 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all231 ? 0 : 1);
+            }
+
             // 批224: Task #2 取证探针 —— 主音量/静音是否需要"按组原子下发"。
             // **不改产品代码**, 只测量: 真实遍历写 (AudioEngine.SetMaster → 逐路 p.Master = m,
             // 顺序与产品一致) 的中间态窗口有多长, 以及两路是否真的读到过不同的 master。
