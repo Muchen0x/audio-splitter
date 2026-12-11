@@ -100,6 +100,7 @@ namespace StereoSplitter
                 CaseLogLimits,
                 CaseSpecCandidate,
                 CaseCardGrid,
+                CaseClipAttribution,
                 CaseDpiRescale
             };
 
@@ -3702,6 +3703,58 @@ namespace StereoSplitter
             {
                 Dpi.ApplyFactor(1f);
             }
+        }
+
+        /// <summary>
+        /// 批230: 限幅告警归因分离。两类根因(源超满幅 / 本路路由增益偏大)必须给出不同的
+        /// 可操作建议, 且都不得再指向界面上不存在的"声道抽头系数"。文案做成静态函数,
+        /// 不打开音频端点即可断言; 分级前缀维持 "[警告]" 不变。
+        /// </summary>
+        static void CaseClipAttribution()
+        {
+            Begin("批230 限幅归因: 源超幅 vs 本路增益, 文案给可操作建议");
+
+            // 归因阈值: 源峰值 > 1 归"播放端", 否则归"本路增益"。整数 PCM 解码天然 ≤1,
+            // 只有 float32 源能超 —— 这条边界决定两类归属, 必须钉死。
+            Check("源峰值 1.00 归本路增益 (边界, 不误报播放端)",
+                SinkRuntime.ClassifyClipCause(1.00f) == 1);
+            Check("源峰值 0.85 归本路增益", SinkRuntime.ClassifyClipCause(0.85f) == 1);
+            Check("源峰值 1.34 归播放端 (源自身超满幅)",
+                SinkRuntime.ClassifyClipCause(1.34f) == 0);
+
+            string src = SinkRuntime.ClipMessage("[9]", 0, 348, 507, 1.34f);
+            string gain = SinkRuntime.ClipMessage("[0]", 1, 67, 3537, 0.99f);
+
+            // 源超幅类: 指向播放端, 带实测峰值, 说明主音量无效
+            Check("源超幅类点名捕获源超满幅并给出峰值",
+                src.Contains("捕获源信号自身超过满幅") && src.Contains("1.34"));
+            Check("源超幅类建议调播放器/关响度增强",
+                src.Contains("调低播放器音量") && src.Contains("响度增强"));
+            Check("源超幅类提示主音量在限幅之后生效",
+                src.Contains("主音量在限幅之后生效，调它无效"));
+
+            // 本路增益类: 指向卡片的声道音量条, 同样说明主音量无效
+            Check("本路增益类点名源信号未超幅", gain.Contains("源信号未超幅"));
+            Check("本路增益类指向卡片的声道音量条 (界面上真实可改的控件)",
+                gain.Contains("展开该设备卡片") && gain.Contains("调低对应声道的音量条"));
+            Check("本路增益类提示主音量无效",
+                gain.Contains("主音量在限幅之后生效，调它无效"));
+
+            // 两类都不得再出现用户改不了的"抽头系数"/"浮层系数"建议
+            Check("源超幅类无抽头系数死建议", !src.Contains("抽头系数"));
+            Check("本路增益类无抽头系数死建议", !gain.Contains("抽头系数"));
+
+            // "本段 20 / 累计 3537" 的误导读数: 改成"本块 / 本路累计", 计数语义清楚
+            Check("读数文案改为本块/本路累计, 无误导的'本段'",
+                src.Contains("本块 348 样本") && src.Contains("本路累计 507 样本") &&
+                !src.Contains("本段"));
+
+            // 分级不变: 两类仍是 Warning, 写盘/染色不受文案改动影响
+            Check("两类分级仍 Warning (Classify/KindFor 不变)",
+                SessionLog.Classify(src) == LogLevel.Warning &&
+                SessionLog.Classify(gain) == LogLevel.Warning &&
+                LogTextBox.KindFor(src) == LogTextBox.LogKind.Warning &&
+                LogTextBox.KindFor(gain) == LogTextBox.LogKind.Warning);
         }
 
         /// <summary>

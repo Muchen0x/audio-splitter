@@ -594,8 +594,8 @@ namespace StereoSplitter
                     if (sum > 1.01f)
                         issues.Add(new RoutingIssue(IssueSev.Info, s.Key,
                             s.Label + " 的物理声道 " + (p + 1) + " 峰值增益 " + sum.ToString("0.00") +
-                            "，大音量时会限幅（把本路音量拉到 " + (int)(s.EffectiveVolume / sum * 100) +
-                            "% 以内，或在声道浮层把系数降到 " + (1f / sum).ToString("0.00") + " 以内）"));
+                            "，大音量时会限幅（展开这张卡片、把对应声道的音量条拉到 " +
+                            (int)(s.EffectiveVolume / sum * 100) + "% 以内）"));
                 }
             }
 

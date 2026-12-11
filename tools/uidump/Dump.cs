@@ -3009,6 +3009,59 @@ namespace StereoSplitter
                 Environment.Exit(all223 ? 0 : 1);
             }
 
+            // 批230: 限幅告警归因分离 —— 两类根因给不同的可操作建议。
+            // 断言词运行时拼接构造, 避免自指扫到探针自身 (批217 教训)。
+            if (args.Length >= 1 && args[0] == "clipattr230")
+            {
+                bool all230 = true;
+                Action<string, bool> check230 = (name, ok) =>
+                {
+                    all230 &= ok;
+                    Console.Out.WriteLine("CLIPATTR230 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // ---- 归因阈值 (纯函数, 不开端点) ----
+                check230("源峰值 1.00 归本路增益 (边界)", SinkRuntime.ClassifyClipCause(1.00f) == 1);
+                check230("源峰值 1.34 归播放端 (源自身超满幅)", SinkRuntime.ClassifyClipCause(1.34f) == 0);
+
+                string src230 = SinkRuntime.ClipMessage("[9]", 0, 348, 507, 1.34f);
+                string gain230 = SinkRuntime.ClipMessage("[0]", 1, 67, 3537, 0.99f);
+
+                // ---- 文案可操作性 ----
+                string tap230 = "抽头" + "系数";
+                check230("源超幅类指向播放器/响度增强并带峰值",
+                    src230.Contains("捕获源信号自身超过满幅") && src230.Contains("1.34") &&
+                    src230.Contains("调低播放器音量") && src230.Contains("响度增强"));
+                check230("本路增益类指向卡片的声道音量条",
+                    gain230.Contains("源信号未超幅") && gain230.Contains("展开该设备卡片") &&
+                    gain230.Contains("调低对应声道的音量条"));
+                check230("两类都不再指向用户改不了的抽头系数",
+                    !src230.Contains(tap230) && !gain230.Contains(tap230));
+                check230("两类都说明主音量在限幅之后无效",
+                    src230.Contains("主音量在限幅之后生效") && gain230.Contains("主音量在限幅之后生效"));
+                check230("读数改为本块/本路累计, 去掉误导的'本段'",
+                    src230.Contains("本块 348 样本") && src230.Contains("本路累计 507 样本") &&
+                    !src230.Contains("本" + "段"));
+
+                // ---- 源码接线 ----
+                string repo230 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sinkSrc230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string routingSrc230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
+                    "src", "Audio", "Routing.cs"));
+                string ci230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
+                    ".github", "workflows", "build.yml"));
+                check230("OnClipped 收到解码缓冲用于归因", sinkSrc230.Contains("OnClipped(clipped, srcF, total)"));
+                check230("告警正文由 ClassifyClipCause + ClipMessage 生成",
+                    sinkSrc230.Contains("ClipMessage(label, ClassifyClipCause(srcPeak)"));
+                check230("启动校验的浮层系数死建议已删除",
+                    !routingSrc230.Contains("在声道" + "浮层把系数降到"));
+                check230("CI 已登记本探针", ci230.Contains("clipattr230"));
+
+                Console.Out.WriteLine("CLIPATTR230 TOTAL verdict=" + (all230 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all230 ? 0 : 1);
+            }
+
             // 批224: Task #2 取证探针 —— 主音量/静音是否需要"按组原子下发"。
             // **不改产品代码**, 只测量: 真实遍历写 (AudioEngine.SetMaster → 逐路 p.Master = m,
             // 顺序与产品一致) 的中间态窗口有多长, 以及两路是否真的读到过不同的 master。

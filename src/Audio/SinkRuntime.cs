@@ -499,7 +499,9 @@ namespace StereoSplitter
                 }
                 // 限幅兜底是"不破音", 不是"不失真": 削平的波形听感是压缩与爆点,
                 // 所以要么让用户看见 (这里), 要么在 Validate 里提前算峰值增益 (那边也会报)。
-                if (clipped > 0) OnClipped(clipped);
+                // 批230: 把 srcF 传下去做归因 —— 源自身超满幅 (播放端) 与本路路由增益偏大
+                // 是两种完全不同的处置, 旧文案混为一句还指向用户改不了的"抽头系数"。
+                if (clipped > 0) OnClipped(clipped, srcF, total);
             }
 
             ApplySeamFade(mixed, frames, oc);
@@ -604,15 +606,45 @@ namespace StereoSplitter
         /// <summary>本路累计被限幅的样本数 (UI 可据此判断是否该降增益)。</summary>
         public long ClippedSamples { get { return clippedSamples; } }
 
-        void OnClipped(int n)
+        void OnClipped(int n, float[] decoded, int decodedCount)
         {
             clippedSamples += n;
             int now = Environment.TickCount;
             // 限幅是持续性的, 10 秒一条就够, 别把日志刷满
             if (lastClipWarnTick != 0 && unchecked(now - lastClipWarnTick) < 10000) return;
             lastClipWarnTick = now;
-            log("[警告] " + label + " 峰值被限幅 (本段 " + n + " 样本, 累计 " + clippedSamples +
-                ")，请调低该路增益或声道抽头系数");
+
+            // 批230: 用解码后的源峰值归因。srcPeak > 1 只可能来自 float32 源本身超满幅
+            // (整数 PCM 解码天然落在 [-1,1)), 归"播放端"; 否则是本路路由系数和过大,
+            // 归"本卡片音量条"。两者都改得动; 旧的"声道抽头系数"界面上没有控件, 已删。
+            float srcPeak = 0f;
+            for (int i = 0; i < decodedCount; i++)
+            {
+                float a = decoded[i]; if (a < 0f) a = -a;
+                if (a > srcPeak) srcPeak = a;
+            }
+            log(ClipMessage(label, ClassifyClipCause(srcPeak), n, clippedSamples, srcPeak));
+        }
+
+        /// <summary>限幅归因: 0=源信号自身超满幅(播放端), 1=本路路由增益偏大(卡片音量条)。</summary>
+        internal static int ClassifyClipCause(float srcPeak)
+        {
+            return srcPeak > 1f ? 0 : 1;
+        }
+
+        /// <summary>
+        /// 限幅告警全文 (批230)。两类归因为不同的可操作建议; 前缀 "[警告] " 不变,
+        /// 不影响分级与去重键。文案不做数值开关, 便于自检/探针直接断言。
+        /// </summary>
+        internal static string ClipMessage(string label, int cause, int blockSamples, long total, float srcPeak)
+        {
+            string head = "[警告] " + label + " 峰值被限幅 (本块 " + blockSamples +
+                " 样本, 本路累计 " + total + " 样本)。";
+            if (cause == 0)
+                return head + "原因是捕获源信号自身超过满幅 (源峰值 " + srcPeak.ToString("0.00") +
+                    " > 1.0)，请调低播放器音量或关闭响度增强、均衡器等音效；本程序主音量在限幅之后生效，调它无效";
+            return head + "原因是本路混音增益偏大 (源信号未超幅)，请展开该设备卡片、调低对应声道的音量条；" +
+                "本程序主音量在限幅之后生效，调它无效";
         }
 
         /// <summary>延迟线的目标字节数 = 采样率 × 毫秒 / 1000 帧 × 整帧字节。</summary>
