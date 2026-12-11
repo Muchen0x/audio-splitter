@@ -94,6 +94,11 @@ namespace StereoSplitter
         long trims;                       // 累计削峰次数 (看门狗据此区分"偶发抖动"与"设备真的跟不上")
         int lastTrimTick;
         int lastTrimWarnTick;
+        // 批232: 限幅统计与告警从 SinkRuntime.Consume (混音后立刻 clamp) 迁到这里 ——
+        // 这里才是唯一知道 gm=增益×主音量×联动 的地方, 也只有这里的 clamp 才真正决定
+        // 输出端有没有削顶。旧位置在 gm<1 时削掉的是"本来还有余量"的峰值 (纯损失)。
+        long clippedSamples;
+        int lastClipWarnTick;
         // 输出线程时序诊断: 我们的水位计数只能看见"我们给不出数据", 看不见
         // "WasapiOut 没按时来取" —— 后者会让设备侧自己欠载, 听感同样是"咔"。
         long lastReadTs;
@@ -228,6 +233,31 @@ namespace StereoSplitter
 
         public long UnderrunSamples { get { return System.Threading.Interlocked.Read(ref underrunSamples); } }
 
+        /// <summary>
+        /// 批232: 本路累计被限幅的样本数 (输出线程口径, 已含增益/主音量/联动)。
+        /// 旧实现统计的是 SinkRuntime 混音后那一次 clamp —— 那时还没乘 gm, gm&lt;1 时削掉的
+        /// 是"输出端本来还有余量"的峰值, 属于纯损失, 计数也没有参考价值。
+        /// </summary>
+        public long ClippedSamples { get { return System.Threading.Interlocked.Read(ref clippedSamples); } }
+
+        /// <summary>
+        /// 批232: 限幅告警。逐块统计, 块末统一上报一次 (逐样本写日志会拖垮音频线程)。
+        /// <para>归因口径变了: 这里的 rawPeak 是**乘 gm 之前**的峰值, 所以
+        /// rawPeak&gt;1 = 源自身超满幅 (调播放器); rawPeak≤1 而 raw×gm&gt;1 = 增益把峰值推过了 1
+        /// (调本路音量条**或主音量** —— 限幅点移到 gm 之后, 主音量现在在限幅之前生效, 调它有效)。</para>
+        /// <para>注意 raw 是 Cubic 插值后的值: 漂移校正关闭时 phase 恒 0、插值退化为取样,
+        /// 不产生额外峰值; 开启校正时插值可能略微过冲, 归因按过冲后的值算, 偏保守。</para>
+        /// </summary>
+        void OnClipped(int n, float rawPeak)
+        {
+            System.Threading.Interlocked.Add(ref clippedSamples, n);
+            int now = Environment.TickCount;
+            if (lastClipWarnTick != 0 && unchecked(now - lastClipWarnTick) < SinkRuntime.ClipWarnIntervalMs) return;
+            lastClipWarnTick = now;
+            Report(SinkRuntime.ClipMessage(null,
+                SinkRuntime.ClassifyClipCause(rawPeak), n, ClippedSamples, rawPeak));
+        }
+
         /// <summary>累计渲染样本数 (只增不减), 看门狗用它判定输出线程是否还在跑。</summary>
         public long RenderedSamples { get { return Interlocked.Read(ref renderedSamples); } }
 
@@ -302,6 +332,10 @@ namespace StereoSplitter
             float m = master;
             double sqAcc = 0;   // 本块输出样本平方和 (RMS 诊断)
             int nAcc = 0;
+            // 批232: 本块限幅统计。clipRawPeak 记的是**乘 gm 之前**的峰值 —— 归因要靠它
+            // 区分"源自身就超满幅"与"源没超幅、是增益把峰值推过了 1"。
+            int clipBlock = 0;
+            float clipRawPeak = 0f;
 
             for (int f = 0; f < frames; f++)
             {
@@ -356,8 +390,8 @@ namespace StereoSplitter
                         raw = seamTail[seamOldSlot * ch + c] * (1f - seamW) + raw * seamW;
                     seamTail[seamTw * ch + c] = raw;
                     float v = raw * gm;
-                    if (v > 1f) v = 1f;
-                    else if (v < -1f) v = -1f;
+                    if (v > 1f) { v = 1f; clipBlock++; if (raw > clipRawPeak) clipRawPeak = raw; }
+                    else if (v < -1f) { v = -1f; clipBlock++; if (-raw > clipRawPeak) clipRawPeak = -raw; }
                     if (fadeIn < 1f) v *= fadeIn;   // 欠载恢复淡入: 与 lastOut 的衰减对称
                     lastOut[c] = v;
                     samples[baseIdx + c] = v;
@@ -390,6 +424,8 @@ namespace StereoSplitter
 
                 if (++updateCounter >= UpdateSamples) { updateCounter = 0; UpdateRatio(); }
             }
+            // 批232: 限幅统计与告警在本块全部处理完后统一上报一次 (不在逐样本循环里写日志)。
+            if (clipBlock > 0) OnClipped(clipBlock, clipRawPeak);
             // 时序诊断②: 单次 Read 耗时超过 4ms 说明音频线程被抢占/卡住
             double durMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             if (durMs > 4)

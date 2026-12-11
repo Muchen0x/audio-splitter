@@ -3032,13 +3032,17 @@ namespace StereoSplitter
                 check230("源超幅类指向播放器/响度增强并带峰值",
                     src230.Contains("捕获源信号自身超过满幅") && src230.Contains("1.34") &&
                     src230.Contains("调低播放器音量") && src230.Contains("响度增强"));
-                check230("本路增益类指向卡片的声道音量条",
-                    gain230.Contains("源信号未超幅") && gain230.Contains("展开该设备卡片") &&
-                    gain230.Contains("调低对应声道的音量条"));
+                check230("增益类指向主音量与卡片的声道音量条",
+                    gain230.Contains("未超幅") && gain230.Contains("展开该设备卡片") &&
+                    gain230.Contains("调低对应声道的音量条") && gain230.Contains("调低主音量"));
                 check230("两类都不再指向用户改不了的抽头系数",
                     !src230.Contains(tap230) && !gain230.Contains(tap230));
-                check230("两类都说明主音量在限幅之后无效",
-                    src230.Contains("主音量在限幅之后生效") && gain230.Contains("主音量在限幅之后生效"));
+                // 批232: 限幅点移到乘完 gm 之后 → 旧口径"主音量在限幅之后生效, 调它无效"作废
+                string old230 = "主音量在限幅" + "之后生效";
+                check230("两类都说明主音量在限幅之前生效 (新口径)",
+                    src230.Contains("在限幅之前生效") && gain230.Contains("增益×主音量"));
+                check230("旧口径'主音量在限幅之后生效'已彻底消失",
+                    !src230.Contains(old230) && !gain230.Contains(old230));
                 check230("读数改为本块/本路累计, 去掉误导的'本段'",
                     src230.Contains("本块 348 样本") && src230.Contains("本路累计 507 样本") &&
                     !src230.Contains("本" + "段"));
@@ -3047,13 +3051,21 @@ namespace StereoSplitter
                 string repo230 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
                 string sinkSrc230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
                     "src", "Audio", "SinkRuntime.cs"));
+                string provSrc230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
+                    "src", "Audio", "DriftCorrectingProvider.cs"));
                 string routingSrc230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
                     "src", "Audio", "Routing.cs"));
                 string ci230 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo230,
                     ".github", "workflows", "build.yml"));
-                check230("OnClipped 收到解码缓冲用于归因", sinkSrc230.Contains("OnClipped(clipped, srcF, total)"));
-                check230("告警正文由 ClassifyClipCause + ClipMessage 生成",
-                    sinkSrc230.Contains("ClipMessage(label, ClassifyClipCause(srcPeak)"));
+                // 批232: 混音后那次 clamp 已删除, 限幅统计/告警迁到 provider (乘完 gm 之后)
+                check230("SinkRuntime 混音后不再 clamp (限幅点已迁走)",
+                    !sinkSrc230.Contains("if (acc > 1f) { acc = 1f; clipped++; }") &&
+                    !sinkSrc230.Contains("OnClipped(clipped, srcF, total)"));
+                check230("告警正文仍由 ClassifyClipCause + ClipMessage 生成 (现由 provider 发起)",
+                    provSrc230.Contains("SinkRuntime.ClassifyClipCause(rawPeak)") &&
+                    provSrc230.Contains("SinkRuntime.ClipMessage("));
+                check230("provider 在乘完 gm 后统计限幅",
+                    provSrc230.Contains("clipBlock++") && provSrc230.Contains("OnClipped(clipBlock, clipRawPeak)"));
                 check230("启动校验的浮层系数死建议已删除",
                     !routingSrc230.Contains("在声道" + "浮层把系数降到"));
                 check230("CI 已登记本探针", ci230.Contains("clipattr230"));
@@ -3126,6 +3138,136 @@ namespace StereoSplitter
 
                 Console.Out.WriteLine("CLIPFMT231 TOTAL verdict=" + (all231 ? "OK" : "FAIL<<<"));
                 Environment.Exit(all231 ? 0 : 1);
+            }
+
+            // 批232: 限幅点迁移的行为验证 —— 用**真实** PcmRingBuffer + DriftCorrectingProvider,
+            // 复现 12-11 实机会话的参数 (gm=0.90×0.08=0.072, 源峰值 1.13)。
+            // 核心断言: 源超幅但 gm<1 时**不得限幅** (旧实现削掉的是纯损失), 且输出峰值 = 源×gm;
+            // gm>1 时才真的限幅, 且归因判"增益偏大"。
+            if (args.Length >= 1 && args[0] == "clipmove232")
+            {
+                bool all232 = true;
+                Action<string, bool> check232 = (name, ok) =>
+                {
+                    all232 &= ok;
+                    Console.Out.WriteLine("CLIPMOVE232 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                const int sr232 = 48000, ch232 = 2;
+                var fmt232 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr232, ch232);
+                const int blockFrames232 = 480;                    // 10ms
+                // 源峰值 1.13 = 12-11 实机会话里最大的那批 (源自身超满幅, 播放端推的)
+                const float srcAmp232 = 1.13f;
+
+                // ---- 场景 A: gm = 0.072 (实机参数) → 不得限幅, 输出峰值 = 1.13×0.072 ----
+                {
+                    var bufA = new PcmRingBuffer(fmt232, 2000);
+                    var provA = new DriftCorrectingProvider(bufA, sr232 * 60 / 1000, ch232,
+                        0, 0, null, "A", 0, null);
+                    provA.Gain = 0.90f;
+                    provA.Master = 0.08f;
+
+                    var inF = new float[blockFrames232 * ch232];
+                    for (int k = 0; k < inF.Length; k++) inF[k] = srcAmp232;
+                    var inB = new byte[inF.Length * 4];
+                    Buffer.BlockCopy(inF, 0, inB, 0, inB.Length);
+                    for (int r = 0; r < 20; r++) bufA.AddSamples(inB, 0, inB.Length);
+
+                    var outF = new float[blockFrames232 * ch232];
+                    for (int r = 0; r < 10; r++) provA.Read(outF, 0, outF.Length);
+
+                    float peakA = 0f;
+                    for (int k = 0; k < outF.Length; k++) { float a = outF[k] < 0 ? -outF[k] : outF[k]; if (a > peakA) peakA = a; }
+                    float expectA = srcAmp232 * 0.90f * 0.08f;   // 0.08136
+
+                    check232("gm=0.072 时源峰值 1.13 不得被限幅 (旧实现会削成 1.00)",
+                        provA.ClippedSamples == 0);
+                    check232("输出峰值 = 源×gm ≈ " + expectA.ToString("0.0000") + " (实测 " + peakA.ToString("0.0000") + ")",
+                        Math.Abs(peakA - expectA) < 0.002f);
+                    check232("输出峰值远低于满幅 (证明旧位置的削波是纯损失)",
+                        peakA < 0.1f);
+                }
+
+                // ---- 场景 B: gm = 2.0 (增益条拉满) → 真限幅, 归因为增益偏大 ----
+                {
+                    var bufB = new PcmRingBuffer(fmt232, 2000);
+                    var logsB = new List<string>();
+                    var provB = new DriftCorrectingProvider(bufB, sr232 * 60 / 1000, ch232,
+                        0, 0, delegate(string m) { lock (logsB) logsB.Add(m); }, "B", 0, null);
+                    provB.Gain = 2.0f;
+                    provB.Master = 1.0f;
+
+                    // 源 0.9 未超幅 → 乘 2.0 后 1.8 超幅: 归因必须是"增益偏大"而非"源超幅"
+                    var inF = new float[blockFrames232 * ch232];
+                    for (int k = 0; k < inF.Length; k++) inF[k] = 0.9f;
+                    var inB = new byte[inF.Length * 4];
+                    Buffer.BlockCopy(inF, 0, inB, 0, inB.Length);
+                    for (int r = 0; r < 20; r++) bufB.AddSamples(inB, 0, inB.Length);
+
+                    var outF = new float[blockFrames232 * ch232];
+                    for (int r = 0; r < 10; r++) provB.Read(outF, 0, outF.Length);
+
+                    float peakB = 0f;
+                    for (int k = 0; k < outF.Length; k++) { float a = outF[k] < 0 ? -outF[k] : outF[k]; if (a > peakB) peakB = a; }
+
+                    check232("gm=2.0 时确实限幅 (计数 > 0)", provB.ClippedSamples > 0);
+                    check232("限幅后输出不超过满幅", peakB <= 1.0001f);
+                    string joinedB;
+                    lock (logsB) joinedB = string.Join("\n", logsB.ToArray());
+                    check232("归因为增益偏大 (源 0.9 未超幅)",
+                        joinedB.Contains("增益×主音量") && !joinedB.Contains("捕获源信号自身超过满幅"));
+                    check232("告警建议调低主音量 (限幅点已在 gm 之后)",
+                        joinedB.Contains("调低主音量"));
+                }
+
+                // ---- 场景 C: 源自身超满幅且 gm>1 → 归因为源超幅 ----
+                {
+                    var bufC = new PcmRingBuffer(fmt232, 2000);
+                    var logsC = new List<string>();
+                    var provC = new DriftCorrectingProvider(bufC, sr232 * 60 / 1000, ch232,
+                        0, 0, delegate(string m) { lock (logsC) logsC.Add(m); }, "C", 0, null);
+                    provC.Gain = 1.0f;
+                    provC.Master = 1.0f;
+
+                    var inF = new float[blockFrames232 * ch232];
+                    for (int k = 0; k < inF.Length; k++) inF[k] = srcAmp232;
+                    var inB = new byte[inF.Length * 4];
+                    Buffer.BlockCopy(inF, 0, inB, 0, inB.Length);
+                    for (int r = 0; r < 20; r++) bufC.AddSamples(inB, 0, inB.Length);
+
+                    var outF = new float[blockFrames232 * ch232];
+                    for (int r = 0; r < 10; r++) provC.Read(outF, 0, outF.Length);
+
+                    string joinedC;
+                    lock (logsC) joinedC = string.Join("\n", logsC.ToArray());
+                    check232("gm=1 时源峰值 1.13 归因为源自身超满幅",
+                        joinedC.Contains("捕获源信号自身超过满幅"));
+                    check232("告警不再声称主音量在限幅之后生效",
+                        !joinedC.Contains("主音量在限幅" + "之后生效"));
+                }
+
+                // ---- 源码接线 ----
+                string repo232 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sinkSrc232 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo232,
+                    "src", "Audio", "SinkRuntime.cs"));
+                string provSrc232 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo232,
+                    "src", "Audio", "DriftCorrectingProvider.cs"));
+                string ci232 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo232,
+                    ".github", "workflows", "build.yml"));
+                check232("SinkRuntime 混音后不再 clamp",
+                    !sinkSrc232.Contains("if (acc > 1f) { acc = 1f; clipped++; }") &&
+                    !sinkSrc232.Contains("OnClipped(clipped, srcF, total)"));
+                check232("SinkRuntime.ClippedSamples 转发 provider",
+                    sinkSrc232.Contains("p.ClippedSamples"));
+                check232("provider 在乘完 gm 后统计并上报限幅",
+                    provSrc232.Contains("clipBlock++") &&
+                    provSrc232.Contains("OnClipped(clipBlock, clipRawPeak)"));
+                check232("限幅计数走 Interlocked (跨线程读)",
+                    provSrc232.Contains("Interlocked.Add(ref clippedSamples, n)"));
+                check232("CI 已登记本探针", ci232.Contains("clipmove232"));
+
+                Console.Out.WriteLine("CLIPMOVE232 TOTAL verdict=" + (all232 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all232 ? 0 : 1);
             }
 
             // 批224: Task #2 取证探针 —— 主音量/静音是否需要"按组原子下发"。

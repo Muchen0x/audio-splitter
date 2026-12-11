@@ -479,7 +479,6 @@ namespace StereoSplitter
             {
                 int sc = rows[0].Length;
                 int useCh = sc < srcCh ? sc : srcCh;
-                int clipped = 0;
                 for (int f = 0; f < frames; f++)
                 {
                     int sb = f * srcCh;
@@ -493,16 +492,20 @@ namespace StereoSplitter
                             float k = row[s];
                             if (k != 0f) acc += k * srcF[sb + s];
                         }
-                        if (acc > 1f) { acc = 1f; clipped++; }
-                        else if (acc < -1f) { acc = -1f; clipped++; }
                         mixed[db + p] = acc;
                     }
                 }
-                // 限幅兜底是"不破音", 不是"不失真": 削平的波形听感是压缩与爆点,
-                // 所以要么让用户看见 (这里), 要么在 Validate 里提前算峰值增益 (那边也会报)。
-                // 批230: 把 srcF 传下去做归因 —— 源自身超满幅 (播放端) 与本路路由增益偏大
-                // 是两种完全不同的处置, 旧文案混为一句还指向用户改不了的"抽头系数"。
-                if (clipped > 0) OnClipped(clipped, srcF, total);
+                // 批232: 这里**不再 clamp**。旧实现在混音求和后立刻 clamp 到 ±1, 但增益/主音量/
+                // 联动增益 (gm) 在下游的 DriftCorrectingProvider 才乘 —— 只要 gm<1, 这里削掉的
+                // 就是"输出端本来还有余量"的峰值: 12-11 实机会话 gm=0.90×0.08=0.072, 源峰值 1.13
+                // 在这里被削成 1.00 再乘 0.072 → 最终输出 0.072, 离满幅还有 22dB, 削掉的那 13%
+                // 是纯损失, 却刷了 441 条告警 (占日志 72.5%)。
+                // 限幅改在 DriftCorrectingProvider 乘完 gm 之后做 —— 那里是唯一知道 gm 的地方,
+                // 也只有那里的 clamp 才真正决定输出端有没有削顶; 归因也因此能分清
+                // "源自身超满幅"与"增益把峰值推过了 1"两种处置。
+                // 中间链路承载 >1 的值是安全的: mixed / outBytes / PcmRingBuffer / provider 的
+                // ring 全是 float32, 输出格式恒为 IEEE float32 (RenderStreamSettings.ToWaveFormat),
+                // 没有任何一环假定 |x|≤1 —— 未装配矩阵的直通分支本来就不 clamp, 一直如此。
             }
 
             ApplySeamFade(mixed, frames, oc);
@@ -602,40 +605,26 @@ namespace StereoSplitter
             return true;
         }
 
-        long clippedSamples;
-        int lastClipWarnTick;
-
         /// <summary>
         /// 批231: 限幅告警的最小间隔。限幅是持续性事件 (58 分钟实机会话里 441 条、占日志 72.5%),
         /// 10 秒一条仍把真正的事件 (低水位、欠载、丢弃) 淹没。首次立即报, 之后 60 秒一条;
         /// 累计样本数不丢, 下一条里能看到这段时间一共削了多少。
+        /// <para>批232: 限幅点迁到 DriftCorrectingProvider 之后, 限流与计数都由 provider 持有,
+        /// 这个常量只作为两边共用的口径。</para>
         /// </summary>
         internal const int ClipWarnIntervalMs = 60000;
 
-        /// <summary>本路累计被限幅的样本数 (UI 可据此判断是否该降增益)。</summary>
-        public long ClippedSamples { get { return clippedSamples; } }
-
-        void OnClipped(int n, float[] decoded, int decodedCount)
+        /// <summary>
+        /// 本路累计被限幅的样本数 (UI 可据此判断是否该降增益)。
+        /// <para>批232: 转发 provider 的计数 —— 限幅现在发生在乘完 gm 之后, 那里的计数才有
+        /// 参考价值 (旧实现统计的是混音后那一次 clamp, gm&lt;1 时削的是纯损失)。</para>
+        /// </summary>
+        public long ClippedSamples
         {
-            clippedSamples += n;
-            int now = Environment.TickCount;
-            // 限幅是持续性的: 首次立即报, 之后按 ClipWarnIntervalMs 限流, 别把日志刷满
-            if (lastClipWarnTick != 0 && unchecked(now - lastClipWarnTick) < ClipWarnIntervalMs) return;
-            lastClipWarnTick = now;
-
-            // 批230: 用解码后的源峰值归因。srcPeak > 1 只可能来自 float32 源本身超满幅
-            // (整数 PCM 解码天然落在 [-1,1)), 归"播放端"; 否则是本路路由系数和过大,
-            // 归"本卡片音量条"。两者都改得动; 旧的"声道抽头系数"界面上没有控件, 已删。
-            float srcPeak = 0f;
-            for (int i = 0; i < decodedCount; i++)
-            {
-                float a = decoded[i]; if (a < 0f) a = -a;
-                if (a > srcPeak) srcPeak = a;
-            }
-            log(ClipMessage(label, ClassifyClipCause(srcPeak), n, clippedSamples, srcPeak));
+            get { var p = Provider; return p == null ? 0 : p.ClippedSamples; }
         }
 
-        /// <summary>限幅归因: 0=源信号自身超满幅(播放端), 1=本路路由增益偏大(卡片音量条)。</summary>
+        /// <summary>限幅归因: 0=源信号自身超满幅(播放端), 1=增益把峰值推过了 1(音量条/主音量)。</summary>
         internal static int ClassifyClipCause(float srcPeak)
         {
             return srcPeak > 1f ? 0 : 1;
@@ -661,18 +650,22 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 限幅告警全文 (批230)。两类归因为不同的可操作建议; 前缀 "[警告] " 不变,
+        /// 限幅告警全文 (批230, 批232 改口径)。两类归因为不同的可操作建议; 前缀 "[警告] " 不变,
         /// 不影响分级与去重键。文案不做数值开关, 便于自检/探针直接断言。
+        /// <para>批232: 限幅点移到乘完 gm 之后, 所以**主音量与音量条现在都在限幅之前生效**,
+        /// 调它们都能把峰值压回满幅内 —— 旧文案"主音量在限幅之后生效, 调它无效"已不再成立。
+        /// label 传 null 表示由 provider 的 Report 统一加路标记。</para>
         /// </summary>
         internal static string ClipMessage(string label, int cause, int blockSamples, long total, float srcPeak)
         {
-            string head = "[警告] " + label + " 峰值被限幅 (本块 " + blockSamples +
+            string head = "[警告] " + (label == null ? "" : label + " ") + "峰值被限幅 (本块 " + blockSamples +
                 " 样本, 本路累计 " + total + " 样本)。";
             if (cause == 0)
                 return head + "原因是捕获源信号自身超过满幅 (源峰值 " + FormatPeak(srcPeak) +
-                    " > 1.0)，请调低播放器音量或关闭响度增强、均衡器等音效；本程序主音量在限幅之后生效，调它无效";
-            return head + "原因是本路混音增益偏大 (源信号未超幅)，请展开该设备卡片、调低对应声道的音量条；" +
-                "本程序主音量在限幅之后生效，调它无效";
+                    " > 1.0)，请调低播放器音量或关闭响度增强、均衡器等音效；" +
+                    "本程序主音量与该路音量条在限幅之前生效，调低它们同样能消除削波";
+            return head + "原因是本路输出增益偏大 (源峰值 " + FormatPeak(srcPeak) +
+                " 未超幅，是增益×主音量把峰值推过了满幅)，请调低主音量，或展开该设备卡片调低对应声道的音量条";
         }
 
         /// <summary>延迟线的目标字节数 = 采样率 × 毫秒 / 1000 帧 × 整帧字节。</summary>

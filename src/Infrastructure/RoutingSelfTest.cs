@@ -102,6 +102,7 @@ namespace StereoSplitter
                 CaseCardGrid,
                 CaseClipAttribution,
                 CaseClipPeakFormat,
+                CaseClipMoveWiring,
                 CaseDpiRescale
             };
 
@@ -3726,24 +3727,30 @@ namespace StereoSplitter
             string src = SinkRuntime.ClipMessage("[9]", 0, 348, 507, 1.34f);
             string gain = SinkRuntime.ClipMessage("[0]", 1, 67, 3537, 0.99f);
 
-            // 源超幅类: 指向播放端, 带实测峰值, 说明主音量无效
+            // 源超幅类: 指向播放端, 带实测峰值。
+            // 批232: 限幅点移到乘完 gm 之后 → 主音量/音量条现在都在限幅**之前**生效, 调它们有效。
+            // 旧断言"主音量在限幅之后生效, 调它无效"已随口径作废, 这里钉死新口径。
             Check("源超幅类点名捕获源超满幅并给出峰值",
                 src.Contains("捕获源信号自身超过满幅") && src.Contains("1.34"));
             Check("源超幅类建议调播放器/关响度增强",
                 src.Contains("调低播放器音量") && src.Contains("响度增强"));
-            Check("源超幅类提示主音量在限幅之后生效",
-                src.Contains("主音量在限幅之后生效，调它无效"));
+            Check("源超幅类说明主音量在限幅之前生效 (批232 口径)",
+                src.Contains("主音量与该路音量条在限幅之前生效"));
 
-            // 本路增益类: 指向卡片的声道音量条, 同样说明主音量无效
-            Check("本路增益类点名源信号未超幅", gain.Contains("源信号未超幅"));
-            Check("本路增益类指向卡片的声道音量条 (界面上真实可改的控件)",
+            // 增益类: 指向主音量与卡片音量条, 两者都改得动
+            Check("增益类点名源信号未超幅", gain.Contains("未超幅"));
+            Check("增益类指向卡片的声道音量条 (界面上真实可改的控件)",
                 gain.Contains("展开该设备卡片") && gain.Contains("调低对应声道的音量条"));
-            Check("本路增益类提示主音量无效",
-                gain.Contains("主音量在限幅之后生效，调它无效"));
+            Check("增益类说明是增益×主音量推过满幅, 且主音量可调",
+                gain.Contains("增益×主音量") && gain.Contains("调低主音量"));
+
+            // 旧口径必须彻底消失: 限幅点已不在主音量之前
+            Check("两类都不再声称主音量在限幅之后生效 (旧口径已作废)",
+                !src.Contains("主音量在限幅之后生效") && !gain.Contains("主音量在限幅之后生效"));
 
             // 两类都不得再出现用户改不了的"抽头系数"/"浮层系数"建议
             Check("源超幅类无抽头系数死建议", !src.Contains("抽头系数"));
-            Check("本路增益类无抽头系数死建议", !gain.Contains("抽头系数"));
+            Check("增益类无抽头系数死建议", !gain.Contains("抽头系数"));
 
             // "本段 20 / 累计 3537" 的误导读数: 改成"本块 / 本路累计", 计数语义清楚
             Check("读数文案改为本块/本路累计, 无误导的'本段'",
@@ -3807,6 +3814,42 @@ namespace StereoSplitter
             // 限流间隔: 10s → 60s (常量, 不开音频端点即可断言)
             Check("限幅告警间隔由 10 秒放宽到 60 秒",
                 SinkRuntime.ClipWarnIntervalMs == 60000);
+        }
+
+        /// <summary>
+        /// 批232: 限幅点从"混音后立刻 clamp"迁到"乘完 gm 之后 clamp"。
+        /// <para>混音那一次 clamp 发生在增益/主音量/联动增益 (gm) 之前 —— 只要 gm&lt;1, 削掉的就是
+        /// 输出端本来还有余量的峰值 (12-11 实机: gm=0.072, 源峰值 1.13 被削成 1.00 再降到
+        /// 0.072, 削掉的 13% 是纯损失, 却刷了 441 条告警)。</para>
+        /// <para>这里只断言**接线与口径** (不开音频端点); 真实 provider 的行为验证在确定性
+        /// 探针 <c>clipmove232</c> 里。</para>
+        /// </summary>
+        static void CaseClipMoveWiring()
+        {
+            Begin("批232 限幅点迁移: 混音不再 clamp, 改在乘完 gm 之后");
+
+            // 归因口径不变: 阈值仍是严格大于 1 (provider 传的是乘 gm 之前的 raw 峰值)
+            Check("源峰值 > 1 归源超幅", SinkRuntime.ClassifyClipCause(1.13f) == 0);
+            Check("源峰值 ≤ 1 归增益偏大", SinkRuntime.ClassifyClipCause(0.9f) == 1);
+
+            // label 传 null 时不得出现多余空格或 "null" 字面量 (provider 由 Report 统一加路标记)
+            string noLabel = SinkRuntime.ClipMessage(null, 0, 12, 345, 1.13f);
+            Check("label=null 时正文无 null 字面量", !noLabel.Contains("null"));
+            Check("label=null 时正文仍以 [警告] 开头 (分级不变)",
+                noLabel.StartsWith("[警告] ") && SessionLog.Classify(noLabel) == LogLevel.Warning);
+            Check("label=null 时读数完整", noLabel.Contains("本块 12 样本") && noLabel.Contains("本路累计 345 样本"));
+
+            // 带 label 的形态保持不变 (与旧告警兼容, 自检/探针断言不受影响)
+            string withLabel = SinkRuntime.ClipMessage("[9]", 0, 12, 345, 1.13f);
+            Check("带 label 时正文形如 [警告] [9] 峰值被限幅",
+                withLabel.StartsWith("[警告] [9] 峰值被限幅"));
+
+            // 两类都不得再出现"主音量在限幅之后生效" (旧口径随限幅点迁移作废)
+            string gain = SinkRuntime.ClipMessage("[0]", 1, 67, 3537, 0.99f);
+            Check("两类都不再声称主音量在限幅之后生效",
+                !noLabel.Contains("主音量在限幅之后生效") && !gain.Contains("主音量在限幅之后生效"));
+            Check("增益类说明增益×主音量推过满幅, 且主音量可调",
+                gain.Contains("增益×主音量") && gain.Contains("调低主音量"));
         }
 
         /// <summary>
