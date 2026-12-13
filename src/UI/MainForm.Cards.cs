@@ -590,7 +590,8 @@ namespace StereoSplitter
             {
                 GlyphIcon = icon,
                 SelColor = selColor,
-                Width = Dpi.S(56)
+                Compact = true,                 // 批237: 日志行整组缩到 2/3, 徽章数字/图标同比缩
+                Width = Dpi.S(38)               // 批237: 56 × 2/3 ≈ 38
                 // 位置由 AlignLogHeaderRow() 在壳内横排; 壳 (badgeShell) 负责圆角描边
             };
         }
@@ -704,7 +705,11 @@ namespace StereoSplitter
             // 批103: 原 30 设计px 行里居中得到上留白 = (30-h)/2 = 3px (125%);
             // 用户要求水位壳/清除日志按钮的上留白增大一倍 → 6px。标题行同步加高 3px,
             // 下留白仍是 3px, 日志框顶边由 LayoutLogPanel 跟着下移, 不会与按钮贴边。
-            int y = (Dpi.S(30) - h) / 2 * 2;
+            // 批237: 组件缩到 17 设计px 后, 旧公式 (30-17)/2*2=13 会把它压到行底 ——
+            // 紧凑高度改按整条 33px 标题行居中 (33-17)/2=8, 与日志字垂直重心一致。
+            int y = h <= Dpi.S(LogHeaderControlHeightDesign)
+                ? (Dpi.S(33) - h) / 2
+                : (Dpi.S(30) - h) / 2 * 2;
             if (nudWaterShell.Top != y) nudWaterShell.Top = y;
             if (btnClearLog.Top != y) btnClearLog.Top = y;
             if (lblLogTitle != null)
@@ -727,7 +732,9 @@ namespace StereoSplitter
                         foreach (LogBadgeButton b in segs)
                         {
                             if (b == null) continue;
-                            int w = Math.Max(Dpi.S(28), b.PreferredWidth(g));
+                            // 批237: 紧凑徽章下限 28×2/3≈19
+                            int badgeMin = h <= Dpi.S(LogHeaderControlHeightDesign) ? Dpi.S(19) : Dpi.S(28);
+                            int w = Math.Max(badgeMin, b.PreferredWidth(g));
                             total += w;
                             if (b.Width != w || b.Left != x || b.Top != 1 || b.Height != h - 2)
                                 b.SetBounds(x, 1, w, h - 2);

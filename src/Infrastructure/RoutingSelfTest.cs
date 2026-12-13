@@ -105,7 +105,8 @@ namespace StereoSplitter
                 CaseClipAttribution,
                 CaseClipPeakFormat,
                 CaseClipMoveWiring,
-                CaseDpiRescale
+                CaseDpiRescale,
+                CaseLogHeaderCompact
             };
 
             int aborted = 0;
@@ -4043,6 +4044,66 @@ namespace StereoSplitter
                 !noLabel.Contains("主音量在限幅之后生效") && !gain.Contains("主音量在限幅之后生效"));
             Check("增益类说明增益×主音量推过满幅, 且主音量可调",
                 gain.Contains("增益×主音量") && gain.Contains("调低主音量"));
+        }
+
+        /// <summary>
+        /// 批237: 日志标题行右侧组缩到 2/3 的纯逻辑/接线自检。真实三场景窗口尺寸断言在
+        /// logheader237 确定性探针里做 (需要 WM_DPICHANGED/ScaleForm 完整时序); 这里钉死
+        /// 比例算式与源码接线, 让内核自检也能发现常量被改回旧值或紧凑模式漏接。
+        /// </summary>
+        static void CaseLogHeaderCompact()
+        {
+            Begin("批237 日志标题行右侧组件缩到 2/3, 日志字不变, 缩放路径一致");
+
+            // 尺寸比例: 原设计 26 (OutputCardControl.RowControlHeight) → 17 = round(26×2/3)
+            int orig = 26;
+            int compactH = (int)Math.Round(orig * 2.0 / 3.0);
+            Check("高度按 26×2/3 = 17 设计px", compactH == 17);
+
+            // 数字/按钮字号 9F×2/3 = 6F; 6F 数字框实测 14px, 能塞进 17px 壳留 2px 给边框
+            float smallPt = (float)Math.Round(9f * (2f / 3f) * 2) / 2;
+            Check("数字/按钮字号 9F×2/3 = 6F", Math.Abs(smallPt - 6f) < 0.01f);
+            Check("14px 数字框 + 2px 边框 ≤ 17px 壳 (不溢出)", 14 + 2 <= compactH);
+
+            // 125% 两条路径一致: 高度只在 ScaleForm 乘一次 (17×1.25=21), 不再构造期换算 +
+            // Scale 再乘一次 (旧 26→32→40)。用算式钉死"单次缩放"语义。
+            int at125 = (int)Math.Round(compactH * 1.25);
+            int oldCold125 = (int)Math.Round((int)Math.Round(orig * 1.25) * 1.25);
+            Check("125% 单次缩放 = 21 (17×1.25)", at125 == 21);
+            Check("旧双重缩放会是 40 (26→32→40), 新值显著小", oldCold125 == 40 && at125 < oldCold125);
+
+            // 源码接线: 常量定义为 17、壳用它、紧凑系数 2/3、徽章/按钮已接入。
+            // 断言词运行时拼接, 避免扫到自检自身 (批217 教训)。
+            try
+            {
+                string repo = FindRepoRootForSelfTest();
+                string mf = File.ReadAllText(Path.Combine(repo, "src", "UI", "MainForm.cs"));
+                string cards = File.ReadAllText(Path.Combine(repo, "src", "UI", "MainForm.Cards.cs"));
+                string ctl = File.ReadAllText(Path.Combine(repo, "src", "UI", "Controls.cs"));
+                string needleH = "Log" + "HeaderControlHeightDesign";
+                string needleCompact = "Compact" + "Scale";
+                Check("水位壳高度用专属常量 (=17) 而非公共 RowControlHeight",
+                    mf.Contains(needleH + " = 17") && mf.Contains("FixedHeight = " + needleH));
+                Check("水位壳开启紧凑系数 2/3", mf.Contains(needleCompact + " = 2f / 3f"));
+                Check("清除日志按钮字号缩到 6F", mf.Contains("Microsoft YaHei UI\", 6F"));
+                Check("徽章紧凑模式已接线", cards.Contains("Compact = true"));
+                Check("紧凑字号/箭头/徽章盒实现齐全",
+                    ctl.Contains(needleCompact) && ctl.Contains("NumFontCompact") && ctl.Contains("ArrowWidthPx"));
+            }
+            catch (Exception ex)
+            {
+                Check("源码接线读取成功 (" + ex.GetType().Name + ")", false);
+            }
+        }
+
+        /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>
+        static string FindRepoRootForSelfTest()
+        {
+            for (var d = new DirectoryInfo(Directory.GetCurrentDirectory()); d != null; d = d.Parent)
+                if (Directory.Exists(Path.Combine(d.FullName, ".git"))
+                    || File.Exists(Path.Combine(d.FullName, "StereoSplitter.csproj")))
+                    return d.FullName;
+            return Directory.GetCurrentDirectory();
         }
 
         /// <summary>

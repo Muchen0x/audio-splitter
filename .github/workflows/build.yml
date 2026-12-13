@@ -87,7 +87,8 @@ jobs:
             'dpiaware224',       # Per-Monitor V2: 运行中改缩放/跨屏时各窗跟随 (WM_DPICHANGED)
             'dpiboot225',        # 冷启动 vs 调整缩放: 下拉框 ItemHeight 两条路径一致 (存设计值读时换算)
             'cardscale227',      # 冷启动 125%: 延迟壳 FixedHeight 随 ScaleForm 一起放大, 与相邻下拉恒齐平
-            'cardboot228'        # 冷启动 125%: 缩放后重建卡片, 整排回到 32px (消除 26×1.25² 双重缩放)
+            'cardboot228',       # 冷启动 125%: 缩放后重建卡片, 整排回到 32px (消除 26×1.25² 双重缩放)
+            'logheader237'       # 日志标题行右侧组件缩到 2/3: 三场景等高/数字不溢出/标题字不变/无双重缩放
           )
           $failed = 0
           foreach ($p in $probes) {

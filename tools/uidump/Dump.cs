@@ -3074,6 +3074,94 @@ namespace StereoSplitter
                 Environment.Exit(all230 ? 0 : 1);
             }
 
+            // 批237: 日志标题行右侧整组 (水位壳/徽章/清除日志按钮) 缩到原尺寸 2/3, 「日志」
+            // 标题字不变, 且 125% 冷启/切换两条路径一致 (消除原 RowControlHeight 的双重缩放)。
+            // 全量走真实 MainForm.Show + ApplyFactor/WM_DPICHANGED, 每场景读实际控件尺寸。
+            if (args.Length >= 1 && args[0] == "logheader237")
+            {
+                bool all237 = true;
+                Action<string, bool> chk237 = (name, ok) =>
+                {
+                    all237 &= ok;
+                    Console.Out.WriteLine("LOGHEADER237 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                // 三场景尺寸快照: (壳, 数字框, 按钮, 徽章, 标题字高, 标题字号, 数字字号, 按钮字号)
+                Func<float, bool, int[]> snap = (fac, cold) =>
+                {
+                    Dpi.ApplyFactor(1f);
+                    if (cold) Dpi.ApplyFactor(fac);
+                    var mf = new MainForm();
+                    mf.Show(); Application.DoEvents();
+                    if (!cold)
+                    {
+                        var br = System.Runtime.InteropServices.Marshal.AllocHGlobal(
+                            System.Runtime.InteropServices.Marshal.SizeOf(typeof(RECT)));
+                        var sug = new RECT { Left = 0, Top = 0, Right = mf.Width, Bottom = mf.Height };
+                        System.Runtime.InteropServices.Marshal.StructureToPtr(sug, br, false);
+                        SendMessage(mf.Handle, Dpi.WM_DPICHANGED, new IntPtr((int)(96 * fac)), br);
+                        System.Runtime.InteropServices.Marshal.FreeHGlobal(br);
+                        Application.DoEvents();
+                    }
+                    var shell = Field(mf, "nudWaterShell") as Control;
+                    var inner = Field(shell, "Inner") as Control;
+                    var btn = Field(mf, "btnClearLog") as Control;
+                    var badge = Field(mf, "badgeShell") as Control;
+                    var title = Field(mf, "lblLogTitle") as Control;
+                    int[] r = { shell.Height, inner.Height, btn.Height, badge.Height,
+                        title.Height, (int)Math.Round(title.Font.Size * 100),
+                        (int)Math.Round(inner.Font.Size * 100), (int)Math.Round(btn.Font.Size * 100) };
+                    mf.Close(); mf.Dispose();
+                    return r;
+                };
+                var s100 = snap(1f, true);
+                var s125cold = snap(1.25f, true);
+                var s125switch = snap(1.25f, false);
+                Dpi.ApplyFactor(1f);
+
+                // 每个场景内三组件等高
+                chk237("100% 壳/按钮/徽章等高", s100[0] == s100[2] && s100[0] == s100[3]);
+                chk237("125%冷启 三组件等高", s125cold[0] == s125cold[2] && s125cold[0] == s125cold[3]);
+                chk237("125%切换 三组件等高", s125switch[0] == s125switch[2] && s125switch[0] == s125switch[3]);
+
+                // 消除双重缩放: 125% 冷启与切换高度一致 (原实现 40 vs 32)
+                chk237("125% 冷启/切换高度一致 (无双重缩放)", s125cold[0] == s125switch[0]);
+
+                // 缩到约 2/3: 100% 壳高 17 (=26×2/3), 125% 21 (=17×1.25)
+                chk237("100% 壳高=设计值17 (原26的2/3)", s100[0] == 17);
+                chk237("125% 壳高=21 (17×1.25)", s125cold[0] == 21);
+
+                // 数字框能塞进壳 (上下至少留 1px 给边框)
+                chk237("100% 数字框不溢出壳 (14+2≤17)", s100[1] + 2 <= s100[0]);
+                chk237("125% 数字框不溢出壳", s125cold[1] + 2 <= s125cold[0]);
+
+                // 「日志」标题字号完全没动 (11.88F)、字高不变 (27@100%)
+                chk237("标题字号不变 11.88F", s100[5] == 1188 && s125cold[5] == 1188 && s125switch[5] == 1188);
+                chk237("标题字高 100%=27", s100[4] == 27);
+
+                // 数字/按钮字号缩到 6F (原 9F)
+                chk237("数字字号缩到6F", s100[6] == 600 && s125cold[6] == 600);
+                chk237("按钮字号缩到6F", s100[7] == 600 && s125cold[7] == 600);
+
+                // 源码接线断言 (词运行时拼接, 避免自指扫到探针自身)
+                string repo237 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string src237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, "src", "UI", "MainForm.cs"));
+                string cards237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, "src", "UI", "MainForm.Cards.cs"));
+                string ctl237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, "src", "UI", "Controls.cs"));
+                string needleH = "Log" + "HeaderControlHeightDesign";
+                string needleCompact = "Compact" + "Scale";
+                chk237("水位壳用专属高度常量 (不再借 RowControlHeight)",
+                    src237.Contains(needleH + " = 17") && src237.Contains("FixedHeight = " + needleH));
+                chk237("水位壳开启紧凑系数 2/3", src237.Contains(needleCompact + " = 2f / 3f"));
+                chk237("徽章紧凑模式已接线", cards237.Contains("Compact = true"));
+                chk237("紧凑字号/箭头/徽章盒已接线",
+                    ctl237.Contains(needleCompact) && ctl237.Contains("NumFontCompact") && ctl237.Contains("ArrowWidthPx"));
+                string ci237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, ".github", "workflows", "build.yml"));
+                chk237("CI 已登记本探针", ci237.Contains("logheader237"));
+
+                Console.Out.WriteLine("LOGHEADER237 TOTAL verdict=" + (all237 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all237 ? 0 : 1);
+            }
+
             // 批231: 限幅告警显示精度 —— 归因阈值严格 > 1, 文案不得出现「1.00 > 1.0」。
             // 断言词运行时拼接构造, 避免自指扫到探针自身 (批217 教训)。
             if (args.Length >= 1 && args[0] == "clipfmt231")

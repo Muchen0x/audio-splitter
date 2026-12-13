@@ -1078,8 +1078,14 @@ namespace StereoSplitter
         static int GapNumUnit { get { return Dpi.S(2); } }    // 数字区与单位的间隔
         static int GapUnitArrow { get { return Dpi.S(4); } }  // 单位与箭头区的间隔
         static int NumPad { get { return Dpi.S(2); } }        // 数字文字两侧的余量 (光标/边距)
-        static int ArrowW { get { return Dpi.S(20); } }       // 上下箭头区宽度
+        static int ArrowW { get { return Dpi.S(20); } }       // 上下箭头区宽度 (标准模式)
         const int SpinStrip = 16;    // 数字框内部给 (已藏) 原生按钮留的条宽, 见 Recalc
+
+        // 批237: 日志标题行的紧凑水位壳 —— 整组缩到原尺寸 2/3。箭头区宽、箭头笔画、数字/
+        // 单位字号都按这个系数缩, 否则壳高缩到 17 而箭头还按 20px 区宽画会撑破边框。
+        // 0 = 未设置 (标准模式, 输出卡片的延迟壳等一切既有调用方都不受影响)。
+        float compact = 0f;
+        int ArrowWidthPx { get { return compact > 0f ? Math.Max(1, (int)Math.Round(ArrowW * compact)) : ArrowW; } }
 
         public readonly NoWheelNumeric Inner;
         readonly Label caption;      // 框内的文字 (可空)
@@ -1095,6 +1101,34 @@ namespace StereoSplitter
         /// 数字框在壳内垂直居中。
         /// </summary>
         public int FixedHeight;
+
+        /// <summary>
+        /// 批237: 紧凑系数 (日志标题行水位壳专用)。设为 2f/3f 时, 箭头区宽/箭头笔画/
+        /// 数字与单位字号一并等比缩, 供整组缩到原尺寸 2/3; 默认 0 = 标准模式, 现有调用方
+        /// (输出卡片延迟壳等) 不受任何影响。必须在控件加入父级、字体定型前设置。
+        /// </summary>
+        public float CompactScale
+        {
+            get { return compact; }
+            set
+            {
+                float v = value > 0f && value < 1f ? value : 0f;
+                if (Math.Abs(v - compact) < 0.001f) return;
+                compact = v;
+                if (compact > 0f)
+                {
+                    // 内容字号按设计基准 9F × 系数缩 → 6F (实测 6F→14px、6.5F→15px;
+                    // 17px 壳留 1px 边框够用)。这里用固定 9F 基准而非 inner.Font.Size ——
+                    // 构造期它还是控件默认 8.25F、还没继承主窗体 9F, 按它算会偏小。
+                    // 字体给的是设计值, ScaleForm 加入主窗体后统一放大到物理值。
+                    float smallPt = (float)Math.Round(9f * compact * 2) / 2;
+                    Inner.Font = new Font("Microsoft YaHei UI", smallPt);
+                    if (caption != null) caption.Font = new Font("Microsoft YaHei UI", smallPt);
+                    if (unit != null) unit.Font = new Font("Microsoft YaHei UI", smallPt);
+                }
+                Invalidate();
+            }
+        }
 
         public RoundNumericShell(NoWheelNumeric inner) : this(inner, null, null) { }
 
@@ -1221,7 +1255,7 @@ namespace StereoSplitter
             arrowX = unitX + GapUnitArrow;
             // 右侧多留一段给圆角: 箭头若压在圆角弧线上, 擦箭头的白底会把弧线一起擦掉 ——
             // 表现就是"底边框在箭头下方断一截、右边缘留一条游离竖线"。
-            Size = new Size(arrowX + ArrowW + CornerRadius, h);
+            Size = new Size(arrowX + ArrowWidthPx + CornerRadius, h);
             Invalidate();
         }
 
@@ -1333,23 +1367,26 @@ namespace StereoSplitter
             Color off = Color.FromArgb(178, 178, 178);
             Color ink = Color.FromArgb(95, 94, 90);
             Color act = Color.FromArgb(44, 44, 42);
-            float cx = arrowX + ArrowW / 2f;
+            float cx = arrowX + ArrowWidthPx / 2f;
             float topY = Height * 0.25f, botY = Height * 0.75f;
+            // 批237: 紧凑模式的箭头笔画同比缩, 免得 17px 壳里塞进标准大小的箭头撑破边框
+            float s = compact > 0f ? compact : 1f;
             DrawChevron(g, cx, topY, 1f, !Inner.Enabled ? off
-                : (pressedDir == 1 || hoverDir == 1) ? act : ink);
+                : (pressedDir == 1 || hoverDir == 1) ? act : ink, s);
             DrawChevron(g, cx, botY, -1f, !Inner.Enabled ? off
-                : (pressedDir == -1 || hoverDir == -1) ? act : ink);
+                : (pressedDir == -1 || hoverDir == -1) ? act : ink, s);
         }
 
-        /// <summary>「^」/「v」两条圆头短线 (dir=1 朝上, -1 朝下), 与旧钩子画的同一笔画。</summary>
-        static void DrawChevron(Graphics g, float cx, float cy, float dir, Color inkColor)
+        /// <summary>「^」/「v」两条圆头短线 (dir=1 朝上, -1 朝下), 与旧钩子画的同一笔画。
+        /// <paramref name="scale"/> 是批237 紧凑模式系数, 标准模式传 1 保持原样。</summary>
+        static void DrawChevron(Graphics g, float cx, float cy, float dir, Color inkColor, float scale = 1f)
         {
-            using (var p = new Pen(inkColor, Dpi.F(1.6f)))
+            using (var p = new Pen(inkColor, Dpi.F(1.6f * scale)))
             {
                 p.StartCap = System.Drawing.Drawing2D.LineCap.Round;
                 p.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-                g.DrawLine(p, cx - Dpi.F(4f), cy + Dpi.F(2.2f) * dir, cx, cy - Dpi.F(2.2f) * dir);
-                g.DrawLine(p, cx, cy - Dpi.F(2.2f) * dir, cx + Dpi.F(4f), cy + Dpi.F(2.2f) * dir);
+                g.DrawLine(p, cx - Dpi.F(4f * scale), cy + Dpi.F(2.2f * scale) * dir, cx, cy - Dpi.F(2.2f * scale) * dir);
+                g.DrawLine(p, cx, cy - Dpi.F(2.2f * scale) * dir, cx + Dpi.F(4f * scale), cy + Dpi.F(2.2f * scale) * dir);
             }
         }
 
@@ -1546,6 +1583,8 @@ namespace StereoSplitter
         enum BadgeShape { Err, Warn, Info }
 
         static readonly Font NumFont = new Font("Microsoft YaHei UI", 11F);        // 与图标相配 (同「日志」标题字号)
+        // 批237: 日志行紧凑徽章的数字字号 (11F × 2/3 ≈ 7F)
+        static readonly Font NumFontCompact = new Font("Microsoft YaHei UI", 7F);
         string glyph = "⊗";
         BadgeShape shape = BadgeShape.Err;
         int count;
@@ -1560,6 +1599,11 @@ namespace StereoSplitter
             BackColor = Color.Transparent;
             Cursor = Cursors.Hand;
         }
+
+        // 批237: 日志标题行整组缩到 2/3 时, 徽章数字/图标盒同比缩; 默认 false 保持其它用法原样
+        internal bool Compact;
+
+        Font NumberFont { get { return Compact ? NumFontCompact : NumFont; } }
 
         internal string GlyphIcon
         {
@@ -1585,9 +1629,9 @@ namespace StereoSplitter
         /// </summary>
         void LayoutContent(Graphics g, out float box, out float gap, out SizeF nsz, out float contentW)
         {
-            box = Dpi.S(17);
+            box = Dpi.S(Compact ? 11 : 17);   // 批237: 紧凑徽章图标盒 17×2/3≈11
             gap = Dpi.S(2);
-            nsz = g.MeasureString(count.ToString(), NumFont);
+            nsz = g.MeasureString(count.ToString(), NumberFont);
             contentW = box + gap + nsz.Width;
         }
 
@@ -1663,7 +1707,7 @@ namespace StereoSplitter
                 }
             }
             using (var b = new SolidBrush(numCol))
-                g.DrawString(count.ToString(), NumFont, b,
+                g.DrawString(count.ToString(), NumberFont, b,
                     new RectangleF((Width - contentW) / 2f + box + gap, 0, nsz.Width + Dpi.S(4), Height), sfC);
         }
     }
