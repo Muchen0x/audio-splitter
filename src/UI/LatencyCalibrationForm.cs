@@ -376,10 +376,9 @@ namespace StereoSplitter
             lv.Columns.Add("当前延迟", 84);
             lv.Columns.Add("实测", 84);
             lv.Columns.Add("建议", 84);
-            lv.Columns.Add("状态", 120);
-            // 批233: 音量列**追加在状态之后** —— 状态列的 SubItems[4] 是探针与批165 文案的契约,
-            // 插在它前面会把整列错位 (calib 探针直接读 SubItems[4])。
+            // 批236: 「音量」紧跟「建议」(用户要求), 状态列挪到最后一列。
             lv.Columns.Add("音量", 108);
+            lv.Columns.Add("状态", 120);
             LayoutListCols();
             lv.Resize += (s, e) => LayoutListCols();
             // 竖向滚动条出现/消失会改客户区宽 (列总宽没跟着变就会挤出原生横向条 —— 截图里的
@@ -899,9 +898,19 @@ namespace StereoSplitter
         bool colsAdjusting;     // LayoutListCols 自己设宽也触发 ColumnWidthChanged, 别误记成用户拖动
         bool colsBalancing;     // 批126: 钳位设宽是嵌套触发, 别再进来递归/误记
         bool colsBalanceQueued; // 批126: 补差已排队 (每像素拖动只排一次, 最新差值覆盖)
-        /// <summary>批233: 列表列数 (输出设备 / 当前延迟 / 实测 / 建议 / 状态 / 音量)。
+        /// <summary>批233: 列表列数 (输出设备 / 当前延迟 / 实测 / 建议 / 音量 / 状态)。
         /// 原本 5 这个字面量散落在补差与列宽分配里 8 处, 加一列时逐处改容易漏 —— 统一提到这里。</summary>
         const int ColCount = 6;
+        // 批236 (用户要求): 「音量」挪到「建议」右边, 状态列成为最后一列 —— 表里读起来是
+        // 「测得多少 → 建议改成多少 → 音量建议多少 → 这一路什么状态」一条线。
+        // 批233 曾把音量追加在状态之后以保住 SubItems[4]=状态 这个契约; 现在契约本身改了,
+        // 所以把列下标也提成常量, 免得下次再靠"第几列"的记忆改代码。
+        internal const int ColDevice = 0;
+        internal const int ColDelay = 1;
+        internal const int ColMeasured = 2;
+        internal const int ColSuggest = 3;
+        internal const int ColVolume = 4;
+        internal const int ColState = 5;
         readonly int[] balanceWidths = new int[ColCount];   // 批127: 排队的补差目标 (每列; -1=不变, 级联分配)
 
         /// <summary>
@@ -1007,8 +1016,8 @@ namespace StereoSplitter
             if (lv.VBarVisible) target -= SystemInformation.VerticalScrollBarWidth;
             if (target <= 0) return;
 
-            // 期望宽: 输出设备吃剩余, 数值列 84/84/84, 状态 120, 音量 108。
-            int[] pref = { 0, Dpi.S(84), Dpi.S(84), Dpi.S(84), Dpi.S(120), Dpi.S(108) };
+            // 期望宽: 输出设备吃剩余, 数值列 84/84/84, 音量 108, 状态 120。
+            int[] pref = { 0, Dpi.S(84), Dpi.S(84), Dpi.S(84), Dpi.S(108), Dpi.S(120) };
             int[] minW = new int[ColCount];
             for (int i = 0; i < ColCount; i++) minW[i] = ColMinWidth(i);
             minW[0] = Math.Max(minW[0], Dpi.S(80));   // 输出设备保留原来的最小宽
@@ -1259,10 +1268,11 @@ namespace StereoSplitter
                     it.SubItems.Add(l.CurrentDelayMs + " ms");
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
+                    // 批233: 音量列。合测模式所有路一起发声, 分不出单路 → 不给音量建议。
+                    // 批236: 它在状态列之前 (SubItems 顺序必须与列头顺序一致)。
+                    it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "-");
                     // 批165: 合测轮次各路不单独出声, 状态直接写明 (原来统一"见日志(合计)")。
                     it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "待测");
-                    // 批233: 音量列 (第 6 列)。合测模式所有路一起发声, 分不出单路 → 不给音量建议。
-                    it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "-");
                     lv.Items.Add(it);
                 }
                 // 批165: 合测轮次在表尾加一行「分流总延迟」—— 链路总延迟落到表格的「实测」列,
@@ -1273,8 +1283,8 @@ namespace StereoSplitter
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
+                    it.SubItems.Add("-");        // 批233/236: 音量列
                     it.SubItems.Add("待测");
-                    it.SubItems.Add("-");        // 批233: 音量列
                     lv.Items.Add(it);
                     chainRow = lv.Items.Count - 1;
                 }
@@ -1292,12 +1302,13 @@ namespace StereoSplitter
             if (i < 0 || i >= lv.Items.Count || i >= lanes.Count) return;
             CalibLane l = lanes[i];
             ListViewItem it = lv.Items[i];
-            it.SubItems[1].Text = l.CurrentDelayMs + " ms";
-            it.SubItems[2].Text = double.IsNaN(l.MeasuredMs) ? "-" : l.MeasuredMs.ToString("0.0") + " ms";
-            it.SubItems[3].Text = l.HasSuggestion ? (l.SuggestedMs + " ms")
+            it.SubItems[ColDelay].Text = l.CurrentDelayMs + " ms";
+            it.SubItems[ColMeasured].Text = double.IsNaN(l.MeasuredMs) ? "-" : l.MeasuredMs.ToString("0.0") + " ms";
+            it.SubItems[ColSuggest].Text = l.HasSuggestion ? (l.SuggestedMs + " ms")
                 : (l.QualityNote != null ? "不稳·重测" : "-");
-            it.SubItems[4].Text = RowStateText(l);
-            if (it.SubItems.Count > 5) it.SubItems[5].Text = VolumeCellText(l);
+            // 批236: 音量在状态之前。
+            if (it.SubItems.Count > ColVolume) it.SubItems[ColVolume].Text = VolumeCellText(l);
+            it.SubItems[ColState].Text = RowStateText(l);
         }
 
         /// <summary>
@@ -1342,7 +1353,7 @@ namespace StereoSplitter
         void MarkAggregateRows()
         {
             for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
-                lv.Items[i].SubItems[4].Text = double.IsNaN(chainMeasuredMs) ? "待测" : "合测不分路";
+                lv.Items[i].SubItems[ColState].Text = double.IsNaN(chainMeasuredMs) ? "待测" : "合测不分路";
             UpdateChainRow(null);
         }
 
@@ -1352,7 +1363,7 @@ namespace StereoSplitter
             if (chainRow < 0 || chainRow >= lv.Items.Count) return;
             ListViewItem it = lv.Items[chainRow];
             it.SubItems[2].Text = double.IsNaN(chainMeasuredMs) ? "-" : chainMeasuredMs.ToString("0.0") + " ms";
-            it.SubItems[4].Text = state ?? ChainStateText();
+            it.SubItems[ColState].Text = state ?? ChainStateText();
         }
 
         string ChainStateText()
@@ -1712,7 +1723,7 @@ namespace StereoSplitter
                         lblState.Text = "分流延迟测量中…（所有路一起发声，" + Takes + " 段，约 " +
                             MicLatencyProbe.TotalSegments(Takes) + " 秒）";
                         for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
-                            lv.Items[i].SubItems[4].Text = "测量中…";
+                            lv.Items[i].SubItems[ColState].Text = "测量中…";
                         UpdateChainRow("测量中…");
                     });
                     // 批206: 合测送的是回环源设备 (不是某张卡片), 没有"卡片输出声道数"可言,
@@ -1761,7 +1772,7 @@ namespace StereoSplitter
                         {
                             lblState.Text = "测量中… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
                                 lane.Display + "（预热 " + MicLatencyProbe.WarmupSegments + "s + 测 " + Takes + " 次）";
-                            if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "测量中…";
+                            if (row < lv.Items.Count) lv.Items[row].SubItems[ColState].Text = "测量中…";
                         });
 
                         try
@@ -1778,7 +1789,7 @@ namespace StereoSplitter
                             PostRun(gen, delegate
                             {
                                 Append(lane.Display + ": 未收到音 — " + ex.Message);
-                                if (row < lv.Items.Count) lv.Items[row].SubItems[4].Text = "未收到音";
+                                if (row < lv.Items.Count) lv.Items[row].SubItems[ColState].Text = "未收到音";
                                 lblState.Text = "第 " + (row + 1) + "/" + lanes.Count + " 路未收到音：" +
                                     lane.Display + "（" + ex.Message + "）。继续测其余路…";
                             });
@@ -1896,7 +1907,7 @@ namespace StereoSplitter
             for (int i = 0; i < lanes.Count && i < lv.Items.Count; i++)
             {
                 CalibLane l = lanes[i];
-                lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
+                lv.Items[i].SubItems[ColState].Text = double.IsNaN(l.MeasuredMs)
                     ? (l.NoSignal ? "未收到音" : notMeasured) : RowStateText(l);
             }
             if (measuredThroughSplitter) UpdateChainRow(chainState);

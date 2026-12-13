@@ -3364,8 +3364,13 @@ namespace StereoSplitter
                 check229("列数 6 由 ColCount 统一 (不再散落字面量 5)",
                     calibSrc229.Contains("const int ColCount = 6;") &&
                     calibSrc229.Contains("new int[ColCount]"));
-                check229("音量列追加在状态列之后 (SubItems[4] 契约不变)",
-                    calibSrc229.Contains("lv.Columns.Add(\"音量\""));
+                int volIdx235 = calibSrc229.IndexOf("lv.Columns.Add(\"音量\", 108);");
+                int stateIdx235 = calibSrc229.IndexOf("lv.Columns.Add(\"状态\", 120);");
+                check229("列序: 音量在「建议」右邻、状态为末列 (列下标走 ColXxx 常量)",
+                    volIdx235 > 0 && stateIdx235 > volIdx235 &&
+                    calibSrc229.Contains("internal const int ColVolume = 4;") &&
+                    calibSrc229.Contains("internal const int ColState = 5;") &&
+                    calibSrc229.Contains("it.SubItems[ColState].Text = RowStateText(l);"));
                 check229("报批 206 的 MeasureLane 调用未被改动",
                     calibSrc229.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate)"));
 
@@ -8120,9 +8125,18 @@ namespace StereoSplitter
                         string cMeasured = lvChain != null && lvChain.Items.Count > 2
                             ? lvChain.Items[2].SubItems[2].Text : "null";
                         string cState = lvChain != null && lvChain.Items.Count > 2
-                            ? lvChain.Items[2].SubItems[4].Text : "null";
+                            ? lvChain.Items[2].SubItems[5].Text : "null";
                         string laneState = lvChain != null && lvChain.Items.Count > 0
-                            ? lvChain.Items[0].SubItems[4].Text : "null";
+                            ? lvChain.Items[0].SubItems[5].Text : "null";
+                        // 批236: 列序 = 输出设备/当前延迟/实测/建议/音量/状态。音量在建议右邻,
+                        // 状态是最后一列 —— 链行的音量格必须是占位 "-", 状态格才是 r 值。
+                        string cVolume = lvChain != null && lvChain.Items.Count > 2
+                            ? lvChain.Items[2].SubItems[4].Text : "null";
+                        bool colOrderOk = lvChain != null && lvChain.Columns.Count == 6
+                            && lvChain.Columns[3].Text == "建议"
+                            && lvChain.Columns[4].Text == "音量"
+                            && lvChain.Columns[5].Text == "状态"
+                            && cVolume == "-";
                         bool chainOk = lvChain != null && rowsDirect == 2
                             && lvChain.Items.Count == 3
                             && cName == LatencyCalibrationForm.ChainRowName
@@ -8134,6 +8148,12 @@ namespace StereoSplitter
                             + " name=" + cName + " measured=" + cMeasured
                             + " state=" + cState + " laneState=" + laneState
                             + " verdict=" + (chainOk ? "OK" : "FAIL<<<"));
+                        Console.Out.WriteLine("CALIB-COLORDER vol=" + (lvChain != null && lvChain.Columns.Count > 4
+                                ? lvChain.Columns[4].Text : "null")
+                            + " state=" + (lvChain != null && lvChain.Columns.Count > 5
+                                ? lvChain.Columns[5].Text : "null")
+                            + " rowVol=" + cVolume
+                            + " verdict=" + (colOrderOk ? "OK" : "FAIL<<<"));
 
                         // 截图留档: 新布局顺序 (麦克风 → 状态 → 按钮 → 表格 | 分隔条 | 日志) + 「分流总延迟」行
                         cfChain.Show();
