@@ -75,11 +75,12 @@ namespace StereoSplitter
 
         /// <summary>
         /// 批237: 日志标题行右侧组件 (水位壳/徽章/清除日志按钮) 的固定高度, 设计像素 (96 DPI)。
-        /// 原为 OutputCardControl.RowControlHeight = 26, 用户要求缩到 2/3 → 17 (26×2/3≈17.3)。
+        /// 批237 曾按用户要求缩到 2/3 → 17 (26×2/3)。批238 用户觉得太小、要求放大到现在的
+        /// 1.5 倍 → 17×1.5≈26, 回到原尺寸 26。
         /// 这是设计值、不带 Dpi.S —— 由 ScaleForm 在 OnLoad 统一放大一次, 避免 125% 冷启动
-        /// 构造期换算一次 + Scale 再乘一次的双重缩放 (原 40 vs 切换路径 32)。
+        /// 构造期换算一次 + Scale 再乘一次的双重缩放 (旧实现 40 vs 切换路径 32)。
         /// </summary>
-        const int LogHeaderControlHeightDesign = 17;
+        const int LogHeaderControlHeightDesign = 26;
         VolumeSlider volMaster, volGain;
         Label lblVolMaster, lblVolGain;
         // 顶部固定行需要用到的控件 (自适应重排时要改它们的坐标/宽度)
@@ -703,14 +704,13 @@ namespace StereoSplitter
             // 旧上限 3600 是四位数, 把整组拉得很长; 水位监控常用 30 秒, 两位数足够。
             nudWaterInterval = new NoWheelNumeric { Location = new Point(397, 5), Minimum = 0, Maximum = 99, Value = 30 };
             nudWaterShell = new RoundNumericShell(nudWaterInterval, "水位", "秒") { Location = new Point(397, 5) };
-            // 批237: 日志行右侧整组 (水位壳/徽章/清除日志) 缩到原来的 2/3, 用户要求。
-            // 原壳高走 OutputCardControl.RowControlHeight (= Dpi.S(26) 设计值), 但那条路径
-            // 构造期已换算一次、125% 冷启动又被 ScaleForm 乘一次 → 40px, 而 100% 启动后切
-            // 125% 只有 32px —— 同一缩放两个高度。这里改用设计常量 17 (=26×2/3), 仍交给
-            // ScaleForm 统一放大一次: 100%→17、125%→21, 两条路径一致, 且都是原高度的 2/3。
-            // 数字/单位/箭头字号由 CompactScale 同比缩 (→6F), 徽章与按钮在下面各自缩。
+            // 批237: 日志行右侧整组缩到 2/3 (17px); 批238: 用户觉得太小, 放大到 1.5 倍 →
+            // 17×1.5≈26, 即回到原尺寸 26。仍用设计常量 + ScaleForm 单次缩放, 保留批237 修掉的
+            // 双重缩放: 100%→26、125% 冷启/切换都→32 (旧 RowControlHeight 路径冷启会变 40)。
+            // 字号回到标准的 9F (不再启用紧凑), 徽章与按钮在下面各自恢复原尺寸。
             nudWaterShell.FixedHeight = LogHeaderControlHeightDesign;
-            nudWaterShell.CompactScale = 2f / 3f;
+            // 批238: 紧凑系数撤除 (0 = 标准模式) —— 数字/单位字号回到继承的 9F、箭头区回 20px。
+            nudWaterShell.CompactScale = 0f;
 
             // 「日志」标题加大一号 (用户要求); 批156c 放大 1.5 倍 (11F→16.5F), 批156d 缩到
             // 0.9 → 14.85F, 批156e 用户要求再缩到 0.8 → 11.88F。位置由 AlignLogHeaderRow()
@@ -722,9 +722,9 @@ namespace StereoSplitter
             {
                 Text = "清除日志",
                 Location = new Point(489, 4),
-                Width = 57,                                    // 批237: 85 × 2/3 ≈ 57
+                Width = 85,                                    // 批238: 恢复原宽 (批237 曾 85×2/3≈57)
                 Height = 22,
-                Font = new Font("Microsoft YaHei UI", 6F),     // 批237: 9F × 2/3 = 6F
+                Font = new Font("Microsoft YaHei UI", 9F),     // 批238: 恢复原字号 (批237 曾 6F)
                 Outline = true,
                 FillColor = Color.White,
                 BorderColor = OutputCardControl.BorderColor,

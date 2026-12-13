@@ -3074,8 +3074,8 @@ namespace StereoSplitter
                 Environment.Exit(all230 ? 0 : 1);
             }
 
-            // 批237: 日志标题行右侧整组 (水位壳/徽章/清除日志按钮) 缩到原尺寸 2/3, 「日志」
-            // 标题字不变, 且 125% 冷启/切换两条路径一致 (消除原 RowControlHeight 的双重缩放)。
+            // 批237: 日志标题行右侧整组缩到 2/3; 批238: 用户觉得太小, 放大 1.5 倍回原尺寸
+            // (17→26px、6F→9F)。「日志」标题字不变, 125% 冷启/切换两条路径仍一致 (单次缩放)。
             // 全量走真实 MainForm.Show + ApplyFactor/WM_DPICHANGED, 每场景读实际控件尺寸。
             if (args.Length >= 1 && args[0] == "logheader237")
             {
@@ -3126,21 +3126,21 @@ namespace StereoSplitter
                 // 消除双重缩放: 125% 冷启与切换高度一致 (原实现 40 vs 32)
                 chk237("125% 冷启/切换高度一致 (无双重缩放)", s125cold[0] == s125switch[0]);
 
-                // 缩到约 2/3: 100% 壳高 17 (=26×2/3), 125% 21 (=17×1.25)
-                chk237("100% 壳高=设计值17 (原26的2/3)", s100[0] == 17);
-                chk237("125% 壳高=21 (17×1.25)", s125cold[0] == 21);
+                // 批238: 从批237 的 17 放大 1.5 倍 → 26 (=17×1.5, 回到原尺寸); 125% 32 (=26×1.25)
+                chk237("100% 壳高=设计值26 (17×1.5, 回到原尺寸)", s100[0] == 26);
+                chk237("125% 壳高=32 (26×1.25)", s125cold[0] == 32);
 
-                // 数字框能塞进壳 (上下至少留 1px 给边框)
-                chk237("100% 数字框不溢出壳 (14+2≤17)", s100[1] + 2 <= s100[0]);
+                // 数字框能塞进壳 (9F 数字框实测约 19px, 26px 壳留 7px 给边框)
+                chk237("100% 数字框不溢出壳 (19+2≤26)", s100[1] + 2 <= s100[0]);
                 chk237("125% 数字框不溢出壳", s125cold[1] + 2 <= s125cold[0]);
 
                 // 「日志」标题字号完全没动 (11.88F)、字高不变 (27@100%)
                 chk237("标题字号不变 11.88F", s100[5] == 1188 && s125cold[5] == 1188 && s125switch[5] == 1188);
                 chk237("标题字高 100%=27", s100[4] == 27);
 
-                // 数字/按钮字号缩到 6F (原 9F)
-                chk237("数字字号缩到6F", s100[6] == 600 && s125cold[6] == 600);
-                chk237("按钮字号缩到6F", s100[7] == 600 && s125cold[7] == 600);
+                // 批238: 数字/按钮字号回到 9F (批237 曾 6F)
+                chk237("数字字号回9F", s100[6] == 900 && s125cold[6] == 900);
+                chk237("按钮字号回9F", s100[7] == 900 && s125cold[7] == 900);
 
                 // 源码接线断言 (词运行时拼接, 避免自指扫到探针自身)
                 string repo237 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
@@ -3149,11 +3149,11 @@ namespace StereoSplitter
                 string ctl237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, "src", "UI", "Controls.cs"));
                 string needleH = "Log" + "HeaderControlHeightDesign";
                 string needleCompact = "Compact" + "Scale";
-                chk237("水位壳用专属高度常量 (不再借 RowControlHeight)",
-                    src237.Contains(needleH + " = 17") && src237.Contains("FixedHeight = " + needleH));
-                chk237("水位壳开启紧凑系数 2/3", src237.Contains(needleCompact + " = 2f / 3f"));
-                chk237("徽章紧凑模式已接线", cards237.Contains("Compact = true"));
-                chk237("紧凑字号/箭头/徽章盒已接线",
+                chk237("水位壳专属高度常量回 26 (17×1.5) 且仍用它",
+                    src237.Contains(needleH + " = 26") && src237.Contains("FixedHeight = " + needleH));
+                chk237("紧凑系数撤除 (CompactScale = 0f, 标准字号)", src237.Contains(needleCompact + " = 0f"));
+                chk237("徽章关紧凑 (放大回原尺寸)", cards237.Contains("Compact = false"));
+                chk237("紧凑机制代码保留 (供以后再用)",
                     ctl237.Contains(needleCompact) && ctl237.Contains("NumFontCompact") && ctl237.Contains("ArrowWidthPx"));
                 string ci237 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo237, ".github", "workflows", "build.yml"));
                 chk237("CI 已登记本探针", ci237.Contains("logheader237"));

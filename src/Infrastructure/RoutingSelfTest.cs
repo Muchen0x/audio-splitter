@@ -106,7 +106,7 @@ namespace StereoSplitter
                 CaseClipPeakFormat,
                 CaseClipMoveWiring,
                 CaseDpiRescale,
-                CaseLogHeaderCompact
+                CaseLogHeaderCompact     // 批238: 放大1.5倍回原尺寸 (26/9F), 保留单次缩放修复
             };
 
             int aborted = 0;
@@ -4047,32 +4047,34 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 批237: 日志标题行右侧组缩到 2/3 的纯逻辑/接线自检。真实三场景窗口尺寸断言在
-        /// logheader237 确定性探针里做 (需要 WM_DPICHANGED/ScaleForm 完整时序); 这里钉死
-        /// 比例算式与源码接线, 让内核自检也能发现常量被改回旧值或紧凑模式漏接。
+        /// 批237: 日志标题行右侧组缩到 2/3; 批238: 用户觉得太小, 放大到现在的 1.5 倍 →
+        /// 回到原尺寸 (高度 17×1.5≈26、字号 6F×1.5=9F)。保留批237 的"单次缩放"修复
+        /// (125% 冷启/切换一致到 32, 不再旧双重缩放 40)。真实三场景窗口尺寸断言在
+        /// logheader237 确定性探针里做; 这里钉死算式与源码接线。
         /// </summary>
         static void CaseLogHeaderCompact()
         {
-            Begin("批237 日志标题行右侧组件缩到 2/3, 日志字不变, 缩放路径一致");
+            Begin("批238 日志标题行右侧组件放大 1.5 倍回原尺寸, 日志字不变, 缩放路径一致");
 
-            // 尺寸比例: 原设计 26 (OutputCardControl.RowControlHeight) → 17 = round(26×2/3)
-            int orig = 26;
-            int compactH = (int)Math.Round(orig * 2.0 / 3.0);
-            Check("高度按 26×2/3 = 17 设计px", compactH == 17);
+            // 批237 缩到 17 (=round(26×2/3)); 批238 ×1.5 → 26 = round(17×1.5)
+            int compact237 = (int)Math.Round(26 * 2.0 / 3.0);
+            int designH = (int)Math.Round(compact237 * 1.5);
+            Check("批237=17, 放大1.5倍 → 设计高度 26", compact237 == 17 && designH == 26);
 
-            // 数字/按钮字号 9F×2/3 = 6F; 6F 数字框实测 14px, 能塞进 17px 壳留 2px 给边框
-            float smallPt = (float)Math.Round(9f * (2f / 3f) * 2) / 2;
-            Check("数字/按钮字号 9F×2/3 = 6F", Math.Abs(smallPt - 6f) < 0.01f);
-            Check("14px 数字框 + 2px 边框 ≤ 17px 壳 (不溢出)", 14 + 2 <= compactH);
+            // 字号 6F×1.5 = 9F; 9F 数字框实测约 19px, 26px 壳留 7px 余量 (不溢出)
+            float small237 = (float)Math.Round(9f * (2f / 3f) * 2) / 2;
+            float fullPt = (float)Math.Round(small237 * 1.5f * 2) / 2;
+            Check("6F×1.5 = 9F (回到标准字号)", Math.Abs(small237 - 6f) < 0.01f && Math.Abs(fullPt - 9f) < 0.01f);
+            Check("19px 数字框 + 2px 边框 ≤ 26px 壳 (不溢出)", 19 + 2 <= designH);
 
-            // 125% 两条路径一致: 高度只在 ScaleForm 乘一次 (17×1.25=21), 不再构造期换算 +
-            // Scale 再乘一次 (旧 26→32→40)。用算式钉死"单次缩放"语义。
-            int at125 = (int)Math.Round(compactH * 1.25);
-            int oldCold125 = (int)Math.Round((int)Math.Round(orig * 1.25) * 1.25);
-            Check("125% 单次缩放 = 21 (17×1.25)", at125 == 21);
-            Check("旧双重缩放会是 40 (26→32→40), 新值显著小", oldCold125 == 40 && at125 < oldCold125);
+            // 125% 两条路径一致: 高度只在 ScaleForm 乘一次 (26×1.25=32), 不再构造期换算 +
+            // Scale 再乘一次 (旧 26→32→40)。放大后仍保留这个修复。
+            int at125 = (int)Math.Round(designH * 1.25);
+            int oldCold125 = (int)Math.Round((int)Math.Round(26 * 1.25) * 1.25);
+            Check("125% 单次缩放 = 32 (26×1.25)", at125 == 32);
+            Check("旧双重缩放会是 40 (26→32→40), 新值 32 保持单次缩放", oldCold125 == 40 && at125 == 32);
 
-            // 源码接线: 常量定义为 17、壳用它、紧凑系数 2/3、徽章/按钮已接入。
+            // 源码接线: 常量定义回 26、壳用它、紧凑系数撤除(0=标准)、徽章关紧凑、按钮 9F。
             // 断言词运行时拼接, 避免扫到自检自身 (批217 教训)。
             try
             {
@@ -4082,12 +4084,12 @@ namespace StereoSplitter
                 string ctl = File.ReadAllText(Path.Combine(repo, "src", "UI", "Controls.cs"));
                 string needleH = "Log" + "HeaderControlHeightDesign";
                 string needleCompact = "Compact" + "Scale";
-                Check("水位壳高度用专属常量 (=17) 而非公共 RowControlHeight",
-                    mf.Contains(needleH + " = 17") && mf.Contains("FixedHeight = " + needleH));
-                Check("水位壳开启紧凑系数 2/3", mf.Contains(needleCompact + " = 2f / 3f"));
-                Check("清除日志按钮字号缩到 6F", mf.Contains("Microsoft YaHei UI\", 6F"));
-                Check("徽章紧凑模式已接线", cards.Contains("Compact = true"));
-                Check("紧凑字号/箭头/徽章盒实现齐全",
+                Check("水位壳高度常量回 26 (=17×1.5) 且仍用它",
+                    mf.Contains(needleH + " = 26") && mf.Contains("FixedHeight = " + needleH));
+                Check("紧凑系数撤除 (CompactScale = 0f, 回标准字号)", mf.Contains(needleCompact + " = 0f"));
+                Check("清除日志按钮字号回 9F", mf.Contains("Microsoft YaHei UI\", 9F"));
+                Check("徽章关紧凑 (放大回原尺寸)", cards.Contains("Compact = false"));
+                Check("紧凑机制代码保留 (供以后再用)",
                     ctl.Contains(needleCompact) && ctl.Contains("NumFontCompact") && ctl.Contains("ArrowWidthPx"));
             }
             catch (Exception ex)
