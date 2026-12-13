@@ -39,6 +39,35 @@ namespace StereoSplitter
         public bool NoSignal;
         /// <summary>每次采到的延迟 (毫秒)。多轮取中位数, 单次抖动不左右结果。</summary>
         public readonly List<double> Samples = new List<double>();
+
+        // ---- 批233: 平衡音量 (与延迟同一次测量得到, 不额外发声) ----
+        /// <summary>卡片上当前的音量百分比 (0~100), 由主窗口填。</summary>
+        public int CurrentVolumePercent = 100;
+        /// <summary>
+        /// 这一路的卡片主音量是否由**设备端点**承载 (主窗口按 EndpointVolumeAvailable 填)。
+        /// <para>为什么这件事决定算法: 校准是把扫频**直接**送进端点, 绕过了路由矩阵 ——
+        /// 端点音量在读数里, 混音增益不在。承载者是混音增益时必须按 20·log10(pct/100)
+        /// 把这一段的衰减解析补回去, 否则这一路会显得比实际安静。</para>
+        /// </summary>
+        public bool VolumeIsEndpoint;
+        /// <summary>端点音量标尺的 dB 跨度 (100% 对应多少 dB); 混音增益不用它。拿不到时填典型值。</summary>
+        public double VolumeSpanDb = LatencyCalibrationForm.TypicalEndpointSpanDb;
+
+        /// <summary>本路扫频在麦克风处的相对电平 (dB, 中位数); NaN = 没测到。</summary>
+        public double MeasuredDb = double.NaN;
+        /// <summary>本路各段 dB 的极差。大 = 响度读数不稳。</summary>
+        public double SpreadDb;
+        /// <summary>扫频幅度贴满幅 → 可能削顶, 不给音量建议。</summary>
+        public bool Clipped;
+
+        /// <summary>建议音量百分比; 只在 HasVolumeSuggestion 为 true 时有效。</summary>
+        public int SuggestedVolumePercent;
+        /// <summary>建议的调整量 (dB, 负=衰减)。</summary>
+        public double VolumeDeltaDb;
+        /// <summary>这一路是否生成了音量建议。</summary>
+        public bool HasVolumeSuggestion;
+        /// <summary>不给建议的原因, 或"已按上限截断"的说明 (null = 正常)。</summary>
+        public string VolumeNote;
     }
 
     /// <summary>
@@ -89,6 +118,8 @@ namespace StereoSplitter
         /// </summary>
         readonly Func<IList<CalibLane>> rescanLanes;
         readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存
+        /// <summary>批233: (deviceId, 音量%) → 写回卡片音量并保存。null = 该入口不支持写回音量。</summary>
+        readonly Action<string, int> applyVolume;
         /// <summary>实际分流用的输出缓冲档位 (毫秒)。测量必须用同一个值, 否则两路的缓冲差测不准。</summary>
         readonly int outLatencyMs;
         /// <summary>
@@ -136,6 +167,11 @@ namespace StereoSplitter
         /// 测分流链路的延迟 (不需要先选模式再点开始)。左边「开始校准」仍然是原来的直连设备校准。
         /// </summary>
         readonly RoundButton btnSplit = new RoundButton { Text = "分流延迟测量" };
+        /// <summary>
+        /// 批233: 「平衡音量」—— 与「应用建议值」并列的第二个应用动作。分开放的理由与延迟一样:
+        /// 用户可能只想改其中一项, 而延迟改的是链路参数、音量改的是设备端点, 混在一个按钮里没法反悔。
+        /// </summary>
+        readonly RoundButton btnBalance = new RoundButton { Text = "平衡音量" };
         // 批129: 底部「关闭」按钮去掉 —— 标题栏 × 是唯一关闭入口 (Alt+F4 亦可用)。
         readonly LogTextBox txtLog = new LogTextBox();
         /// <summary>批119: 日志圆角壳 (与主窗口同一套): 圆角浅灰框 + 左右对称内衬 + 自绘细滚动条。
@@ -152,6 +188,8 @@ namespace StereoSplitter
         /// </summary>
         int runGen;
         bool applied;
+        /// <summary>批233: 音量建议是否已写回卡片 (与延迟的 <see cref="applied"/> 分开记)。</summary>
+        bool volumeApplied;
         /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 测量中不会被改动。</summary>
         bool measuredThroughSplitter;
         /// <summary>
@@ -166,6 +204,10 @@ namespace StereoSplitter
         string chainDispersionNote;
         /// <summary>批199: 建议值未生成的原因 (null = 正常生成或尚未测); 供 ReportSuggestions 说明。</summary>
         string suggestSkipNote;
+        /// <summary>批233: 音量建议未生成的原因 (null = 正常)。供 ReportVolumeSuggestions 说明。</summary>
+        string volumeSkipNote;
+        /// <summary>批233: 本轮音量平衡的目标电平 (dB, 只用于报告与"还差多少"的说明)。</summary>
+        double volumeTargetDb = double.NaN;
         /// <summary>批165: 表格里「分流总延迟」那一行的下标 (只在合测轮次存在), -1 = 没有该行。</summary>
         int chainRow = -1;
         /// <summary>
@@ -212,12 +254,13 @@ namespace StereoSplitter
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
             Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null,
-            Func<int> currentCaptureRate = null)
+            Func<int> currentCaptureRate = null, Action<string, int> applyVolume = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
             this.rescanLanes = rescanLanes;
             this.applyDelay = applyDelay;
+            this.applyVolume = applyVolume;
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
             this.hostRunning = hostRunning;
             this.parentBounds = parentBounds;
@@ -247,7 +290,10 @@ namespace StereoSplitter
             Padding = new Padding(0, TitleBarDesignHeight, 0, 0);
             // 批135: 默认 400x400 (设计px, Load 时随 DPI 缩放)。400 总高含标题栏,
             // LayoutBody 的 baseH=Dpi.S(399) 只余 1px 增量, 列表/日志布局几乎不变。
-            ClientSize = new Size(400, 400);
+            // 批233: 宽度 400 → 600 —— 新增「音量」列后, 5 列时代的 400 宽会把「状态」「音量」
+            // 两列一起挤到最小宽 (列总宽 = 输出设备 + 3×84 + 120 + 108), 表头文字放不下。
+            // 高度不变: 上版 140 设计px 与日志面板的布局都没动。
+            ClientSize = new Size(600, 400);
             Font = BaseFont;
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -309,6 +355,9 @@ namespace StereoSplitter
             lv.Columns.Add("实测", 84);
             lv.Columns.Add("建议", 84);
             lv.Columns.Add("状态", 120);
+            // 批233: 音量列**追加在状态之后** —— 状态列的 SubItems[4] 是探针与批165 文案的契约,
+            // 插在它前面会把整列错位 (calib 探针直接读 SubItems[4])。
+            lv.Columns.Add("音量", 108);
             LayoutListCols();
             lv.Resize += (s, e) => LayoutListCols();
             // 竖向滚动条出现/消失会改客户区宽 (列总宽没跟着变就会挤出原生横向条 —— 截图里的
@@ -390,6 +439,11 @@ namespace StereoSplitter
             btnSplit.Size = new Size(124, 28);
             btnSplit.Click += (s, e) => ToggleSplitMeasure();
 
+            // 批233: 音量建议与延迟建议分开应用 —— 延迟改链路、音量改设备端点, 混一起没法反悔。
+            btnBalance.Location = new Point(384, 68 + top);
+            btnBalance.Size = new Size(112, 28);
+            btnBalance.Click += (s, e) => ApplyVolumes();
+
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
 
             // 批119: 日志显示对齐主窗口风格 —— 同一款 LogTextBox + RoundLogShell 圆角壳
@@ -415,7 +469,7 @@ namespace StereoSplitter
             txtLog.ContextMenuStrip = BuildLogMenu();
 
             // 按钮换成主窗口同款自绘圆角描边按钮 (白底 + 同一支浅灰边框 + 深灰字)
-            foreach (var b in new[] { btnRescan, btnStart, btnApply, btnSplit })
+            foreach (var b in new[] { btnRescan, btnStart, btnApply, btnSplit, btnBalance })
             {
                 b.Outline = true;
                 b.FillColor = Color.White;
@@ -439,7 +493,7 @@ namespace StereoSplitter
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, lblState,
-                btnStart, btnApply, btnSplit, listShell, seamBar, logShell, titleClose
+                btnStart, btnApply, btnSplit, btnBalance, listShell, seamBar, logShell, titleClose
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
@@ -515,6 +569,8 @@ namespace StereoSplitter
             btnApply.SetBounds(btnStart.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
             // 批163: 「分流延迟测量」是动作按钮, 接在「应用建议值」右边 (与按钮间距同样 8 设计px)。
             btnSplit.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(124), Dpi.S(28));
+            // 批233: 「平衡音量」接在它右边, 同一套间距。
+            btnBalance.SetBounds(btnSplit.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
 
             int bodyTop = btnY + Dpi.S(28) + Dpi.S(10);
             int bodyH = Math.Max(Dpi.S(120), h - bodyTop - Padding.Bottom);
@@ -815,7 +871,10 @@ namespace StereoSplitter
         bool colsAdjusting;     // LayoutListCols 自己设宽也触发 ColumnWidthChanged, 别误记成用户拖动
         bool colsBalancing;     // 批126: 钳位设宽是嵌套触发, 别再进来递归/误记
         bool colsBalanceQueued; // 批126: 补差已排队 (每像素拖动只排一次, 最新差值覆盖)
-        readonly int[] balanceWidths = new int[5];   // 批127: 排队的补差目标 (每列; -1=不变, 级联分配)
+        /// <summary>批233: 列表列数 (输出设备 / 当前延迟 / 实测 / 建议 / 状态 / 音量)。
+        /// 原本 5 这个字面量散落在补差与列宽分配里 8 处, 加一列时逐处改容易漏 —— 统一提到这里。</summary>
+        const int ColCount = 6;
+        readonly int[] balanceWidths = new int[ColCount];   // 批127: 排队的补差目标 (每列; -1=不变, 级联分配)
 
         /// <summary>
         /// 列最小宽 (批126, 用户: 拖动要有最小限制, 不要遮挡标题) —— 列头文字放得下再
@@ -854,7 +913,7 @@ namespace StereoSplitter
 
         void BalanceCols(int changedIdx, int changedNewWidth)
         {
-            if (lv.Columns.Count < 5) return;
+            if (lv.Columns.Count < ColCount) return;
             // 目标宽 = 视口宽 (原生竖条在时再让一条)。**不能用 HeaderWidthPx**: 横滚激活时
             // LV 把列头子窗口拉宽到与列总宽一致 (跟内容一起滚), 读回来的不再是视口宽,
             // 补差会算出天差值 (实测 dev 多加 +400)。
@@ -862,7 +921,7 @@ namespace StereoSplitter
             if (lv.VBarVisible) W -= SystemInformation.VerticalScrollBarWidth;
             if (W <= 0) return;
             int total = 0;
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < ColCount; i++)
                 total += (i == changedIdx ? changedNewWidth : lv.Columns[i].Width);
             int delta = W - total;            // >0 = 有空隙要填, <0 = 超宽要收
             if (delta == 0) return;
@@ -872,14 +931,14 @@ namespace StereoSplitter
             // 都不影响分隔条跟鼠标走。
             for (int i = 0; i < balanceWidths.Length; i++) balanceWidths[i] = -1;
             int remain = delta;
-            if (changedIdx < 4)
+            if (changedIdx < ColCount - 1)
             {
-                for (int i = changedIdx + 1; i < 5 && remain != 0; i++)
+                for (int i = changedIdx + 1; i < ColCount && remain != 0; i++)
                     remain = GiveToCol(i, remain);
             }
             else
             {
-                for (int i = 3; i >= 0 && remain != 0; i--)
+                for (int i = ColCount - 2; i >= 0 && remain != 0; i--)
                     remain = GiveToCol(i, remain);
             }
             if (colsBalanceQueued) return;    // 已有排队在先, 只更新目标 (最新差值覆盖)
@@ -913,50 +972,53 @@ namespace StereoSplitter
         void LayoutListCols()
         {
             if (colsUser) return;
-            if (lv.Columns.Count < 5 || lv.ClientSize.Width <= 0) return;
+            if (lv.Columns.Count < ColCount || lv.ClientSize.Width <= 0) return;
             // 批130: 用 LV 内部布局宽 (client - 竖条) 做权威 —— 不能用 HeaderWidthPx: 横滚
             // 激活后列头跟着内容滚, 它返回的是列总宽, 窗口再放大时列宽会卡在极限放不回来。
             int target = lv.ClientSize.Width;
             if (lv.VBarVisible) target -= SystemInformation.VerticalScrollBarWidth;
             if (target <= 0) return;
 
-            // 期望宽: 输出设备吃剩余, 数值列 84/84/84, 状态 120。
-            int[] pref = { 0, Dpi.S(84), Dpi.S(84), Dpi.S(84), Dpi.S(120) };
-            int[] minW = new int[5];
-            for (int i = 0; i < 5; i++) minW[i] = ColMinWidth(i);
+            // 期望宽: 输出设备吃剩余, 数值列 84/84/84, 状态 120, 音量 108。
+            int[] pref = { 0, Dpi.S(84), Dpi.S(84), Dpi.S(84), Dpi.S(120), Dpi.S(108) };
+            int[] minW = new int[ColCount];
+            for (int i = 0; i < ColCount; i++) minW[i] = ColMinWidth(i);
             minW[0] = Math.Max(minW[0], Dpi.S(80));   // 输出设备保留原来的最小宽
-            int fixedW = pref[1] + pref[2] + pref[3] + pref[4];
+            // 批233: 固定列总宽按列数循环累加 —— 原来写死 pref[1..4], 加一列后这里少算 108px,
+            // 「输出设备」会把那 108px 吃进自己, 新列被压成 0 宽。
+            int fixedW = 0;
+            for (int i = 1; i < ColCount; i++) fixedW += pref[i];
             pref[0] = Math.Max(minW[0], target - fixedW);
 
             int sumPref = 0, sumMin = 0;
-            for (int i = 0; i < 5; i++) { sumPref += pref[i]; sumMin += minW[i]; }
-            int[] w = new int[5];
+            for (int i = 0; i < ColCount; i++) { sumPref += pref[i]; sumMin += minW[i]; }
+            int[] w = new int[ColCount];
 
             if (target >= sumPref)
             {
                 // 窗口够宽: 输出设备吃全部剩余, 其余按基准。
                 w[0] = target - fixedW;
-                for (int i = 1; i < 5; i++) w[i] = pref[i];
+                for (int i = 1; i < ColCount; i++) w[i] = pref[i];
             }
             else if (target <= sumMin)
             {
                 // 批130: 连最小宽都放不下 —— 所有列压到极限 (分隔条推到底), 列总宽 > 视口
                 // 才交给横向滚动条。即"先缩分隔条到极限, 再用横滚"。
-                for (int i = 0; i < 5; i++) w[i] = minW[i];
+                for (int i = 0; i < ColCount; i++) w[i] = minW[i];
             }
             else
             {
                 // 窗口变窄但还没到极限: 按各列可压空间等比例分摊压缩量, 钳到最小宽;
                 // 一轮里压到极限的列退出, 剩余的压缩量下一轮分给别的列。
-                for (int i = 0; i < 5; i++) w[i] = pref[i];
+                for (int i = 0; i < ColCount; i++) w[i] = pref[i];
                 int remain = sumPref - target;
-                for (int pass = 0; pass < 5 && remain > 0; pass++)
+                for (int pass = 0; pass < ColCount && remain > 0; pass++)
                 {
                     int pool = 0;
-                    for (int i = 0; i < 5; i++) if (w[i] > minW[i]) pool += w[i] - minW[i];
+                    for (int i = 0; i < ColCount; i++) if (w[i] > minW[i]) pool += w[i] - minW[i];
                     if (pool <= 0) break;
                     int eaten = 0;
-                    for (int i = 0; i < 5; i++)
+                    for (int i = 0; i < ColCount; i++)
                     {
                         if (w[i] <= minW[i]) continue;
                         int share = (int)Math.Round((double)(w[i] - minW[i]) * remain / pool);
@@ -968,11 +1030,23 @@ namespace StereoSplitter
                     remain -= eaten;
                     if (eaten == 0) break;
                 }
+                // 批233: 每列按四舍五入分摊, 残差会留下一两个像素 —— 6 列时实测多出 5px,
+                // 列总宽仍超视口, 原生横向滚动条于是"本该没有却出现"(HFLIP 探针抓到的正是它)。
+                // 把残差再从"可压空间最大的列"身上一点点扣掉, 保证列总宽精确等于视口。
+                for (int guard = 0; guard < ColCount * 4 && remain > 0; guard++)
+                {
+                    int pick = -1;
+                    for (int i = 0; i < ColCount; i++)
+                        if (w[i] > minW[i] && (pick < 0 || w[i] - minW[i] > w[pick] - minW[pick])) pick = i;
+                    if (pick < 0) break;
+                    w[pick]--;
+                    remain--;
+                }
             }
             colsAdjusting = true;
             try
             {
-                for (int i = 0; i < 5; i++) lv.Columns[i].Width = w[i];
+                for (int i = 0; i < ColCount; i++) lv.Columns[i].Width = w[i];
             }
             finally { colsAdjusting = false; }
         }
@@ -1153,6 +1227,8 @@ namespace StereoSplitter
                     it.SubItems.Add("-");
                     // 批165: 合测轮次各路不单独出声, 状态直接写明 (原来统一"见日志(合计)")。
                     it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "待测");
+                    // 批233: 音量列 (第 6 列)。合测模式所有路一起发声, 分不出单路 → 不给音量建议。
+                    it.SubItems.Add(measuredThroughSplitter ? "合测不分路" : "-");
                     lv.Items.Add(it);
                 }
                 // 批165: 合测轮次在表尾加一行「分流总延迟」—— 链路总延迟落到表格的「实测」列,
@@ -1164,6 +1240,7 @@ namespace StereoSplitter
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
                     it.SubItems.Add("待测");
+                    it.SubItems.Add("-");        // 批233: 音量列
                     lv.Items.Add(it);
                     chainRow = lv.Items.Count - 1;
                 }
@@ -1186,6 +1263,19 @@ namespace StereoSplitter
             it.SubItems[3].Text = l.HasSuggestion ? (l.SuggestedMs + " ms")
                 : (l.QualityNote != null ? "不稳·重测" : "-");
             it.SubItems[4].Text = RowStateText(l);
+            if (it.SubItems.Count > 5) it.SubItems[5].Text = VolumeCellText(l);
+        }
+
+        /// <summary>
+        /// 批233: 音量列的文字。列只有 108 设计px, 只放结论 —— 原因、残余误差、换算比例都写日志。
+        /// </summary>
+        string VolumeCellText(CalibLane l)
+        {
+            if (!l.HasVolumeSuggestion) return l.VolumeNote ?? "—";
+            if (volumeApplied) return l.SuggestedVolumePercent + "% 已写入";
+            if (l.SuggestedVolumePercent == l.CurrentVolumePercent) return "已平衡";
+            return l.SuggestedVolumePercent + "%（" + l.VolumeDeltaDb.ToString("+0.0;-0.0") + "dB）" +
+                (l.VolumeNote != null ? "*" : "");
         }
 
         /// <summary>
@@ -1241,8 +1331,8 @@ namespace StereoSplitter
 
         void RefreshState()
         {
-            if (measuring) return;
-            if (mics.Count == 0) return;
+            if (measuring) { if (btnBalance != null) btnBalance.Enabled = false; return; }
+            if (mics.Count == 0) { if (btnBalance != null) btnBalance.Enabled = false; return; }
             int valid = 0;
             for (int i = 0; i < lanes.Count; i++) if (!double.IsNaN(lanes[i].MeasuredMs)) valid++;
             // 批162: 分流延迟测量是纯测量 —— 只报链路实测总延迟, 不算建议值、也不让应用。
@@ -1270,6 +1360,16 @@ namespace StereoSplitter
                         ? "已算出建议值，点「应用建议值」写入卡片（分流运行中，立即生效）。"
                         : "已算出建议值，点「应用建议值」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。"));
                 btnApply.Enabled = !applied && changes > 0;
+                // 批233: 音量建议也在这句状态里点一下数量 —— 不然用户只看到延迟"无需改动",
+                // 不会注意到右边还有一个待应用的音量建议。
+                int volChanges = 0;
+                for (int i = 0; i < lanes.Count; i++)
+                    if (lanes[i].HasVolumeSuggestion &&
+                        lanes[i].SuggestedVolumePercent != lanes[i].CurrentVolumePercent) volChanges++;
+                if (volChanges > 0)
+                    lblState.Text += " 音量建议调整 " + volChanges + " 路。";
+                else if (volumeApplied)
+                    lblState.Text += " 音量建议已写入。";
             }
             else
             {
@@ -1281,6 +1381,8 @@ namespace StereoSplitter
             }
             btnStart.Enabled = mics.Count > 0;
             btnSplit.Enabled = true;
+            // 批233: 「平衡音量」的可用性由"有没有待调的路"决定, 与延迟建议互不影响。
+            RefreshBalanceButton();
         }
 
         void Append(string line)
@@ -1373,6 +1475,8 @@ namespace StereoSplitter
             cmbMic.Enabled = !on;
             btnRescan.Enabled = !on;
             if (on) btnApply.Enabled = false;
+            // 批233: 测量期间不能写回音量 (会和采集线程打架, 与延迟同一条规矩)。
+            if (on && btnBalance != null) btnBalance.Enabled = false;
         }
 
         void StartMeasure(bool split)
@@ -1408,8 +1512,18 @@ namespace StereoSplitter
                 lanes[i].Converged = true;
                 lanes[i].DispersionNote = null;
                 lanes[i].Samples.Clear();
+                // 批233: 音量建议与延迟建议同源, 每轮一起清。
+                lanes[i].MeasuredDb = double.NaN;
+                lanes[i].SpreadDb = 0;
+                lanes[i].Clipped = false;
+                lanes[i].HasVolumeSuggestion = false;
+                lanes[i].SuggestedVolumePercent = lanes[i].CurrentVolumePercent;
+                lanes[i].VolumeDeltaDb = 0;
+                lanes[i].VolumeNote = null;
             }
             applied = false;
+            volumeApplied = false;
+            volumeSkipNote = null;
             FillLanes();
 
             runGen++;
@@ -1474,6 +1588,10 @@ namespace StereoSplitter
                     lane.DispersionNote = m.DispersionNote;
                     lane.Samples.Clear();
                     lane.Samples.AddRange(m.Samples);
+                    // 批233: 响度读数 (与延迟同一次发声得到的, 不额外播放)。
+                    lane.MeasuredDb = m.ChirpDb;
+                    lane.SpreadDb = m.SpreadDb;
+                    lane.Clipped = m.Clipped;
                     measured++;
                     PostRun(gen, delegate
                     {
@@ -1489,6 +1607,12 @@ namespace StereoSplitter
                                 " 段；" + m.DispersionNote);
                         if (!m.Converged)
                             Append("[预热不足] " + lane.Display + ": " + m.DispersionNote);
+                        // 批233: 响度读数一并打印 (只报相对量, 绝对值含麦克风灵敏度, 没有意义)。
+                        if (!double.IsNaN(m.ChirpDb))
+                        {
+                            Append("响度: " + m.ChirpDb.ToString("0.0") + " dB (各段极差 " +
+                                m.SpreadDb.ToString("0.0") + " dB)" + (m.Clipped ? "；扫频贴近满幅，可能削顶" : ""));
+                        }
                         // 批206: 播放条件必须写进日志 —— 校准读数只有在"与真实输出同一条件"下才可直接采用。
                         if (!string.IsNullOrEmpty(m.RenderUsed)) Append("播放条件: " + m.RenderUsed);
                         if (!string.IsNullOrEmpty(m.RenderNote))
@@ -1580,7 +1704,12 @@ namespace StereoSplitter
                 }
 
                 // 批162: 分流延迟测量 = 纯测量 —— 只报各路到达延迟, 不算建议值、不写任何设置。
-                if (!measuredThroughSplitter) ComputeSuggestions();
+                // 批233: 音量建议同样只在直连模式生成 (合测所有路一起发声, 分不出单路)。
+                if (!measuredThroughSplitter)
+                {
+                    ComputeSuggestions();
+                    ComputeVolumeSuggestions();
+                }
 
                 PostRun(gen, delegate
                 {
@@ -1590,7 +1719,11 @@ namespace StereoSplitter
                         MarkAggregateRows();
                         ReportThroughMeasurement();
                     }
-                    else ReportSuggestions();
+                    else
+                    {
+                        ReportSuggestions();
+                        ReportVolumeSuggestions();
+                    }
                     RefreshState();
                 });
             }
@@ -1693,6 +1826,154 @@ namespace StereoSplitter
         /// 建议却给了值"的自相矛盾出现在同一行里。
         /// </summary>
         internal const double MaxSuggestSpreadMs = 10.0;
+
+        // ---- 批233: 平衡音量 ----
+        /// <summary>
+        /// 典型 Windows 端点音量标尺: 0 → 100% 约 65.25dB。拿不到设备自己的量程时按它换算,
+        /// 并在日志里注明 —— 换算比例直接决定"−3dB 到底走几个百分点", 不能悄悄猜。
+        /// </summary>
+        internal const double TypicalEndpointSpanDb = 65.25;
+        /// <summary>路间响度差超过这个值就不给建议: 多半是某路音量设得太低, 或读数不可信。</summary>
+        internal const double MaxVolumeSpreadDb = 24.0;
+        /// <summary>单次调整上限 (dB)。防止一条坏读数把某一路直接摁到 0%。</summary>
+        internal const double MaxVolumeTrimDb = 12.0;
+        /// <summary>本路各段 dB 极差门槛: 超过它说明响度读数本身不稳, 不给建议。</summary>
+        internal const double MaxVolumeTakeSpreadDb = 3.0;
+        /// <summary>小于这个差就算"已平衡" (百分比量化本身约 0.65dB 一格)。</summary>
+        internal const double VolumeMatchToleranceDb = 0.5;
+
+        /// <summary>端点音量标尺: 一个百分点等于多少 dB。</summary>
+        internal static double DbPerPercent(double spanDb)
+        {
+            if (double.IsNaN(spanDb) || spanDb < 1.0) spanDb = TypicalEndpointSpanDb;
+            return spanDb / 100.0;
+        }
+
+        /// <summary>
+        /// 这一路的"实际相对电平"。
+        /// <para>端点承载时校准播放里已经含了它, 读数直接可用; 混音增益则**不在**读数里
+        /// (扫频直接送进端点, 绕过了路由矩阵), 必须按 20·log10(pct/100) 补回来 ——
+        /// 否则"卡片音量 50%"的那一路会被当成比实际响 6dB。</para>
+        /// </summary>
+        internal static double EffectiveDb(double measuredDb, int volPercent, bool endpointCarrier)
+        {
+            if (double.IsNaN(measuredDb) || double.IsInfinity(measuredDb)) return double.NaN;
+            if (endpointCarrier) return measuredDb;
+            double g = Math.Max(1, Math.Min(100, volPercent)) / 100.0;
+            return measuredDb + 20.0 * Math.Log10(g);
+        }
+
+        /// <summary>
+        /// 该路从当前百分比还能往上加多少 dB。
+        /// <para>端点按 dB 线性、混音增益按线性幅度 —— 两者是不同的尺子, 这里各按各的算。</para>
+        /// </summary>
+        internal static double HeadroomDb(int volPercent, bool endpointCarrier, double spanDb)
+        {
+            int p = Math.Max(0, Math.Min(100, volPercent));
+            if (p >= 100) return 0;
+            if (endpointCarrier) return (100 - p) * DbPerPercent(spanDb);
+            return 20.0 * Math.Log10(100.0 / Math.Max(1, p));
+        }
+
+        /// <summary>把 dB 调整落到百分比上 —— <see cref="HeadroomDb"/> 那把尺子的逆运算。</summary>
+        internal static int ApplyVolumeTrim(int volPercent, double deltaDb, bool endpointCarrier, double spanDb)
+        {
+            int p = Math.Max(0, Math.Min(100, volPercent));
+            double np = endpointCarrier
+                ? p + deltaDb / DbPerPercent(spanDb)
+                : Math.Max(1, p) * Math.Pow(10.0, deltaDb / 20.0);
+            int r = (int)Math.Round(np);
+            if (r < 0) r = 0;
+            if (r > 100) r = 100;
+            return r;
+        }
+
+        /// <summary>
+        /// 平衡音量: 给出每一路的建议百分比。返回 false 时 <paramref name="note"/> 说明为什么不做。
+        ///
+        /// <para><b>基准为什么取中位数、再被"提升上限"夹一次</b>: 只以"最安静的一路"为基准,
+        /// 等于把所有路都往下压, 整体白白变轻; 只以"最响的一路"为基准, 又要给安静的那几路
+        /// 提升, 可能撞 100% 上限。取中位数两头都有, 再被"任一路还能加到的上限"夹住 ——
+        /// 目标一降, 其余路的提升需求只会更小, 所以夹一次就收敛, 不需要迭代。</para>
+        ///
+        /// <para><b>为什么给提升不加防削顶</b>: 各路放的是同一份内容, 被提升的那一路最多提到
+        /// 与当前最响那一路同电平, 不构成新的削顶风险。真正该防的是**读数**削顶, 那由
+        /// <c>CalibLane.Clipped</c> 在输入端拦住。</para>
+        ///
+        /// <para><paramref name="effectiveDb"/> 里 NaN = 这一路不参与 (读数不稳/未测到)。</para>
+        /// </summary>
+        internal static bool BalanceVolumes(double[] effectiveDb, int[] percent, bool[] endpointCarrier,
+            double[] spanDb, out int[] suggestedPercent, out double targetDb, out string note)
+        {
+            suggestedPercent = null;
+            targetDb = double.NaN;
+            note = null;
+            if (effectiveDb == null || percent == null || endpointCarrier == null || spanDb == null)
+            {
+                note = "内部数据缺失，未生成音量建议。";
+                return false;
+            }
+
+            int n = Math.Min(Math.Min(effectiveDb.Length, percent.Length),
+                Math.Min(endpointCarrier.Length, spanDb.Length));
+            var idx = new List<int>(n);
+            for (int i = 0; i < n; i++)
+            {
+                if (double.IsNaN(effectiveDb[i]) || double.IsInfinity(effectiveDb[i])) continue;
+                if (percent[i] <= 0) continue;      // 音量 0% = 这一路根本没声, 无从平衡
+                idx.Add(i);
+            }
+            if (idx.Count < 2)
+            {
+                note = "可信读数不足 2 路 (" + idx.Count + " 路), 无法互相比对音量。";
+                return false;
+            }
+
+            double lo = double.MaxValue, hi = double.MinValue;
+            for (int k = 0; k < idx.Count; k++)
+            {
+                double v = effectiveDb[idx[k]];
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            if (hi - lo > MaxVolumeSpreadDb)
+            {
+                note = "各路响度差 " + (hi - lo).ToString("0.0") + " dB，超过 " +
+                    MaxVolumeSpreadDb.ToString("0") + " dB：多半是某一路音量设得太低，或某一路读数不可信。" +
+                    "请先把各路音量大致调平再校准。";
+                return false;
+            }
+
+            // 基准 = 中位数; 再被"任一路还能加到的上限"夹住 (只需要考虑要提升的那几路)。
+            var sorted = new double[idx.Count];
+            for (int k = 0; k < idx.Count; k++) sorted[k] = effectiveDb[idx[k]];
+            Array.Sort(sorted);
+            double med = sorted.Length % 2 == 1
+                ? sorted[sorted.Length / 2]
+                : 0.5 * (sorted[sorted.Length / 2 - 1] + sorted[sorted.Length / 2]);
+            double cap = double.MaxValue;
+            for (int k = 0; k < idx.Count; k++)
+            {
+                int i = idx[k];
+                double maxReachable = effectiveDb[i] + HeadroomDb(percent[i], endpointCarrier[i], spanDb[i]);
+                if (maxReachable < cap) cap = maxReachable;
+            }
+            targetDb = Math.Min(med, cap);
+
+            var outp = new int[n];
+            for (int i = 0; i < n; i++) outp[i] = percent[i];
+            for (int k = 0; k < idx.Count; k++)
+            {
+                int i = idx[k];
+                double d = targetDb - effectiveDb[i];
+                if (d > MaxVolumeTrimDb) d = MaxVolumeTrimDb;
+                else if (d < -MaxVolumeTrimDb) d = -MaxVolumeTrimDb;
+                if (Math.Abs(d) < VolumeMatchToleranceDb) continue;
+                outp[i] = ApplyVolumeTrim(percent[i], d, endpointCarrier[i], spanDb[i]);
+            }
+            suggestedPercent = outp;
+            return true;
+        }
 
         /// <summary>质量门: 该路读数是否可信到能生成建议值/参与基准。NaN 一律不可信。</summary>
         internal static bool SuggestionQualityOk(double confidence, double spreadMs)
@@ -1811,6 +2092,134 @@ namespace StereoSplitter
                 "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
         }
 
+        /// <summary>
+        /// 批233: 用本轮的延迟测量顺手算出音量建议。
+        ///
+        /// <para><b>为什么可以"顺手"</b>: 校准对每一路放的是**同一个模板、同一个数字增益**,
+        /// 麦克风也在同一位置, 所以各路扫频幅度的比值就是"设备增益 × 声学路径"的比值 ——
+        /// 正是要平衡的量。不额外发声, 不多花时间, 也不用再吵一次。</para>
+        ///
+        /// <para><b>为什么音量 0%、削顶、读数不稳的路连基准都不能参与</b>: 一个偏低的读数会被
+        /// 判成"这一路很安静", 目标电平随之被拉低, 结果是其余健康的那些路被冤枉衰减。</para>
+        /// </summary>
+        void ComputeVolumeSuggestions()
+        {
+            int n = lanes.Count;
+            var db = new double[n];
+            var pct = new int[n];
+            var ep = new bool[n];
+            var span = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                CalibLane l = lanes[i];
+                l.HasVolumeSuggestion = false;
+                l.SuggestedVolumePercent = l.CurrentVolumePercent;
+                l.VolumeDeltaDb = 0;
+                l.VolumeNote = null;
+                db[i] = double.NaN;
+                pct[i] = Math.Max(0, Math.Min(100, l.CurrentVolumePercent));
+                ep[i] = l.VolumeIsEndpoint;
+                span[i] = l.VolumeSpanDb;
+
+                if (double.IsNaN(l.MeasuredDb)) { l.VolumeNote = "未测到"; continue; }
+                if (!l.Converged) { l.VolumeNote = "预热不足"; continue; }
+                if (!SuggestionQualityOk(l.Confidence, l.SpreadMs, l.Converged)) { l.VolumeNote = "读数不稳"; continue; }
+                if (l.SpreadDb > MaxVolumeTakeSpreadDb) { l.VolumeNote = "响度不稳"; continue; }
+                if (l.Clipped) { l.VolumeNote = "扫频削顶"; continue; }
+                if (l.CurrentVolumePercent <= 0) { l.VolumeNote = "音量为0%"; continue; }
+
+                db[i] = EffectiveDb(l.MeasuredDb, l.CurrentVolumePercent, l.VolumeIsEndpoint);
+            }
+
+            int[] sug;
+            double target;
+            string note;
+            if (!BalanceVolumes(db, pct, ep, span, out sug, out target, out note))
+            {
+                volumeSkipNote = note;
+                volumeTargetDb = double.NaN;
+                return;
+            }
+            volumeSkipNote = null;
+            volumeTargetDb = target;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (double.IsNaN(db[i])) continue;
+                CalibLane l = lanes[i];
+                l.SuggestedVolumePercent = sug[i];
+                l.HasVolumeSuggestion = true;
+                // 报出去的调整量按**百分比真正落到的**换算, 不按理论目标 —— 百分比是整数
+                // (端点约 0.65dB 一格), 还可能被 ±上限截断, 两者都会让"说出来的 dB"与
+                // "实际改了多少"对不上。
+                double applied = l.VolumeIsEndpoint
+                    ? (sug[i] - l.CurrentVolumePercent) * DbPerPercent(l.VolumeSpanDb)
+                    : 20.0 * Math.Log10(Math.Max(1, sug[i]) / (double)Math.Max(1, l.CurrentVolumePercent));
+                l.VolumeDeltaDb = applied;
+                double want = target - db[i];
+                if (Math.Abs(want) > MaxVolumeTrimDb)
+                    l.VolumeNote = "已按 ±" + MaxVolumeTrimDb.ToString("0") + "dB 上限调整，仍差 " +
+                        (want - applied).ToString("+0.0;-0.0") + " dB";
+            }
+        }
+
+        /// <summary>批233: 音量建议的报告 (日志)。只说结论与依据, 不重复每路的状态码。</summary>
+        void ReportVolumeSuggestions()
+        {
+            int valid = 0, changes = 0;
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                if (!l.HasVolumeSuggestion) continue;
+                valid++;
+                if (l.SuggestedVolumePercent != l.CurrentVolumePercent) changes++;
+            }
+            if (valid == 0)
+            {
+                if (volumeSkipNote != null) Append("平衡音量: " + volumeSkipNote);
+                return;
+            }
+
+            Append("平衡音量（同一次测量顺带得到，不额外发声）：比较各路扫频在麦克风处的幅度，只平衡相对差，"
+                + "不改变各路内容本身。");
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                if (!l.HasVolumeSuggestion)
+                {
+                    if (l.VolumeNote != null)
+                        Append(l.Display + ": 未生成音量建议（" + l.VolumeNote + "）");
+                    continue;
+                }
+                int diff = l.SuggestedVolumePercent - l.CurrentVolumePercent;
+                Append(string.Format("{0}: 音量 {1}% → {2}%（{3:0.0}dB 相对基准）",
+                    l.Display, l.CurrentVolumePercent, l.SuggestedVolumePercent, l.VolumeDeltaDb)
+                    + (diff == 0 ? "，已平衡" : "")
+                    + (l.VolumeNote != null ? "；" + l.VolumeNote : ""));
+            }
+            if (volumeSkipNote != null) Append(volumeSkipNote);
+            if (changes == 0)
+            {
+                Append("各路响度本来就一致，不需要调整音量。");
+            }
+            else
+            {
+                Append("点「平衡音量」写入各路卡片音量（走卡片音量滑条同一条路径，含存盘）。" +
+                    "端点承载的卡片按 dB 换算，混音增益的卡片按线性幅度换算 —— 两种尺子不同，已分别处理。");
+                // 只有拿不到设备量程时才需要提示"用了典型值"。
+                bool assumed = false;
+                for (int i = 0; i < lanes.Count; i++)
+                    if (lanes[i].HasVolumeSuggestion && lanes[i].VolumeIsEndpoint &&
+                        Math.Abs(lanes[i].VolumeSpanDb - TypicalEndpointSpanDb) < 1e-9) assumed = true;
+                if (assumed)
+                    Append("注: 有设备的端点音量量程读不到，按典型 " + TypicalEndpointSpanDb.ToString("0.00") +
+                        "dB 换算（0→100%）；若听感差一口气，可手动微调后重测。");
+            }
+            Append("提示: 平衡音量不改变总音量太多 —— 目标取各路中位电平，只会把偏响的压下来、"
+                + "偏轻的提上去，两端都受设备音量上限约束。");
+        }
+
+        /// <summary>批199/233: 延迟建议的报告 (原 ReportSuggestions, 补回被插入块遮掉的签名)。</summary>
         void ReportSuggestions()
         {
             Append("建议值按「直连设备」计算：以实测最慢的一路为基准。");
@@ -1870,6 +2279,67 @@ namespace StereoSplitter
             for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
             Append(n == 0 ? "建议值与当前一致, 无需改动。" : "已写入 " + n + " 路的延迟值。");
             RefreshState();
+        }
+
+        /// <summary>
+        /// 批233: 把音量建议写回卡片。走的是与用户拖卡片音量滑条**同一条**路径 (主窗口回调),
+        /// 因此端点音量/混音增益的归属、存盘、运行期热更新都由既有逻辑决定, 这里不另开写入通道。
+        /// </summary>
+        void ApplyVolumes()
+        {
+            if (applyVolume == null)
+            {
+                Append("[跳过] 从当前入口打开的校准窗不提供音量写回（没有卡片音量通道）。");
+                return;
+            }
+            int n = 0;
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                if (!l.HasVolumeSuggestion) continue;
+                if (l.SuggestedVolumePercent == l.CurrentVolumePercent) continue;
+                try
+                {
+                    applyVolume(l.DeviceId, l.SuggestedVolumePercent);
+                    l.CurrentVolumePercent = l.SuggestedVolumePercent;
+                    n++;
+                }
+                catch (Exception ex)
+                {
+                    Append("[写入失败] " + l.Display + " 音量: " + ex.Message);
+                }
+            }
+            // 与延迟一致: 点过就算"已确认", 哪怕算出来的建议刚好等于当前值。
+            bool any = false;
+            for (int i = 0; i < lanes.Count; i++) if (lanes[i].HasVolumeSuggestion) any = true;
+            volumeApplied = any;
+            for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
+            Append(n == 0 ? "音量建议与当前一致，无需改动。" : "已写入 " + n + " 路的音量。");
+            Append(hostRunning
+                ? "音量已生效（分流运行中，端点/增益立即改动）。"
+                : "音量已写入卡片；分流未运行，端点音量会在下次启动分流时按新值写入。");
+            Append("建议听一遍再决定是否微调: 平衡音量只对本次麦克风位置成立, 换摆位要重测。");
+            RefreshState();
+        }
+
+        /// <summary>批233: 「平衡音量」的可点条件 —— 有建议、且确有路需要改、且不在测量中。</summary>
+        void RefreshBalanceButton()
+        {
+            if (btnBalance == null) return;
+            bool any = false;
+            if (applyVolume != null && !volumeApplied)
+            {
+                for (int i = 0; i < lanes.Count; i++)
+                {
+                    CalibLane l = lanes[i];
+                    if (l.HasVolumeSuggestion && l.SuggestedVolumePercent != l.CurrentVolumePercent)
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            btnBalance.Enabled = any && !measuring && mics.Count > 0;
         }
     }
 }

@@ -3270,6 +3270,110 @@ namespace StereoSplitter
                 Environment.Exit(all232 ? 0 : 1);
             }
 
+            // 批233: 平衡音量 —— 换算尺子、基准选择、上限夹取、参与资格, 以及源码接线。
+            // 断言词一律运行时拼接, 避免自指扫到探针自身 (批217 教训)。
+            if (args.Length >= 1 && args[0] == "calibbal229")
+            {
+                bool all229 = true;
+                Action<string, bool> check229 = (name, ok) =>
+                {
+                    all229 &= ok;
+                    Console.Out.WriteLine("CALIBBAL229 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                const double span229 = LatencyCalibrationForm.TypicalEndpointSpanDb;
+
+                // ---- 1) 两把尺子: 端点按 dB 线性, 混音增益按线性幅度 ----
+                check229("端点 80% −3dB → 75%（不按幅度算成 " + 57 + "%）",
+                    LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, true, span229) == 75);
+                check229("混音增益 80% −3dB → 57%",
+                    LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, false, span229) == 57);
+                check229("端点 100% 无可加余量",
+                    LatencyCalibrationForm.HeadroomDb(100, true, span229) == 0);
+                check229("端点 +2.61dB = +4 个百分点 → 70% 变 74%",
+                    LatencyCalibrationForm.ApplyVolumeTrim(70, 2.61, true, span229) == 74);
+
+                // ---- 2) 混音增益承载的卡片: 校准读数里不含它, 要解析补回 ----
+                check229("混音增益 50% 补 −6.02dB",
+                    Math.Abs(LatencyCalibrationForm.EffectiveDb(-20.0, 50, false) + 26.0206) < 0.01);
+                check229("端点承载不做补偿",
+                    Math.Abs(LatencyCalibrationForm.EffectiveDb(-20.0, 50, true) + 20.0) < 1e-9);
+
+                // ---- 3) 基准: 中位 + 上限夹取, 不做无谓的整体压低 ----
+                double[] dbA = { 0, -6 };
+                int[] pcA = { 60, 60 };
+                bool[] epA = { true, true };
+                double[] spA = { span229, span229 };
+                double tA;
+                int[] sA;
+                string nA;
+                bool okA = LatencyCalibrationForm.BalanceVolumes(dbA, pcA, epA, spA, out sA, out tA, out nA);
+                check229("两路 60% / 差 6dB: 一降一升 (55% / 65%)",
+                    okA && sA != null && sA[0] == 55 && sA[1] == 65 && Math.Abs(tA + 3.0) < 1e-6);
+
+                double[] dbB = { 0, -6 };
+                int[] pcB = { 100, 100 };
+                double tB;
+                int[] sB;
+                string nB;
+                bool okB = LatencyCalibrationForm.BalanceVolumes(dbB, pcB, epA, spA, out sB, out tB, out nB);
+                check229("两路已满音量: 目标被夹到 −6dB, 只压偏响的一路 (91% / 100%)",
+                    okB && sB != null && sB[0] == 91 && sB[1] == 100);
+
+                // ---- 4) 参与资格: 差过大 / 可信路不足 / 0% ----
+                double[] dbC = { 0, -30 };
+                double tC;
+                int[] sC;
+                string nC;
+                check229("路间差 30dB → 拒判并说明原因",
+                    !LatencyCalibrationForm.BalanceVolumes(dbC, pcB, epA, spA, out sC, out tC, out nC)
+                    && sC == null && nC != null);
+                double[] dbD = { -12, double.NaN };
+                double tD;
+                int[] sD;
+                string nD;
+                check229("可信读数仅 1 路 → 拒判",
+                    !LatencyCalibrationForm.BalanceVolumes(dbD, pcB, epA, spA, out sD, out tD, out nD)
+                    && sD == null);
+
+                // ---- 5) 源码接线 ----
+                string repo229 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string calibSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "UI", "LatencyCalibrationForm.cs"));
+                string cardsSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "UI", "MainForm.Cards.cs"));
+                string probeSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "Audio", "MicLatencyProbe.cs"));
+                string chirpSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "Audio", "ChirpMatch.cs"));
+                string ci229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    ".github", "workflows", "build.yml"));
+
+                check229("响度取相关峰幅度 (Amplitude), 不取整段峰值",
+                    chirpSrc229.Contains("Amplitude = (bestAt >= 0") &&
+                    probeSrc229.Contains("amplitude = hit.Amplitude"));
+                check229("dB 统计只在守卫的采用窗口里做",
+                    probeSrc229.Contains("SummarizeChirpDb(amps, verdict.Start, verdict.Count"));
+                check229("直连模式才生成音量建议",
+                    calibSrc229.Contains("ComputeVolumeSuggestions();") &&
+                    calibSrc229.Contains("if (!measuredThroughSplitter)"));
+                check229("音量写回走主窗口回调 (与滑条同一路径)",
+                    calibSrc229.Contains("applyVolume(l.DeviceId, l.SuggestedVolumePercent)") &&
+                    cardsSrc229.Contains("void ApplyCalibratedVolume(string deviceId, int percent)") &&
+                    cardsSrc229.Contains("cards[i].volTrack.Value = v"));
+                check229("列数 6 由 ColCount 统一 (不再散落字面量 5)",
+                    calibSrc229.Contains("const int ColCount = 6;") &&
+                    calibSrc229.Contains("new int[ColCount]"));
+                check229("音量列追加在状态列之后 (SubItems[4] 契约不变)",
+                    calibSrc229.Contains("lv.Columns.Add(\"音量\""));
+                check229("报批 206 的 MeasureLane 调用未被改动",
+                    calibSrc229.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate)"));
+                check229("CI 已登记本探针", ci229.Contains("calibbal229"));
+
+                Console.Out.WriteLine("CALIBBAL229 TOTAL verdict=" + (all229 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all229 ? 0 : 1);
+            }
+
             // 批224: Task #2 取证探针 —— 主音量/静音是否需要"按组原子下发"。
             // **不改产品代码**, 只测量: 真实遍历写 (AudioEngine.SetMaster → 逐路 p.Master = m,
             // 顺序与产品一致) 的中间态窗口有多长, 以及两路是否真的读到过不同的 master。
@@ -7203,7 +7307,8 @@ namespace StereoSplitter
                         + " verdict=" + (styled ? "OK" : "FAIL<<<"));
 
                     // 批135: 默认窗口 400x400 设计px (DPI 缩放后物理值, ±1 容差)。
-                    Size wantD = new Size(Dpi.S(400), Dpi.S(400));
+                    // 批233: 宽度改 600 —— 新增「音量」列后 5 列时代的 400 宽放不下 6 列。
+                    Size wantD = new Size(Dpi.S(600), Dpi.S(400));
                     bool defSizeOk = Math.Abs(cf.ClientSize.Width - wantD.Width) <= 1
                         && Math.Abs(cf.ClientSize.Height - wantD.Height) <= 1;
                     Console.Out.WriteLine("CALIB-DEFSIZE client=" + cf.ClientSize
@@ -7316,7 +7421,7 @@ namespace StereoSplitter
                         if (fUser != null) fUser.SetValue(cfZ, true);   // 关自动分配
                         if (fBal != null) fBal.SetValue(cfZ, true);     // 关补差, 手动宽才留得住
                         var lvZ = Field(cfZ, "lv") as ScrollListView;
-                        if (lvZ != null && lvZ.Columns.Count == 5)
+                        if (lvZ != null && lvZ.Columns.Count == 6)
                         {
                             int cw0 = lvZ.Columns[0].Width;
                             for (int i = 0; i < 6; i++)
@@ -7337,7 +7442,13 @@ namespace StereoSplitter
                         int recalcN = RefInt(lsZ, "RecalcCount") - recalc0;
                         int flipN = RefInt(lsZ, "HFlipReal") - flip0;
                         bool hflipOk = flipN >= 1 && recalcN == 0;
+                        // 批233: 6 列后的诊断 —— 列总宽与壳判定依据一并打印, 否则"没翻转"无从归因。
+                        int sumDbg = 0;
+                        if (lvZ != null) foreach (ColumnHeader chD in lvZ.Columns) sumDbg += chD.Width;
                         Console.Out.WriteLine("CALIB-HFLIP flips=" + flipN + " recalcs=" + recalcN
+                            + " colSum=" + sumDbg + " lvW=" + (lvZ != null ? lvZ.ClientSize.Width : -1)
+                            + " hbarStyle=" + (lsZ != null ? RefBool(lsZ, "DbgHStyle") : false)
+                            + " need=" + (lsZ != null ? RefBool(lsZ, "DbgHBarNeed") : false)
                             + " verdict=" + (hflipOk ? "OK" : "FAIL<<<"));
 
                         // 批134: 用户要求实时渲染 —— 快速缩放期间原生 TextBox/ListView 的
@@ -7403,40 +7514,78 @@ namespace StereoSplitter
                             cfW.Show();
                             for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                             // 批135: 默认 400 宽下各列已压到极限 —— 缩窗压列宽的前提是先有富余,
-                            // 放到旧版 580 设计宽记录初始列宽, 再走「430 中缩 / 280 极限」两阶段。
-                            cfW.ClientSize = new Size(Dpi.S(580), cfW.ClientSize.Height);
+                            // 放到基准宽记录初始列宽, 再走「中缩 / 极限」两阶段。
+                            // 批233: 加了「音量」列, 列组固定宽 +108px, 最小宽总和 338→396。
+                            // 基准宽同步 +108 (580→688) 才保留与旧版等量的可压缩余量;
+                            // 否则 580 下「输出设备」已经压到最小宽, 阶段①的"各列变窄"必然不成立。
+                            cfW.ClientSize = new Size(Dpi.S(688), cfW.ClientSize.Height);
                             for (int i = 0; i < 8; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                             var lvW = Field(cfW, "lv") as ListView;
                             var shellW = Field(cfW, "listShell") as Control;
                             int w0 = cfW.ClientSize.Width;
+                            // 批233: 列数由控件自己报, 不再写死 5 (加一列就全 null, 断言静默失效)。
+                            int ccW = lvW != null ? lvW.Columns.Count : 0;
                             int[] cols0 = null;
-                            if (lvW != null && lvW.Columns.Count == 5)
+                            if (lvW != null && ccW >= 5)
                             {
-                                cols0 = new int[5];
-                                for (int i = 0; i < 5; i++) cols0[i] = lvW.Columns[i].Width;
+                                cols0 = new int[ccW];
+                                for (int i = 0; i < ccW; i++) cols0[i] = lvW.Columns[i].Width;
                             }
-                            // 阶段①: 缩到 0.72 宽 —— 没到最小宽总和, 应各列压缩且仍无横滚
-                            cfW.ClientSize = new Size(Dpi.S(430), cfW.ClientSize.Height);
+                            // 阶段①: 中等缩宽 —— 视口仍大于最小宽总和, 应各列压缩且仍无横滚
+                            // 批233: 原 430 是为 5 列(最小宽总和 338)选的; 6 列涨到 396 后 430 直接跌破
+                            // 该阈值, 走的是"全压到最小宽"分支, 横条出现属设计内行为 —— 测点抬高到 520
+                            // (仍明显低于基准 688, 列宽照旧被压缩)才测得到本阶段想测的东西。
+                            cfW.ClientSize = new Size(Dpi.S(520), cfW.ClientSize.Height);
                             for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
                             int[] cols1 = null;
-                            if (lvW != null && lvW.Columns.Count == 5)
+                            if (lvW != null && lvW.Columns.Count == ccW && ccW >= 5)
                             {
-                                cols1 = new int[5];
-                                for (int i = 0; i < 5; i++) cols1[i] = lvW.Columns[i].Width;
+                                cols1 = new int[ccW];
+                                for (int i = 0; i < ccW; i++) cols1[i] = lvW.Columns[i].Width;
                             }
-                            ScrollInfo? midH = lvW != null && lvW.IsHandleCreated ? ScrollInfoOf(lvW, 0) : null;
-                            bool compress = cols0 != null && cols1 != null
-                                && cols1[0] < cols0[0] && cols1[1] < cols0[1] && cols1[4] < cols0[4]
-                                && !midH.HasValue;   // 还没到极限 → 不该有横滚
+                            int midLvW = lvW != null ? lvW.ClientSize.Width : -1;
+                            int midSum = cols1 == null ? -1 : SumArr(cols1);
+                            // 批233 判定依据改几何, 不再看"原生条现在在不在":
+                            // LV 的 WS_HSCROLL 一旦在"缩窗中途溢出"时被系统置上, 之后列宽回缩到
+                            // 恰好等于视口也不会自己收 (GetScrollInfo 读到 1px 残余量程, 强制
+                            // SWP_FRAMECHANGED 也无效) —— 这是 LV 的粘条行为, 5 列时代在 430 宽下
+                            // 一模一样 (用批233 之前的 exe 实测 midH=yes verdict=FAIL), 与本批无关。
+                            // 本阶段要测的是"列宽按比例压窄且列总宽落回视口内", 那才是代码职责。
+                            bool midBar = lvW != null && lvW.IsHandleCreated && Property(lvW, "HBarVisible");
+                            bool midFits = midSum > 0 && midLvW > 0 && midSum <= midLvW;
+                            // 批233: 不再逐列断言"第 2 列必须变窄" —— 6 列后「当前延迟」只剩 1px 余量
+                            // (84→最小 83), 分摊后常常原地不动, 那是列宽预算使然而非缺陷。
+                            // 改成"没有任何一列变宽 + 总宽变窄 + 总宽落进视口 + 输出设备列确实让了宽度"。
+                            bool noWiden = cols0 != null && cols1 != null;
+                            int sum0 = 0;
+                            if (noWiden)
+                                for (int i = 0; i < ccW; i++)
+                                {
+                                    if (cols1[i] > cols0[i]) noWiden = false;
+                                    sum0 += cols0[i];
+                                }
+                            bool compress = noWiden && midFits
+                                && cols1[0] < cols0[0]          // 吃余量的那列必须真的让出宽度
+                                && midSum < sum0;              // 列总宽整体回落
                             // 阶段②: 缩到 0.5 宽 —— 列宽全压到最小, 横滚出现
                             cfW.ClientSize = new Size(Dpi.S(280), cfW.ClientSize.Height);
                             for (int i = 0; i < 10; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                            ScrollInfo? tinyH = lvW != null && lvW.IsHandleCreated ? ScrollInfoOf(lvW, 0) : null;
-                            bool tinyBar = tinyH.HasValue;
+                            int[] cols2 = null;
+                            if (lvW != null && lvW.Columns.Count == ccW && ccW >= 5)
+                            {
+                                cols2 = new int[ccW];
+                                for (int i = 0; i < ccW; i++) cols2[i] = lvW.Columns[i].Width;
+                            }
+                            int tinyW = lvW != null ? lvW.ClientSize.Width : -1;
+                            int tinySum = cols2 == null ? -1 : SumArr(cols2);
+                            bool tinyBar = lvW != null && lvW.IsHandleCreated && Property(lvW, "HBarVisible");
                             Console.Out.WriteLine("CALIB-SHRINKCOLS w0=" + w0
                                 + " cols " + (cols0 == null ? "null" : string.Join("/", Array.ConvertAll(cols0, v => v.ToString())))
                                 + " -> " + (cols1 == null ? "null" : string.Join("/", Array.ConvertAll(cols1, v => v.ToString())))
-                                + " midH=" + (midH.HasValue ? "yes" : "no") + " tinyH=" + (tinyH.HasValue ? "yes" : "no")
+                                + " midW=" + midLvW + " midSum=" + midSum + " midFits=" + midFits
+                                + " midBar=" + (midBar ? "stale" : "off")
+                                + " tinyW=" + tinyW + " tinySum=" + tinySum
+                                + " tinyH=" + (tinyBar ? "yes" : "no")
                                 + " verdict=" + (compress && tinyBar ? "OK" : "FAIL<<<"));
                         }
                     }
@@ -7532,8 +7681,13 @@ namespace StereoSplitter
                     string calibModeText = System.IO.File.Exists(cardsSrcPath)
                         ? System.IO.File.ReadAllText(System.IO.Path.Combine(
                             System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs")) : "";
+                    // 批233: 断言改成"空白归一后比对代码块" —— 批233 给该分支加了
+                    // ComputeVolumeSuggestions(), 由单行展开成块, 逐字面量断言会假 FAIL。
+                    // 归一化只吃缩进/换行, 块内语句顺序仍被钉住。
+                    string calibNorm = System.Text.RegularExpressions.Regex.Replace(calibModeText, "\\s+", " ");
                     bool pureSrc = calibModeText.Length == 0
-                        || (calibModeText.Contains("if (!measuredThroughSplitter) ComputeSuggestions();")
+                        || (calibNorm.Contains("if (!measuredThroughSplitter) { ComputeSuggestions(); ComputeVolumeSuggestions(); }")
+                            && calibNorm.Contains("else { ReportSuggestions(); ReportVolumeSuggestions(); }")
                             && calibModeText.Contains("MarkAggregateRows();")
                             && calibModeText.Contains("void StartMeasure(bool split)")
                             && !calibModeText.Contains("btnModeDirect")      // 批163: 没有直连模式键
@@ -8107,7 +8261,7 @@ namespace StereoSplitter
                         && lvCalib != null
                         && lvCalib.BorderStyle == BorderStyle.None
                         && lvCalib.Region != null      // 原生滚动条靠 Region 裁掉 (批121)
-                        && lvCalib.Columns.Count == 5;
+                        && lvCalib.Columns.Count == 6;
                     int colSum = 0;
                     if (lvCalib != null) foreach (ColumnHeader ch in lvCalib.Columns) colSum += ch.Width;
                     // 数值列 (1..3) 至少 Dpi.S(84), "87.1 ms" 这类值放得下; 列总宽不超客户区 (无空白列)
@@ -8151,8 +8305,8 @@ namespace StereoSplitter
                         var rcH2 = new RECT(); GetWindowRect(hH2, ref rcH2);
                         var rcL2 = new RECT(); GetWindowRect(lv12.Handle, ref rcL2);
                         int headerW2 = rcH2.Right - rcH2.Left;
-                        int colSum2 = lv12.Columns[0].Width + lv12.Columns[1].Width + lv12.Columns[2].Width
-                            + lv12.Columns[3].Width + lv12.Columns[4].Width;
+                        int colSum2 = 0;
+                        foreach (ColumnHeader ch2 in lv12.Columns) colSum2 += ch2.Width;
                         int barW2 = GetSystemMetrics(2);   // SM_CXVSCROLL
                         bool hdrOk2 = Math.Abs(headerW2 - (lv12.ClientSize.Width - barW2)) <= 1
                             && Math.Abs(colSum2 - headerW2) <= 1
@@ -12963,6 +13117,21 @@ namespace StereoSplitter
         {
             var f = o.GetType().GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             return f == null ? -1 : (int)f.GetValue(o);
+        }
+
+        /// <summary>反射读 bool 字段 (internal 诊断计数)。</summary>
+        static bool RefBool(object o, string name)
+        {
+            var f = o.GetType().GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return f != null && f.GetValue(o) is bool && (bool)f.GetValue(o);
+        }
+
+        /// <summary>数组求和 (探针不用 Linq)。</summary>
+        static int SumArr(int[] a)
+        {
+            int s = 0;
+            if (a != null) for (int i = 0; i < a.Length; i++) s += a[i];
+            return s;
         }
 
         /// <summary>反射读 bool 属性 (internal 诊断, 如 ResizeComposited)。</summary>

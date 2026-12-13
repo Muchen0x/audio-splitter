@@ -83,6 +83,7 @@ jobs:
             'clipattr230',       # 限幅归因: 源超幅 vs 本路增益, 告警给可操作建议
             'clipfmt231',       # 限幅显示精度: 盲区峰值不得显示成「1.00 > 1.0」; 限流 10s→60s
             'clipmove232',      # 限幅点迁移: gm<1 时不再假限幅, gm>1 才真限幅且归因正确
+            'calibbal229',      # 平衡音量: 端点(dB线性)/混音增益(线性幅度)两把尺子, 中位基准 + 上限夹取
             'dpiaware224',       # Per-Monitor V2: 运行中改缩放/跨屏时各窗跟随 (WM_DPICHANGED)
             'dpiboot225',        # 冷启动 vs 调整缩放: 下拉框 ItemHeight 两条路径一致 (存设计值读时换算)
             'cardscale227',      # 冷启动 125%: 延迟壳 FixedHeight 随 ScaleForm 一起放大, 与相邻下拉恒齐平

@@ -12,6 +12,15 @@ namespace StereoSplitter
         public double Score;
         /// <summary>主峰 / 整段相关序列的均方根。它是"这个峰有多突出"的度量, 与响度无关。</summary>
         public double Psr;
+        /// <summary>
+        /// 批233: 录音里扫频自身的**幅度** (模板幅度 = 1 时的比例, 即最小二乘增益)。
+        /// <paramref name="seg"/> 若等于 A·tmpl, 则 dot = A·Σtmpl² —— 所以 A = dot/Σtmpl²。
+        /// <para>它同时是"这一路有多响"的度量: 校准对每一路放的是同一个模板、同一个数字增益,
+        /// 麦克风摆位也不变, 于是各路 A 的比值就是"设备增益 × 声学路径"的比值 (见
+        /// <c>MicLatencyProbe.LaneMeasurement.ChirpDb</c>)。用它而不用整段峰值, 是因为音乐
+        /// 正在播放时整段峰值测的是音乐; 而音乐在模板上的投影均值≈0, 多段取中位数即可压掉。</para>
+        /// </summary>
+        public double Amplitude;
         /// <summary>是否取到了主峰之前的独立前置峰 (直达声先于反射)。</summary>
         public bool DirectPreferred;
     }
@@ -137,7 +146,11 @@ namespace StereoSplitter
                 // 仍应由最强那个峰回答 (前置峰可能只是直达声的弱一半)。
                 Score = bestAbs / tmplNorm,
                 Psr = rms > 1e-12 ? bestAbs / rms : 0,
-                DirectPreferred = pick != bestAt
+                DirectPreferred = pick != bestAt,
+                // 幅度也取主峰: 直达峰可能只是主峰的弱一半, 拿它当"这一路多响"会系统性偏低。
+                // dot 是线性叠加 (A·Σtmpl²), 除以模板能量即还原出扫频本身的幅度。
+                Amplitude = (bestAt >= 0 && bestAt < dots.Length && tmplNorm > 1e-9)
+                    ? Math.Abs(dots[bestAt]) / (tmplNorm * tmplNorm) : 0
             };
         }
 

@@ -1218,7 +1218,8 @@ namespace StereoSplitter
             calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds, captureId,
                 CollectCalibLanes,
                 delegate { return (state == AppState.Running && engine != null) ? runCaptureId : null; },
-                delegate { return (state == AppState.Running && engine != null) ? engine.CaptureRate : 0; });
+                delegate { return (state == AppState.Running && engine != null) ? engine.CaptureRate : 0; },
+                ApplyCalibratedVolume);
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。
@@ -1245,7 +1246,12 @@ namespace StereoSplitter
                     CurrentDelayMs = (int)cards[i].nudDelay.Value,
                     // 批206 (审查 P1-5): 校准必须按真实分流给这台设备的输出声道数播放,
                     // 否则链路差异 (声道数不同 → 端点分配的缓冲不同) 会被算进延迟读数。
-                    OutChannels = CalibOutChannels(id)
+                    OutChannels = CalibOutChannels(id),
+                    // 批233: 平衡音量需要的三件事 —— 当前音量、它由谁承载、端点标尺的 dB 跨度。
+                    // 承载者决定"校准读数里有没有这个衰减": 扫频直接送进端点, 绕过路由矩阵。
+                    CurrentVolumePercent = Math.Max(0, Math.Min(100, cards[i].volTrack.Value)),
+                    VolumeIsEndpoint = EndpointVolumeAvailable(id),
+                    VolumeSpanDb = EndpointVolumeSpanDb(id)
                 });
             }
             return list;
@@ -1286,6 +1292,58 @@ namespace StereoSplitter
                 if ((int)c.nudDelay.Value != delayMs) c.nudDelay.Value = delayMs;
             }
             Log("[校准] " + DevNameFor(deviceId) + " 延迟 → " + delayMs + " ms");
+        }
+
+        /// <summary>
+        /// 批233: 把校准算出的音量写回卡片。赋值 <c>volTrack.Value</c> 与用户拖滑条**同一条路径**:
+        /// 端点可用 → 直接写设备端点音量; 端点不可用 → 走混音增益热更新; 两条路都会存盘。
+        /// <para>同一设备可能挂多张卡片 (端点音量本来就是设备级单值), 一并写成同一个值 ——
+        /// 否则 ini 里两张卡的主音量会互相打架, 下次启动按谁算都不对。</para>
+        /// </summary>
+        void ApplyCalibratedVolume(string deviceId, int percent)
+        {
+            int v = Math.Max(0, Math.Min(100, percent));
+            int n = 0;
+            for (int i = 0; i < cards.Count; i++)
+            {
+                if (!string.Equals(SafeDeviceId(cards[i].SelectedDeviceIndex), deviceId, StringComparison.Ordinal))
+                    continue;
+                if (cards[i].volTrack.Value != v) cards[i].volTrack.Value = v;   // 触发端点写入/热更新 + SaveSettings
+                cards[i].Model.Volume = v;      // 控件是权威源; 这里让模型当场跟上, 不依赖后续同步
+                n++;
+            }
+            Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + v + "%" +
+                (n > 1 ? "（同设备 " + n + " 张卡片一并写入）" : ""));
+        }
+
+        /// <summary>
+        /// 批233: 该设备端点音量标尺的 dB 跨度 (0 → 100% 对应多少 dB)。拿不到就返回典型值。
+        /// <para>为什么要问设备: Windows 的端点百分比在该端点自己的 <c>VolumeRange</c> 内按 dB
+        /// 线性分布, 而混音增益是线性幅度 —— 两把尺子不同。按线性幅度去换算端点百分比,
+        /// 80% 处的 −3dB 会变成 −23 个百分点 (实际约 −8dB)。</para>
+        /// </summary>
+        double EndpointVolumeSpanDb(string deviceId)
+        {
+            if (catalog == null || string.IsNullOrEmpty(deviceId))
+                return LatencyCalibrationForm.TypicalEndpointSpanDb;
+            MMDevice d = null;
+            EndpointVolumeBinding b = null;
+            try
+            {
+                d = catalog.Open(deviceId);
+                if (d == null) return LatencyCalibrationForm.TypicalEndpointSpanDb;
+                b = new EndpointVolumeBinding(d, "读取", Log);
+                double span;
+                if (b.IsValid && b.ReadVolumeSpanDb(out span)) return span;
+                return LatencyCalibrationForm.TypicalEndpointSpanDb;
+            }
+            catch { return LatencyCalibrationForm.TypicalEndpointSpanDb; }
+            finally
+            {
+                // 与 ReadEndpointPercent 同一套所有权: 绑定建起来由它释放 MMDevice, 否则这里释放。
+                if (b != null) { try { b.Dispose(); } catch { } }
+                else if (d != null) { try { d.Dispose(); } catch { } }
+            }
         }
 
         void OnCardChanged(OutputCardControl card)

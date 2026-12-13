@@ -29,6 +29,22 @@ namespace StereoSplitter
         /// <summary>本次每一段的实测值 (毫秒), 供界面逐条打印, 便于判断是整体偏还是单段离群。</summary>
         public readonly List<double> Samples = new List<double>();
         /// <summary>
+        /// 批233: 麦克风处**扫频自身**的相对电平 (dB, 采用窗口内各段取中位数); NaN = 没测到。
+        /// <para>它只用于**路间比较**: 每路放的是同一个模板、同一个数字增益、同一支麦克风,
+        /// 所以各路差值 = 设备增益 + 声学路径的差。绝对值没有意义 (含麦克风灵敏度与摆位),
+        /// 界面只显示"相对某路多少 dB"。</para>
+        /// <para>不能用整段峰值: 音乐正在放时那个峰值是音乐, 与"这一路多响"无关。</para>
+        /// </summary>
+        public double ChirpDb = double.NaN;
+        /// <summary>批233: 采用窗口内各段 <see cref="ChirpDb"/> 的极差 (dB)。大 = 该路响度读数不稳。</summary>
+        public double SpreadDb;
+        /// <summary>
+        /// 批233: 扫频幅度已贴近满幅 (≥ <see cref="MicLatencyProbe.ClippedAmplitude"/>), 可能削顶。
+        /// <para>削顶会把幅度压低 —— 这一路会被误判成"比实际更安静", 于是别人被无谓衰减。
+        /// 这种情况宁可不给音量建议。</para>
+        /// </summary>
+        public bool Clipped;
+        /// <summary>
         /// 批211: 离散度守卫丢弃的前导段数 (预热残留)。0 = 一段没丢。
         /// </summary>
         public int DroppedWarmup;
@@ -104,6 +120,12 @@ namespace StereoSplitter
         /// 会让端点输出越过 0dBFS, 削顶产生的谐波会摊宽相关峰, 反而更不准。</para>
         /// </summary>
         const float PlayGain = 0.35f;
+        /// <summary>
+        /// 批233: 录音里扫频幅度达到这个值就认为"已贴满幅, 可能削顶"。
+        /// <para>为什么要判: 削顶是非线性的, 会把估出来的幅度压回去 —— 这一路看起来比实际安静,
+        /// 平衡音量的结论就会去衰减别路。宁可这一路不给建议。</para>
+        /// </summary>
+        internal const double ClippedAmplitude = 0.90;
         /// <summary>
         /// 扫频之前的静音: 让 WASAPI 缓冲先排满, 保证 Play() 到出声的路径是稳态。
         /// <para>100ms 而不是更长: 前面已有 <see cref="WarmupSegments"/> 段预热, 端点早就是稳态了, 前导在这里只剩
@@ -422,12 +444,12 @@ namespace StereoSplitter
                 catch (Exception ex) { throw new InvalidOperationException("打不开输出设备: " + ex.Message, ex); }
                 if (dev == null) throw new InvalidOperationException("输出设备已不在 (被拔出或禁用)");
 
-                List<double> latencies, confidences, psrs;
+                List<double> latencies, confidences, psrs, amps;
                 List<string> errors;
                 string renderUsed, renderNote;
                 PlayRun(dev, takes, outChannels, renderSampleRate, out latencies, out confidences, out psrs,
-                    out errors, out renderUsed, out renderNote);
-                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, errors, takes);
+                    out amps, out errors, out renderUsed, out renderNote);
+                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, errors, takes);
                 m.RenderUsed = renderUsed ?? "";
                 m.RenderNote = renderNote;
                 return m;
@@ -442,7 +464,7 @@ namespace StereoSplitter
         /// 由上层拒判 —— 这正是批210 实测到的蓝牙冷启动假读数 (560~650ms vs 热链路 300ms) 的兜底。</para>
         /// </summary>
         static LaneMeasurement FinishMeasurement(List<double> latencies, List<double> confidences,
-            List<double> psrs, List<string> errors, int takes)
+            List<double> psrs, List<double> amps, List<string> errors, int takes)
         {
             var result = new LaneMeasurement { Takes = takes, LatencyMs = double.NaN, Confidence = 0 };
             for (int i = 0; i < latencies.Count; i++)
@@ -472,7 +494,51 @@ namespace StereoSplitter
             result.LatencyMs = verdict.LatencyMs;
             result.SpreadMs = verdict.SpreadMs;
             result.Takes = result.Samples.Count;
+            // 批233: 响度与延迟必须同源 —— 同一个采用窗口, 否则守卫丢掉前几段时两边基准不一致。
+            double chirpDb, chirpSpread;
+            bool chirpClipped;
+            SummarizeChirpDb(amps, verdict.Start, verdict.Count,
+                out chirpDb, out chirpSpread, out chirpClipped);
+            result.ChirpDb = chirpDb;
+            result.SpreadDb = chirpSpread;
+            result.Clipped = chirpClipped;
             return result;
+        }
+
+        /// <summary>
+        /// 批233: 各段扫频幅度 → 单路响度读数 (dB 中位数 + 极差 + 削顶标志)。
+        /// <para>只在离散度守卫的采用窗口里统计: 窗口外要么是预热残留 (蓝牙冷启动那几段幅度也不同),
+        /// 要么已被守卫判掉, 混进来会把"这一路有多响"拉偏。</para>
+        /// <para>中位数而不是平均: 音乐在某一段特别响时那一段的幅度会被抬高, 平均会被它拖走。</para>
+        /// </summary>
+        internal static void SummarizeChirpDb(IList<double> amps, int from, int count,
+            out double chirpDb, out double spreadDb, out bool clipped)
+        {
+            chirpDb = double.NaN;
+            spreadDb = 0;
+            clipped = false;
+            if (amps == null || amps.Count == 0) return;
+
+            int lo = Math.Max(0, from), hi = Math.Min(amps.Count, from + count);
+            if (hi <= lo) { lo = 0; hi = amps.Count; }   // 守卫没给出窗口 (拒判) → 统计全部段
+
+            var db = new List<double>(Math.Max(1, hi - lo));
+            double peak = 0;
+            for (int i = lo; i < hi; i++)
+            {
+                double a = amps[i];
+                if (double.IsNaN(a) || double.IsInfinity(a) || a <= 1e-7) continue;
+                db.Add(20.0 * Math.Log10(a));
+                if (a > peak) peak = a;
+            }
+            if (db.Count == 0) return;
+
+            db.Sort();
+            chirpDb = db.Count % 2 == 1
+                ? db[db.Count / 2]
+                : 0.5 * (db[db.Count / 2 - 1] + db[db.Count / 2]);
+            spreadDb = db[db.Count - 1] - db[0];
+            clipped = peak >= ClippedAmplitude;
         }
 
         /// <summary>
@@ -495,11 +561,13 @@ namespace StereoSplitter
         /// </summary>
         void PlayRun(MMDevice dev, int takes, int outChannels, int renderSampleRate,
             out List<double> latencies, out List<double> confidences,
-            out List<double> psrs, out List<string> errors, out string renderUsed, out string renderNote)
+            out List<double> psrs, out List<double> amps,
+            out List<string> errors, out string renderUsed, out string renderNote)
         {
             latencies = new List<double>();
             confidences = new List<double>();
             psrs = new List<double>();
+            amps = new List<double>();
             errors = new List<string>();
             renderUsed = "";
             renderNote = null;
@@ -571,11 +639,13 @@ namespace StereoSplitter
                 double segT0 = t0 + (WarmupSegments + k) * SegmentSeconds;
                 try
                 {
-                    double ms, conf, psr;
-                    Analyze(segT0, out ms, out conf, out psr);
+                    double ms, conf, psr, amp;
+                    Analyze(segT0, out ms, out conf, out psr, out amp);
                     latencies.Add(ms);
                     confidences.Add(conf);
                     psrs.Add(psr);
+                    // 幅度只在成功的那一段才有值: 失败段不往 amps 里塞, 三个列表恒等长。
+                    amps.Add(amp);
                 }
                 catch (Exception ex)
                 {
@@ -586,9 +656,11 @@ namespace StereoSplitter
         }
 
         /// <summary>在已录到的样本里定位本段扫频的起点。<paramref name="segT0"/> = 该段在时间轴上的起点。</summary>
-        void Analyze(double segT0, out double latencyMs, out double confidence, out double psr)
+        void Analyze(double segT0, out double latencyMs, out double confidence, out double psr,
+            out double amplitude)
         {
             psr = 0;
+            amplitude = 0;
             LastPsr = 0;
             // 分析窗卡死在本段内: 往前留 50ms 兜住时基误差, 往后留到段末前 50ms —— 再往后就可能
             // 抓到**下一段**的扫频 (流内分段是首尾相接的), 那会把结果算成"延迟 = 段长"。
@@ -691,6 +763,8 @@ namespace StereoSplitter
 
             double arrival = origin + (s0 + offset) / rate;
             latencyMs = (arrival - segT0 - LeadInSeconds) * 1000.0;
+            // 批233: 扫频自身的幅度 (相对模板)。只在成功路径上赋值 —— 失败段不该参与响度统计。
+            amplitude = hit.Amplitude;
 
             // 超量程: 说明"扫频"其实是被本段窗口边缘截到的下一段 (或者端点延迟异常大)。
             // 报错而不是给一个假值 —— 一个偏了整整一段的数字会让补偿方向都错。

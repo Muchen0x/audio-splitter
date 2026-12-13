@@ -121,6 +121,29 @@ namespace StereoSplitter.Devices
             catch (Exception ex) { Fail(ex); return false; }
         }
 
+        /// <summary>
+        /// 批233: 端点音量标尺的 dB 跨度 —— 即"百分比从 0 走到 100 相当于多少 dB"。
+        /// <para>为什么需要它: Windows 的 <c>MasterVolumeLevelScalar</c> 在端点的
+        /// <c>VolumeRange</c> 内是**按 dB 线性**分布的, 而混音增益是**线性幅度**。两者不是
+        /// 同一把尺子 —— 把 −3dB 当成"百分比 × 10^(−3/20)"去算, 在 80% 处会算出 −23 个
+        /// 百分点 (实际约 −8dB)。所以平衡音量必须先问端点自己的量程。</para>
+        /// <para>返回 false = 拿不到 (绑定失效/范围非法), 调用方退回典型 65.25dB 并在日志里说明。</para>
+        /// </summary>
+        public bool ReadVolumeSpanDb(out double spanDb)
+        {
+            spanDb = 0;
+            if (!IsValid) return false;
+            try
+            {
+                AudioEndpointVolumeVolumeRange r = vol.VolumeRange;
+                double span = (double)r.MaxDecibels - r.MinDecibels;
+                if (span < 1.0 || double.IsNaN(span) || double.IsInfinity(span)) return false;
+                spanDb = span;
+                return true;
+            }
+            catch (Exception ex) { Fail(ex); return false; }
+        }
+
         /// <summary>写端点静音, 同步维护 LastMuteWeWrote / MuteApplied 基线。</summary>
         public bool WriteMute(bool mute)
         {

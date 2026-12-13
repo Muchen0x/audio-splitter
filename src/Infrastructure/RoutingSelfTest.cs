@@ -82,6 +82,7 @@ namespace StereoSplitter
                 CaseEmbeddedAudioResources,
                 CaseMicChirpMatch,
                 CaseCalibrationSuggestion,
+                CaseVolumeBalance,
                 CaseSuggestionQuality,
                 CaseCalibrationDispersionGuard,
                 CaseCalibrationRefresh,
@@ -2253,6 +2254,137 @@ namespace StereoSplitter
             Check("直连: 基准路归零",
                 LatencyCalibrationForm.SuggestedDelay(150, 150) == 0);
 
+        }
+
+        /// <summary>
+        /// 批233: 平衡音量。三件必须钉死的事:
+        /// ① **两把尺子不能混用** —— 端点百分比按 dB 线性 (1% ≈ 0.65dB), 混音增益按线性幅度;
+        /// ② 目标取中位电平, 再被"任一路还能加到的上限"夹住 (不做无谓的整体压低);
+        /// ③ 不可信/音量为 0/降噪的路既不参与基准, 也不被改。
+        /// </summary>
+        static void CaseVolumeBalance()
+        {
+            Begin("批233 平衡音量: 两把尺子 + 中位基准 + 上限夹取");
+
+            const double span = LatencyCalibrationForm.TypicalEndpointSpanDb;
+            // ① 换算尺子
+            Check("端点 1% ≈ 0.6525dB (典型量程)",
+                Math.Abs(LatencyCalibrationForm.DbPerPercent(span) - 0.6525) < 1e-9);
+            Check("端点 80% 处 −3dB → 75%（不是按幅度算出的 57%）",
+                LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, true, span) == 75);
+            Check("混音增益 80% 处 −3dB → 57%（线性幅度）",
+                LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, false, span) == 57);
+            Check("端点 60% 的余量 = 26.1dB",
+                Math.Abs(LatencyCalibrationForm.HeadroomDb(60, true, span) - 26.1) < 0.01);
+            Check("混音增益 50% 的余量 = 6.02dB",
+                Math.Abs(LatencyCalibrationForm.HeadroomDb(50, false, span) - 6.0206) < 0.01);
+            Check("端点 100% 再无可加量", LatencyCalibrationForm.HeadroomDb(100, true, span) == 0);
+
+            // ② 端点承载: 混音增益不进校准读数, 但要把"这一路实际还衰减了多少"解析补回来
+            Check("端点承载: 读数即实际电平",
+                Math.Abs(LatencyCalibrationForm.EffectiveDb(-20.0, 50, true) + 20.0) < 1e-9);
+            Check("混音增益承载: 50% 要补 −6.02dB",
+                Math.Abs(LatencyCalibrationForm.EffectiveDb(-20.0, 50, false) + 26.0206) < 0.01);
+
+            // ③ 基准: 两路都到顶 → 只能往下压, 目标被夹到 −6dB
+            double[] db1 = { 0, -6 };
+            int[] pc1 = { 100, 100 };
+            bool[] ep1 = { true, true };
+            double[] sp1 = { span, span };
+            double t1;
+            int[] s1;
+            string n1;
+            bool ok1 = LatencyCalibrationForm.BalanceVolumes(db1, pc1, ep1, sp1, out s1, out t1, out n1);
+            Check("两路满音量: 生成建议且目标 = −6dB（中位 −3 被上限夹住）",
+                ok1 && Math.Abs(t1 + 6.0) < 1e-6);
+            Check("两路满音量: 只压低偏响的那一路 100% → 91%",
+                ok1 && s1[0] == 91 && s1[1] == 100);
+
+            // ④ 有余量 → 允许提升, 整体响度基本不变 (中位基准的意义)
+            double[] db2 = { 0, -6 };
+            int[] pc2 = { 60, 60 };
+            bool[] ep2 = { true, true };
+            double[] sp2 = { span, span };
+            double t2;
+            int[] s2;
+            string n2;
+            bool ok2 = LatencyCalibrationForm.BalanceVolumes(db2, pc2, ep2, sp2, out s2, out t2, out n2);
+            Check("两路 60%: 一降一升、目标 = −3dB",
+                ok2 && Math.Abs(t2 + 3.0) < 1e-6 && s2[0] == 55 && s2[1] == 65);
+
+            // ⑤ 混音增益两路: 50% + 100%, 麦克风读数相同 → 折算成实际电平后应各自走到 ~71%
+            //    (50% 那一路实际比读数再低 6.02dB, 所以它该被提上来、另一路该压下去)
+            double[] db3 =
+            {
+                LatencyCalibrationForm.EffectiveDb(-20.0, 50, false),
+                LatencyCalibrationForm.EffectiveDb(-20.0, 100, false)
+            };
+            int[] pc3 = { 50, 100 };
+            bool[] ep3 = { false, false };
+            double[] sp3 = { span, span };
+            double t3;
+            int[] s3;
+            string n3;
+            bool ok3 = LatencyCalibrationForm.BalanceVolumes(db3, pc3, ep3, sp3, out s3, out t3, out n3);
+            Check("混音增益: 50% 那一路的衰减要补回来 → 两路同时收到 71%",
+                ok3 && s3[0] == 71 && s3[1] == 71);
+
+            // ⑥ 单次调整上限 ±12dB: 差 20dB 时只走到 82%, 不把这一路摁死
+            double[] db4 = { 0, -20 };
+            int[] pc4 = { 100, 100 };
+            bool[] ep4 = { true, true };
+            double[] sp4 = { span, span };
+            double t4;
+            int[] s4;
+            string n4;
+            bool ok4 = LatencyCalibrationForm.BalanceVolumes(db4, pc4, ep4, sp4, out s4, out t4, out n4);
+            Check("差 20dB: 只按 12dB 上限走到 82%",
+                ok4 && s4[0] == 82 && s4[1] == 100);
+
+            // ⑦ 拒绝的情形: 路间差过大 / 可信路不足 / 音量为 0
+            double[] db5 = { 0, -30 };
+            double t5;
+            int[] s5;
+            string n5;
+            bool ok5 = LatencyCalibrationForm.BalanceVolumes(db5, pc4, ep4, sp4, out s5, out t5, out n5);
+            Check("路间差 30dB → 不给建议并说明原因",
+                !ok5 && s5 == null && n5 != null && n5.Contains("超过"));
+            double[] db6 = { -12, double.NaN };
+            double t6;
+            int[] s6;
+            string n6;
+            bool ok6 = LatencyCalibrationForm.BalanceVolumes(db6, pc4, ep4, sp4, out s6, out t6, out n6);
+            Check("只有 1 路可信 → 不给建议", !ok6 && s6 == null && n6 != null);
+            double[] db7 = { 0, -6 };
+            int[] pc7 = { 100, 0 };
+            double t7;
+            int[] s7;
+            string n7;
+            bool ok7 = LatencyCalibrationForm.BalanceVolumes(db7, pc7, ep4, sp4, out s7, out t7, out n7);
+            Check("音量为 0% 的那一路不参与 (不足 2 路 → 不给建议)",
+                !ok7 && s7 == null);
+            int[] pc8 = { 100, 0, 100 };
+            double[] db8 = { 0, -30, -6 };
+            bool[] ep8 = { true, true, true };
+            double[] sp8 = { span, span, span };
+            double t8;
+            int[] s8;
+            string n8;
+            bool ok8 = LatencyCalibrationForm.BalanceVolumes(db8, pc8, ep8, sp8, out s8, out t8, out n8);
+            Check("0% 那一路被跳过, 其余两路照常平衡 (目标 −6dB)",
+                ok8 && Math.Abs(t8 + 6.0) < 1e-6 && s8[0] == 91 && s8[1] == 0 && s8[2] == 100);
+
+            // ⑧ 已在容差内: 不给改动
+            double[] db9 = { -3.0, -3.2 };
+            int[] pc9 = { 90, 90 };
+            bool[] ep9 = { true, true };
+            double[] sp9 = { span, span };
+            double t9;
+            int[] s9;
+            string n9;
+            bool ok9 = LatencyCalibrationForm.BalanceVolumes(db9, pc9, ep9, sp9, out s9, out t9, out n9);
+            Check("差 0.2dB 视为已平衡, 不动百分比",
+                ok9 && s9[0] == 90 && s9[1] == 90);
         }
 
         /// <summary>
