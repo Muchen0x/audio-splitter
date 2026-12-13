@@ -3368,6 +3368,36 @@ namespace StereoSplitter
                     calibSrc229.Contains("lv.Columns.Add(\"音量\""));
                 check229("报批 206 的 MeasureLane 调用未被改动",
                     calibSrc229.Contains("probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate)"));
+
+                // ---- 批235 (审查 L2-1/L4-1/L4-2) 的接线 ----
+                string testSrc235 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "Infrastructure", "RoutingSelfTest.cs"));
+                check229("每轮开测前复位 NoSignal（" + "一次失败后永久显示未收到音" + " 的根因）",
+                    calibSrc229.Contains("ResetLaneForRun(lanes[i]);") &&
+                    calibSrc229.Contains("l.NoSignal = false;"));
+                check229("停止/失败两条收尾都走 FinishAbortedRows（行不停在「测量中…」）",
+                    calibSrc229.Contains("void FinishAbortedRows(string notMeasured, string chainState)") &&
+                    calibSrc229.Contains("FinishAbortedRows(\"待测\", \"测量失败\");") &&
+                    calibSrc229.Contains("FinishAbortedRows(\"已停止\", null);"));
+                check229("停止态测量前把端点写成运行期同条件, 测完还原",
+                    calibSrc229.Contains("if (!split) EnterVolumeContext();") &&
+                    calibSrc229.Contains("ExitVolumeContext();") &&
+                    cardsSrc229.Contains("Action EnterCalibVolumeContext()") &&
+                    cardsSrc229.Contains("EnterCalibVolumeContext);"));
+                check229("自检已登记批235 的复位用例", testSrc235.Contains("CaseCalibrationRunReset"));
+
+                // ---- 批236: 校准窗最小化键的源码接线 ----
+                // (运行期行为在 calib 窗口探针的 CALIB-MINBTN / CALIB-MINCLICK 里钉死; 这里只钉接线)
+                check229("校准窗有最小化键, 点击走 WindowState, 与关闭键同款 NeutralClose",
+                    calibSrc229.Contains("titleMin = new CaptionButton(CaptionGlyph.Minimize)") &&
+                    calibSrc229.Contains("titleMin.Click += (s, e) => WindowState = FormWindowState.Minimized;") &&
+                    calibSrc229.Contains("AccessibleName = \"最小化\", NeutralClose = true"));
+                check229("最小化键布局紧挨关闭键左侧, 标题文字让开最左窗口键",
+                    calibSrc229.Contains("titleMin.SetBounds(ClientSize.Width - bw * 2, 0, bw, Padding.Top)") &&
+                    calibSrc229.Contains("Control leftKey = titleMin ?? (Control)titleClose;"));
+                check229("最小化键加入控件树 + 命中测试交还 HTCLIENT",
+                    calibSrc229.Contains("logShell, titleClose, titleMin") &&
+                    calibSrc229.Contains("if (titleMin != null && titleMin.Visible && titleMin.Bounds.Contains(p))"));
                 check229("CI 已登记本探针", ci229.Contains("calibbal229"));
 
                 Console.Out.WriteLine("CALIBBAL229 TOTAL verdict=" + (all229 ? "OK" : "FAIL<<<"));
@@ -7306,6 +7336,30 @@ namespace StereoSplitter
                         + " paddingTop=" + cf.Padding.Top + " close=" + (titleClose != null ? titleClose.Bounds.ToString() : "null")
                         + " verdict=" + (styled ? "OK" : "FAIL<<<"));
 
+                    // 批236: 最小化键 —— 与关闭键同款 (46 设计px 宽, 标题栏高), 紧挨关闭键左侧,
+                    // 弹窗风格 NeutralClose=true, AccessibleName="最小化"。
+                    // 命中测试: 点在最小化键上必须交还 HTCLIENT(本项目常量=1) 才按得动 (不能当成标题拖动)。
+                    var titleMin = Field(cf, "titleMin") as Control;
+                    MethodInfo hitMinM = typeof(LatencyCalibrationForm).GetMethod("HitTestBody",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    int hitMin = hitMinM != null && titleMin != null
+                        ? (int)hitMinM.Invoke(cf, new object[] { new Point(titleMin.Left + titleMin.Width / 2, titleMin.Top + titleMin.Height / 2) })
+                        : -1;
+                    bool minBtnOk = titleMin != null
+                        && titleMin.Size == new Size(Dpi.S(46), Dpi.S(32))
+                        && titleClose != null && titleMin.Right == titleClose.Left
+                        && Equals(Field(titleMin, "NeutralClose"), true)
+                        && ((CaptionButton)titleMin).AccessibleName == "最小化"
+                        && hitMin == 1;   // HTCLIENT (本项目常量 = 1, 非 Win32 的 0)
+                    Console.Out.WriteLine("CALIB-MINBTN min=" + (titleMin != null ? titleMin.Bounds.ToString() : "null")
+                        + " glyph=" + (titleMin != null ? "" + ((CaptionButton)titleMin).Glyph : "null")
+                        + " hit=" + hitMin
+                        + " verdict=" + (minBtnOk ? "OK" : "FAIL<<<"));
+
+                    // 批236: 「点击→最小化」不在这里做真实点击 —— 最小化一个窗体会改变桌面 Z 序/焦点,
+                    // 让本探针后面所有依赖真实鼠标的拖拽场景 (HDRAG/VDRAG/DRAGNARROW) 全部打空 (实测回归)。
+                    // 该接线由确定性探针 calibbal229 的源码断言钉死; 这里只验运行期几何 + 命中。
+
                     // 批135: 默认窗口 400x400 设计px (DPI 缩放后物理值, ±1 容差)。
                     // 批233: 宽度改 600 —— 新增「音量」列后 5 列时代的 400 宽放不下 6 列。
                     Size wantD = new Size(Dpi.S(600), Dpi.S(400));
@@ -8030,7 +8084,10 @@ namespace StereoSplitter
                     {
                         string calibSrc3 = System.IO.File.ReadAllText(System.IO.Path.Combine(
                             System.IO.Path.GetDirectoryName(cardsSrcPath), "LatencyCalibrationForm.cs"));
-                        stopRestoreSrc = calibSrc3.Contains("l.NoSignal ? \"未收到音\" : \"已停止\"")
+                        // 批235: 收缩尾逻辑抽成了 FinishAbortedRows(停止/失败共用), 断言词随之改成
+                        // "行状态写法" + "两条调用点", 而不是旧的单行三元表达式。
+                        stopRestoreSrc = calibSrc3.Contains("(l.NoSignal ? \"未收到音\" : notMeasured)")
+                            && calibSrc3.Contains("FinishAbortedRows(\"已停止\", null);")
                             && calibSrc3.Contains("第 \" + (row + 1) + \"/\" + lanes.Count + \" 路未收到音")
                             && calibSrc3.Contains("UpdateChainRow(\"未收到音\")");
                     }

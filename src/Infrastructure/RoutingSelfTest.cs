@@ -83,6 +83,7 @@ namespace StereoSplitter
                 CaseMicChirpMatch,
                 CaseCalibrationSuggestion,
                 CaseVolumeBalance,
+                CaseCalibrationRunReset,
                 CaseSuggestionQuality,
                 CaseCalibrationDispersionGuard,
                 CaseCalibrationRefresh,
@@ -2385,6 +2386,66 @@ namespace StereoSplitter
             bool ok9 = LatencyCalibrationForm.BalanceVolumes(db9, pc9, ep9, sp9, out s9, out t9, out n9);
             Check("差 0.2dB 视为已平衡, 不动百分比",
                 ok9 && s9[0] == 90 && s9[1] == 90);
+        }
+
+        /// <summary>
+        /// 批235 (审查 L4-1): 每轮开测前的逐路复位。
+        /// <para>钉死的事: 上一轮失败留下的 <c>NoSignal</c> 必须被清掉 —— 否则下一轮测成功时
+        /// 「实测」列有值、「状态」列却仍写「未收到音」, 而状态行按"有实测值"统计说"已算出建议值",
+        /// 同一窗口自相矛盾, 用户会反复重测。顺带确认延迟/音量两套建议字段不会把上一轮的残值带进来。</para>
+        /// </summary>
+        static void CaseCalibrationRunReset()
+        {
+            Begin("批235 校准每轮复位: NoSignal 清零 + 建议/读数无残值");
+
+            var lane = new CalibLane
+            {
+                DeviceId = "dev",
+                Display = "测试设备",
+                CurrentDelayMs = 120,
+                CurrentVolumePercent = 45
+            };
+            // 造一组"上一轮失败 + 有点残值"的状态
+            lane.NoSignal = true;
+            lane.MeasuredMs = 88.8;
+            lane.Confidence = 0.42;
+            lane.SpreadMs = 7.5;
+            lane.HasSuggestion = true;
+            lane.SuggestedMs = 150;
+            lane.QualityNote = "不稳";
+            lane.Converged = false;
+            lane.DispersionNote = "预热不足";
+            lane.Samples.Add(88.8);
+            lane.Samples.Add(90.1);
+            lane.MeasuredDb = -31.5;
+            lane.SpreadDb = 4.2;
+            lane.Clipped = true;
+            lane.HasVolumeSuggestion = true;
+            lane.SuggestedVolumePercent = 61;
+            lane.VolumeDeltaDb = -3.4;
+            lane.VolumeNote = "按上限截断";
+
+            LatencyCalibrationForm.ResetLaneForRun(lane);
+
+            Check("失败标记被清掉（否则「未收到音」会永久粘住）", !lane.NoSignal);
+            Check("延迟读数/置信度/极差归零",
+                double.IsNaN(lane.MeasuredMs) && lane.Confidence == 0 && lane.SpreadMs == 0);
+            Check("建议值回到当前延迟, 不再挂上一轮的建议",
+                !lane.HasSuggestion && lane.SuggestedMs == 120);
+            Check("质量/收敛说明清空, 收敛标记复位为 true",
+                lane.QualityNote == null && lane.DispersionNote == null && lane.Converged);
+            Check("各段读数清空 (不把上一轮样本算进中位数)", lane.Samples.Count == 0);
+            Check("响度/削顶读数清空",
+                double.IsNaN(lane.MeasuredDb) && lane.SpreadDb == 0 && !lane.Clipped);
+            Check("音量建议清空, 但「当前音量」保留 (它是配置事实, 不是测量结果)",
+                !lane.HasVolumeSuggestion && lane.SuggestedVolumePercent == 45 &&
+                lane.VolumeDeltaDb == 0 && lane.VolumeNote == null && lane.CurrentVolumePercent == 45);
+
+            // 复位后再"测成功": 状态判定应能如实反映有读数 (NoSignal 不再抢答)
+            lane.MeasuredMs = 131.0;
+            lane.HasSuggestion = true;
+            lane.SuggestedMs = 131;
+            Check("复位后测成功 → 不再被判成「未收到音」", !lane.NoSignal && !double.IsNaN(lane.MeasuredMs));
         }
 
         /// <summary>

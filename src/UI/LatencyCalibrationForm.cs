@@ -95,7 +95,9 @@ namespace StereoSplitter
         const int TitleBarDesignHeight = 32;
 
         // 批105: 与主窗口同款自绘标题栏 —— 系统键只留一个关闭, 左上角小图标由窗体图标缩放。
+        // 批236: 补最小化键 (与主窗口 btnMin 同款, 排在关闭键左边)。
         CaptionButton titleClose;
+        CaptionButton titleMin;
         // 批118: 标题栏不再画应用图标 (与添加设备弹窗同批115的处理), 也没有 titleBarIcon 字段了。
 
         /// <summary>
@@ -120,6 +122,19 @@ namespace StereoSplitter
         readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存
         /// <summary>批233: (deviceId, 音量%) → 写回卡片音量并保存。null = 该入口不支持写回音量。</summary>
         readonly Action<string, int> applyVolume;
+        /// <summary>
+        /// 批235 (审查 L2-1): 测量前"临时把端点音量写成与运行期同条件"的入口, 返回值是
+        /// "测完还原"的动作 (null = 不需要/进入失败)。null 委托 = 调用方不支持 (探针直接 new 的场景)。
+        /// <para><b>为什么非要有它</b>: 分流停止后 <c>UnbindAll(restore:true)</c> 已把端点音量还原成
+        /// 启动前的值, 而停止态拖卡片音量只存盘、不写端点 —— 于是「卡片 40% / 端点 100%」长期并存。
+        /// 校准的扫频是**直接送进端点**的 (绕过路由矩阵), 读数里带的是端点真值; 算法若按卡片值
+        /// 认定"端点承载 ⇒ 读数已含这级衰减", 就会把 100% 下的读数当成 40% 下的读数 ——
+        /// 各路端点都被还原成同一值时读数全相等, 会误报"各路响度本来就一致" (假阴性);
+        /// 只有部分端点被改过时, 建议方向甚至可能是反的。</para>
+        /// </summary>
+        readonly Func<Action> enterVolumeContext;
+        /// <summary>批235: 当前还没收尾的"端点还原动作"。幂等收尾, 正常/异常/关窗三处共用。</summary>
+        Action volumeContextExit;
         /// <summary>实际分流用的输出缓冲档位 (毫秒)。测量必须用同一个值, 否则两路的缓冲差测不准。</summary>
         readonly int outLatencyMs;
         /// <summary>
@@ -254,13 +269,15 @@ namespace StereoSplitter
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
             Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null,
-            Func<int> currentCaptureRate = null, Action<string, int> applyVolume = null)
+            Func<int> currentCaptureRate = null, Action<string, int> applyVolume = null,
+            Func<Action> enterVolumeContext = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
             this.rescanLanes = rescanLanes;
             this.applyDelay = applyDelay;
             this.applyVolume = applyVolume;
+            this.enterVolumeContext = enterVolumeContext;
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
             this.hostRunning = hostRunning;
             this.parentBounds = parentBounds;
@@ -300,6 +317,11 @@ namespace StereoSplitter
             // 批116: 关闭键悬浮效果对齐输出卡片 × (圆角浅灰底), 不用 Windows 红底约定
             titleClose = new CaptionButton(CaptionGlyph.Close) { AccessibleName = "关闭", NeutralClose = true };
             titleClose.Click += (s, e) => Close();
+            // 批236: 最小化键 —— 与关闭键同一支弹窗风格 (NeutralClose 圆角浅灰底),
+            // 点击走 WindowState (与主窗口 btnMin 同法)。FormBorderStyle.None 下系统不画窗口键,
+            // 自绘的这一组是唯一入口, 补上后校准窗可以收起来而不必关掉 (测量状态得以保留)。
+            titleMin = new CaptionButton(CaptionGlyph.Minimize) { AccessibleName = "最小化", NeutralClose = true };
+            titleMin.Click += (s, e) => WindowState = FormWindowState.Minimized;
 
             BuildUi();
             ReloadMics();
@@ -493,7 +515,7 @@ namespace StereoSplitter
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, lblState,
-                btnStart, btnApply, btnSplit, btnBalance, listShell, seamBar, logShell, titleClose
+                btnStart, btnApply, btnSplit, btnBalance, listShell, seamBar, logShell, titleClose, titleMin
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
@@ -627,12 +649,14 @@ namespace StereoSplitter
                 Padding.Left, seamBar.Height + pad * 2));
         }
 
-        /// <summary>标题栏右端的关闭键: 与主窗口窗口键同宽 (46 设计px), 高 = 标题栏高。</summary>
+        /// <summary>标题栏右端的窗口键 [—][×]: 各与主窗口窗口键同宽 (46 设计px), 高 = 标题栏高。</summary>
         void LayoutTitleBar()
         {
             if (titleClose == null) return;
             int bw = Dpi.S(46);
+            // 批236: 从右往左 [×][—] —— 关闭键贴右缘, 最小化紧挨其左。
             titleClose.SetBounds(ClientSize.Width - bw, 0, bw, Padding.Top);
+            if (titleMin != null) titleMin.SetBounds(ClientSize.Width - bw * 2, 0, bw, Padding.Top);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -645,8 +669,10 @@ namespace StereoSplitter
                 e.Graphics.FillRectangle(b, 0, 0, ClientSize.Width, h);
 
             // 批118: 标题栏不画应用图标, 标题文字直接从左留白起
+            // 批236: 标题让开最左的窗口键 —— 有最小化键时以它为准, 否则回退到关闭键。
             int x = Dpi.S(12);
-            int limit = titleClose != null ? titleClose.Left - Dpi.S(8) : ClientSize.Width - Dpi.S(8);
+            Control leftKey = titleMin ?? (Control)titleClose;
+            int limit = leftKey != null ? leftKey.Left - Dpi.S(8) : ClientSize.Width - Dpi.S(8);
             TextRenderer.DrawText(e.Graphics, Text, Font,
                 new Rectangle(x, 0, Math.Max(0, limit - x), h), Color.FromArgb(32, 32, 32),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter
@@ -848,8 +874,10 @@ namespace StereoSplitter
 
             if (p.Y >= 0 && p.Y < Padding.Top)
             {
-                // 关闭键是子控件, 命中它要交还 HTCLIENT 才按得动
+                // 窗口键是子控件, 命中它们要交还 HTCLIENT 才按得动 (批236: 最小化键同理)
                 if (titleClose != null && titleClose.Visible && titleClose.Bounds.Contains(p))
+                    return HTCLIENT;
+                if (titleMin != null && titleMin.Visible && titleMin.Bounds.Contains(p))
                     return HTCLIENT;
                 return HTCAPTION;
             }
@@ -1054,6 +1082,9 @@ namespace StereoSplitter
         protected override void Dispose(bool disposing)
         {
             // 批118: 标题栏不再画应用图标, 没有需要释放的 titleBarIcon 了。
+            // 批235: 没走 OnFormClosing 就直接释放的路径 (探针的 using / 异常) 也要还原端点音量,
+            // 否则"测量用的那个音量"会留在设备上。
+            if (disposing) ExitVolumeContext();
             base.Dispose(disposing);
         }
 
@@ -1099,6 +1130,9 @@ namespace StereoSplitter
                 }));
                 return;
             }
+            // 批235 (审查 L2-1): 关窗兜底还原端点音量 —— 测量中关窗走的是"先停后关",
+            // 由线程 finally 还原; 这里覆盖"本轮早已结束但还原动作没跑掉"的边角情况。
+            ExitVolumeContext();
             base.OnFormClosing(e);
         }
 
@@ -1444,13 +1478,8 @@ namespace StereoSplitter
             runGen++;
             measuring = false;
             SetMeasuringUi(false);
-            for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
-            {
-                CalibLane l = lanes[i];
-                lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
-                    ? (l.NoSignal ? "未收到音" : "已停止") : RowStateText(l);
-            }
-            if (measuredThroughSplitter) UpdateChainRow(null);
+            // 批235: 与失败/正常收尾共用同一份行状态逻辑 (没测到的行写"已停止")。
+            FinishAbortedRows("已停止", null);
             lblState.Text = "已停止测量，未应用任何改动。";
             Append("[已停止] 校准被手动停止。");
         }
@@ -1479,6 +1508,67 @@ namespace StereoSplitter
             if (on && btnBalance != null) btnBalance.Enabled = false;
         }
 
+        /// <summary>
+        /// 批235 (审查 L4-1): 每轮开测前把一路的测量结果清干净。
+        /// <para><b>为什么要抽成静态方法</b>: 旧实现手写在这个循环里, 漏了 <c>NoSignal</c> ——
+        /// 某路失败过一次之后 <c>NoSignal=true</c> 就永久留在对象上 (只有点「刷新」换掉
+        /// <see cref="CalibLane"/> 实例时才丢)。于是下一轮测成功时「实测」列有值、「建议」列有值,
+        /// 「状态」列却仍写「未收到音」, 而状态行按"有实测值"统计说"已算出建议值" —— 同一行自相矛盾,
+        /// 用户会以为这一路没测到、反复重测。抽出来的目的就是让自检能直接钉住这件事。</para>
+        /// </summary>
+        internal static void ResetLaneForRun(CalibLane l)
+        {
+            if (l == null) return;
+            l.MeasuredMs = double.NaN;
+            l.HasSuggestion = false;
+            l.SuggestedMs = l.CurrentDelayMs;
+            l.Confidence = 0;
+            l.SpreadMs = 0;
+            l.QualityNote = null;
+            l.Converged = true;
+            l.DispersionNote = null;
+            l.Samples.Clear();
+            // 批233: 音量建议与延迟建议同源, 每轮一起清。
+            l.MeasuredDb = double.NaN;
+            l.SpreadDb = 0;
+            l.Clipped = false;
+            l.HasVolumeSuggestion = false;
+            l.SuggestedVolumePercent = l.CurrentVolumePercent;
+            l.VolumeDeltaDb = 0;
+            l.VolumeNote = null;
+            // 批235: 这一条就是上面说的那个漏 —— 失败标记必须随每轮复位。
+            l.NoSignal = false;
+        }
+
+        /// <summary>
+        /// 批235 (审查 L2-1): 进入"测量与运行同条件"的音量上下文 —— 让主窗口按卡片值把各端点
+        /// 音量写一遍, 使校准读数与真实分流时的条件一致。只直连模式需要: 合测所有路一起发声,
+        /// 分不出单路音量, 也就不生成音量建议。
+        /// </summary>
+        void EnterVolumeContext()
+        {
+            ExitVolumeContext();     // 上一轮若没收尾 (异常/换代), 先还原掉, 别把两次改动叠在一起
+            if (enterVolumeContext == null) return;
+            try { volumeContextExit = enterVolumeContext(); }
+            catch (Exception ex)
+            {
+                Append("[注意] 测量前写入端点音量失败: " + ex.Message +
+                    "；本轮读数按端点当前值, 平衡建议可能偏（请先在主窗口调整音量后重测）。");
+            }
+        }
+
+        /// <summary>
+        /// 批235: 还原测量前改过的端点音量。**幂等** —— 正常收尾、异常收尾、关窗兜底三处都会调,
+        /// 重复调用不重复写设备。
+        /// </summary>
+        void ExitVolumeContext()
+        {
+            Action a = volumeContextExit;
+            volumeContextExit = null;
+            if (a == null) return;
+            try { a(); } catch { /* 还原失败不该影响收尾; 端点绑定自己会把原因写进日志 */ }
+        }
+
         void StartMeasure(bool split)
         {
             if (measuring) StopMeasure();
@@ -1503,23 +1593,9 @@ namespace StereoSplitter
 
             for (int i = 0; i < lanes.Count; i++)
             {
-                lanes[i].MeasuredMs = double.NaN;
-                lanes[i].HasSuggestion = false;
-                lanes[i].SuggestedMs = lanes[i].CurrentDelayMs;
-                lanes[i].Confidence = 0;
-                lanes[i].SpreadMs = 0;
-                lanes[i].QualityNote = null;
-                lanes[i].Converged = true;
-                lanes[i].DispersionNote = null;
-                lanes[i].Samples.Clear();
-                // 批233: 音量建议与延迟建议同源, 每轮一起清。
-                lanes[i].MeasuredDb = double.NaN;
-                lanes[i].SpreadDb = 0;
-                lanes[i].Clipped = false;
-                lanes[i].HasVolumeSuggestion = false;
-                lanes[i].SuggestedVolumePercent = lanes[i].CurrentVolumePercent;
-                lanes[i].VolumeDeltaDb = 0;
-                lanes[i].VolumeNote = null;
+                // 批235 (审查 L4-1): 逐路复位统一走静态方法 —— 旧实现手写在这里, 漏了 NoSignal,
+                // 一次失败后「未收到音」会永久粘住。方法体见 ResetLaneForRun。
+                ResetLaneForRun(lanes[i]);
             }
             applied = false;
             volumeApplied = false;
@@ -1534,6 +1610,10 @@ namespace StereoSplitter
             SetMeasuringUi(true);
             txtLog.Clear();
             lblState.Text = "正在打开麦克风…";
+            // 批235 (审查 L2-1): 直连测量前把端点音量临时写成与运行期一致 —— 校准的扫频直接送进
+            // 端点, 读数带的是端点真值; 按卡片值判断"这级衰减在不在读数里"会得到反向的平衡结论。
+            // 放在 txtLog.Clear() 之后, 让这条说明落在本轮日志的第一行。
+            if (!split) EnterVolumeContext();
 
             string micId = mics[idx].Id;
             string micName = mics[idx].Name;
@@ -1548,6 +1628,9 @@ namespace StereoSplitter
             MicLatencyProbe probe = null;
             // 已有结果的路数: 中途停止时用它告诉用户"停在哪", 也是"这半套数据不能用"的依据。
             int measured = 0;
+            // 批235 (审查 L4-2): 失败文案要跨到 finally 里用 —— 最后那段 Post 会调 RefreshState(),
+            // 它把状态行重写成通用提示, 失败原因必须在这之后再盖回去。
+            string failText = null;
             try
             {
                 PostRun(gen, delegate { lblState.Text = "正在打开麦克风…"; Append("麦克风: " + micName); });
@@ -1737,7 +1820,15 @@ namespace StereoSplitter
                     : (hostRunning
                         ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
                         : "");
-                PostRun(gen, delegate { Append("[失败] " + msg + hint); lblState.Text = "校准失败: " + msg; });
+                failText = "校准失败: " + msg;
+                // 批235 (审查 L4-2): 失败也要收尾各行状态。旧实现只改状态行, 而行/「分流总延迟」行
+                // 停在「测量中…」—— 按钮已复位, 用户以为还在测, 再点一次又提示"正在收尾"。
+                PostRun(gen, delegate
+                {
+                    Append("[失败] " + msg + hint);
+                    lblState.Text = failText;
+                    FinishAbortedRows("待测", "测量失败");
+                });
             }
             finally
             {
@@ -1746,6 +1837,9 @@ namespace StereoSplitter
                 int done = measured;
                 Post(delegate
                 {
+                    // 批235 (审查 L2-1): 先还原测量前改过的端点音量 —— 这步与"关窗/换代"判断无关,
+                    // 必须无条件执行, 否则端点会停在测量用的那个值上。
+                    ExitVolumeContext();
                     // 测量中点了关闭: 停稳了才真正关窗 (此时播放流已释放, 不会有残响)。
                     // 这条不受生成号约束 —— StopMeasure 已经让本轮换代, 但关窗请求仍有效。
                     if (closeAfterStop)
@@ -1775,17 +1869,37 @@ namespace StereoSplitter
                                 : "[已停止] 校准被手动停止，已测到的结果保留在表里，但不生成建议值 —— 需要完整测完才能算差值。"));
                         // 批166: 停止后各行不能停在"测量中…" —— 已测到的按结果写状态,
                         // 没测到的写"已停止"(区别于"待测"=还没开始)。
-                        if (measuredThroughSplitter) UpdateChainRow(null);
-                        else for (int i = 0; i < lanes.Count && i < lv.Items.Count; i++)
-                        {
-                            CalibLane l = lanes[i];
-                            lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
-                                ? (l.NoSignal ? "未收到音" : "已停止") : RowStateText(l);
-                        }
+                        // 批235: 与失败收尾共用 FinishAbortedRows, 两条路径不再各写一份。
+                        FinishAbortedRows("已停止", null);
                     }
-                    else if (!applied) RefreshState();
+                    else if (!applied)
+                    {
+                        RefreshState();
+                        // 批235: RefreshState 会把状态行改写成通用提示 —— 失败原因在这里盖回去。
+                        if (failText != null) lblState.Text = failText;
+                    }
                 });
             }
+        }
+
+        /// <summary>
+        /// 批235 (审查 L4-2): 测量异常/手动停止后的行状态收尾。
+        /// <para>为什么必须有: 直连模式每测一路都先把该行置「测量中…」; 合测模式先把**所有**行
+        /// 置「测量中…」再调 <c>MeasureLane</c>, 而那条调用没有逐行 catch —— 一旦抛异常
+        /// (回环源失效/端点被独占/超量程), 外层 catch 只写日志与状态行, 各行与「分流总延迟」行
+        /// 就永久停在「测量中…」。所以"停止"和"失败"两条收尾路径都走这里。</para>
+        /// </summary>
+        /// <param name="notMeasured">没读到值的行写什么: 停止 = "已停止", 失败 = "待测"。</param>
+        /// <param name="chainState">合测轮次「分流总延迟」行的状态; null = 按已有读数自动写。</param>
+        void FinishAbortedRows(string notMeasured, string chainState)
+        {
+            for (int i = 0; i < lanes.Count && i < lv.Items.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                lv.Items[i].SubItems[4].Text = double.IsNaN(l.MeasuredMs)
+                    ? (l.NoSignal ? "未收到音" : notMeasured) : RowStateText(l);
+            }
+            if (measuredThroughSplitter) UpdateChainRow(chainState);
         }
 
         /// <summary>把各段读数拼成一行, 便于一眼看出是整体偏还是单段离群。</summary>

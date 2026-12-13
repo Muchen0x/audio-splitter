@@ -1215,11 +1215,14 @@ namespace StereoSplitter
             // 「分流延迟测量」按下时现查当前状态, 不能用打开窗口时的旧快照。
             // 批213: 再给一个运行期捕获端采样率查询 —— 校准播放必须与真实分流输出用同一个采样率来源;
             // 分流没在跑时返回 0, 探针退回"按被测端点混音格式播放"并在结果里写明这处差异。
+            // 批235 (审查 L2-1): 再给一个"测量前把端点音量写成与运行期同条件"的入口 ——
+            // 停止态下端点音量已被还原, 而校准读数带的是端点真值, 不统一就会算出反向的平衡结论。
             calibForm = new LatencyCalibrationForm(list, outMs, ApplyCalibratedDelay, hostRunning, Bounds, captureId,
                 CollectCalibLanes,
                 delegate { return (state == AppState.Running && engine != null) ? runCaptureId : null; },
                 delegate { return (state == AppState.Running && engine != null) ? engine.CaptureRate : 0; },
-                ApplyCalibratedVolume);
+                ApplyCalibratedVolume,
+                EnterCalibVolumeContext);
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。
@@ -1314,6 +1317,95 @@ namespace StereoSplitter
             }
             Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + v + "%" +
                 (n > 1 ? "（同设备 " + n + " 张卡片一并写入）" : ""));
+        }
+
+        /// <summary>
+        /// 批235 (审查 L2-1): 校准前把各端点音量写成与运行期一致, 返回"测完还原"的动作。
+        /// <para><b>要解决的问题</b>: 分流**停止**后 <c>UnbindAll(restore:true)</c> 已把端点音量还原成
+        /// 启动前的值, 而停止态拖卡片音量只存盘、不写端点 (<see cref="OnCardVolumeScrolled"/> 里
+        /// <c>b == null</c>) —— 「卡片 40% / 端点 100%」于是长期并存。校准的扫频是**直接送进端点**的
+        /// (绕过路由矩阵), 读数里带的是端点真值; 算法却按卡片值认为"端点承载 ⇒ 读数已含这级衰减"。
+        /// 结果: 各路端点都被还原成同一值时读数全相等 → 误报"响度本来就一致"; 只有部分被改过时
+        /// 建议方向甚至反向。所以测量前先按卡片值写一遍端点, 测完再还原。</para>
+        /// <para>分流在跑时端点本来就是卡片值 (启动时写入 + 滑条直写), 无需进入。混音增益承载的设备
+        /// 运行时不写端点 (端点由用户/系统决定), 这里也不碰 —— 否则测量条件反而与运行期不同。</para>
+        /// <para>返回 null = 不需要或进入失败; 返回值是幂等的"还原"动作。</para>
+        /// </summary>
+        Action EnterCalibVolumeContext()
+        {
+            if (running || catalog == null) return null;
+            var opened = new List<EndpointVolumeBinding>();
+            var before = new List<float>();
+            var written = new List<string>();
+            try
+            {
+                var done = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    // 设备与音量的取值源必须与 CollectCalibLanes 完全一致 —— 校准窗里的
+                    // 「当前音量」就是它填的; 这里取别的值等于又制造一次"读数基准 != 界面值"。
+                    string id = SafeDeviceId(cards[i].SelectedDeviceIndex);
+                    if (string.IsNullOrEmpty(id) || !done.Add(id)) continue;
+                    // 混音增益承载: 运行期端点不受本程序控制, 写它反而与运行条件不一致。
+                    if (!EndpointVolumeAvailable(id)) continue;
+                    int vol = Math.Max(0, Math.Min(100, cards[i].volTrack.Value));
+                    MMDevice d = null;
+                    EndpointVolumeBinding b = null;
+                    try
+                    {
+                        d = catalog.Open(id);
+                        if (d == null) continue;
+                        b = new EndpointVolumeBinding(d, "校准", Log);   // 所有权转移, 下面不再管 d
+                        d = null;
+                        if (!b.IsValid) { b.Dispose(); continue; }
+                        float want = vol / 100f;
+                        float prev = b.ReadVolume();
+                        opened.Add(b);
+                        before.Add(prev);
+                        if (Math.Abs(prev - want) > 0.005f && b.WriteVolume(want))
+                            written.Add(DevNameFor(id) + " " + (int)Math.Round(prev * 100) + "%→" + vol + "%");
+                    }
+                    catch
+                    {
+                        if (b != null) { try { b.Dispose(); } catch { } }
+                        else if (d != null) { try { d.Dispose(); } catch { } }
+                    }
+                }
+                if (opened.Count == 0) return null;
+                if (written.Count > 0)
+                    Log("[校准] 停止态: 先按卡片值把端点音量写成与运行期一致（测完还原）: " +
+                        string.Join(", ", written.ToArray()));
+                float[] prevs = before.ToArray();
+                EndpointVolumeBinding[] held = opened.ToArray();
+                bool finished = false;
+                return delegate
+                {
+                    if (finished) return;      // 幂等: 正常收尾/异常收尾/关窗兜底都会调
+                    finished = true;
+                    int restored = 0;
+                    for (int k = 0; k < held.Length; k++)
+                    {
+                        try
+                        {
+                            if (Math.Abs(held[k].ReadVolume() - prevs[k]) > 0.005f)
+                            {
+                                if (held[k].WriteVolume(prevs[k])) restored++;
+                            }
+                        }
+                        catch { }
+                        try { held[k].Dispose(); } catch { }
+                    }
+                    if (restored > 0)
+                        Log("[校准] 端点音量已还原 " + restored + " 路（测前值）");
+                };
+            }
+            catch (Exception ex)
+            {
+                for (int k = 0; k < opened.Count; k++) { try { opened[k].Dispose(); } catch { } }
+                Log("[警告] 校准前写入端点音量失败: " + ex.Message +
+                    "；本轮读数按端点当前值, 平衡建议可能偏");
+                return null;
+            }
         }
 
         /// <summary>
