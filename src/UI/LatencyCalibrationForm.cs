@@ -6,6 +6,38 @@ using System.Windows.Forms;
 
 namespace StereoSplitter
 {
+    /// <summary>
+    /// 批240 (审查 C1 + A1): 把一路的音量建议写回, **并读回校验**。
+    /// <para><b>为什么不再是 <c>Action&lt;string,int&gt;</c></b>: 旧回调是 void, 只有抛异常才算失败 ——
+    /// 卡片被删、端点写不进、承载者被悄悄改成混音增益, 界面都照样显示"已写入"。现在写完必须
+    /// 读回实际值核对, 不一致就返回 -1, 由校准窗如实显示"写入失败"。</para>
+    /// <para><b>端点承载为什么要传目标电平</b>: 端点"百分比 ↔ dB"没有可靠的通用换算 (批239 实测
+    /// 按量程线性换算偏差 14~52dB), 所以由主窗口对设备做闭环 —— 写候选百分比 → 读回真实 dB →
+    /// 按差值修正, 直到落进容差; <paramref name="percent"/> 只是它的起点/估算值。</para>
+    /// </summary>
+    /// <param name="deviceId">输出设备 ID。</param>
+    /// <param name="endpointCarrier">true = 音量由设备端点承载; false = 混音增益 (百分比即精确解)。</param>
+    /// <param name="percent">估算的百分比 (0~100)。混音增益以它为准。</param>
+    /// <param name="targetLevelDb">端点要落到的目标电平 (dB, 绝对值); 混音增益传 NaN。</param>
+    /// <returns>实际写入并读回确认的百分比 (0~100); 失败 = -1。</returns>
+    delegate int CalibVolumeWriter(string deviceId, bool endpointCarrier, int percent, double targetLevelDb);
+
+    /// <summary>
+    /// 批240: 校准期间的端点音量上下文 (批235 <c>EnterCalibVolumeContext</c> 的返回值)。
+    /// <para>把"还原动作"和"读端点真实电平"放在一起: 测量前主窗口把端点写成与运行期同条件,
+    /// 测量与算建议时都要以**那一刻的真实电平**为准 —— 端点电平在进入上下文之后才等于卡片值,
+    /// 开窗时读到的那个值作废。</para>
+    /// </summary>
+    sealed class CalibVolumeContext
+    {
+        /// <summary>幂等的还原动作 (测完/失败/关窗都会调, 重复调用不重复写设备)。</summary>
+        public Action Exit;
+        /// <summary>
+        /// 读某设备端点的真实电平: 返回 <c>[当前电平 dB, 上限电平 dB]</c>, 读不到返回 null。
+        /// </summary>
+        public Func<string, double[]> ReadLevel;
+    }
+
     /// <summary>一路待校准的输出 (一台设备)。</summary>
     sealed class CalibLane
     {
@@ -50,8 +82,18 @@ namespace StereoSplitter
         /// 把这一段的衰减解析补回去, 否则这一路会显得比实际安静。</para>
         /// </summary>
         public bool VolumeIsEndpoint;
-        /// <summary>端点音量标尺的 dB 跨度 (100% 对应多少 dB); 混音增益不用它。拿不到时填典型值。</summary>
-        public double VolumeSpanDb = LatencyCalibrationForm.TypicalEndpointSpanDb;
+        /// <summary>
+        /// 端点当前音量的**真实电平** (dB, <c>MasterVolumeLevel</c>)。混音增益承载时为 NaN。
+        /// <para>批240: 百分比 ↔ dB 的换算一律以它为准 —— 批239 实测"标量在 VolumeRange 内按 dB
+        /// 线性"是错的, 用量程换算会系统性偏差十几到几十 dB。</para>
+        /// </summary>
+        public double VolumeCurrentDb = double.NaN;
+        /// <summary>端点音量拉满时的电平 (dB)。余量 = 它 − <see cref="VolumeCurrentDb"/>, 不需要模型。</summary>
+        public double VolumeMaxDb = 0;
+        /// <summary>端点标量→dB 曲线的幂律系数 (由当前点拟合); 混音增益承载时为 NaN。</summary>
+        public double VolumeCurveK = double.NaN;
+        /// <summary>true = 读不到当前点, <see cref="VolumeCurveK"/> 用的是经验默认值 (估算值不可靠)。</summary>
+        public bool VolumeCurveAssumed;
 
         /// <summary>本路扫频在麦克风处的相对电平 (dB, 中位数); NaN = 没测到。</summary>
         public double MeasuredDb = double.NaN;
@@ -60,14 +102,31 @@ namespace StereoSplitter
         /// <summary>扫频幅度贴满幅 → 可能削顶, 不给音量建议。</summary>
         public bool Clipped;
 
-        /// <summary>建议音量百分比; 只在 HasVolumeSuggestion 为 true 时有效。</summary>
+        /// <summary>建议音量百分比 (估算值); 只在 HasVolumeSuggestion 为 true 时有效。</summary>
         public int SuggestedVolumePercent;
-        /// <summary>建议的调整量 (dB, 负=衰减)。</summary>
+        /// <summary>
+        /// 建议的调整量 (dB, 负=衰减)。<b>这才是建议的权威表达</b> —— 百分比只是按曲线估出来的,
+        /// 端点承载时真正写入哪个百分比由写回时的闭环决定 (可能与估算差一两个百分点)。
+        /// </summary>
         public double VolumeDeltaDb;
+        /// <summary>
+        /// 端点要落到的**目标电平** (dB, 绝对值)。写回时闭环就是拿它去逼近; 混音增益承载时为 NaN。
+        /// <para>用绝对电平而不是"当前 + 增量", 是因为写回时端点可能已经不在测量时的那个值上
+        /// (停止态的端点音量会被还原), 绝对目标才仍然成立。</para>
+        /// </summary>
+        public double VolumeTargetLevelDb = double.NaN;
         /// <summary>这一路是否生成了音量建议。</summary>
         public bool HasVolumeSuggestion;
-        /// <summary>不给建议的原因, 或"已按上限截断"的说明 (null = 正常)。</summary>
+        /// <summary>不给建议的原因, 或"已按上限截断"/"音量格太粗"的说明 (null = 正常)。</summary>
         public string VolumeNote;
+        /// <summary>批240 (审查 C1): 写回失败 (找不到卡片/端点写不进/读回不一致)。</summary>
+        public bool VolumeWriteFailed;
+        /// <summary>
+        /// 批240: 这一路**已经写成功** (逐路记, 不共用窗口级的 <c>volumeApplied</c>)。
+        /// <para>部分路写失败时, 成功的那几路仍要如实显示"已写入" —— 共用一个标志会让它们
+        /// 退回显示建议值, 看起来像全都没写。</para>
+        /// </summary>
+        public bool VolumeApplied;
     }
 
     /// <summary>
@@ -121,7 +180,7 @@ namespace StereoSplitter
         readonly Func<IList<CalibLane>> rescanLanes;
         readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存
         /// <summary>批233: (deviceId, 音量%) → 写回卡片音量并保存。null = 该入口不支持写回音量。</summary>
-        readonly Action<string, int> applyVolume;
+        readonly CalibVolumeWriter applyVolume;
         /// <summary>
         /// 批235 (审查 L2-1): 测量前"临时把端点音量写成与运行期同条件"的入口, 返回值是
         /// "测完还原"的动作 (null = 不需要/进入失败)。null 委托 = 调用方不支持 (探针直接 new 的场景)。
@@ -132,9 +191,9 @@ namespace StereoSplitter
         /// 各路端点都被还原成同一值时读数全相等, 会误报"各路响度本来就一致" (假阴性);
         /// 只有部分端点被改过时, 建议方向甚至可能是反的。</para>
         /// </summary>
-        readonly Func<Action> enterVolumeContext;
-        /// <summary>批235: 当前还没收尾的"端点还原动作"。幂等收尾, 正常/异常/关窗三处共用。</summary>
-        Action volumeContextExit;
+        readonly Func<CalibVolumeContext> enterVolumeContext;
+        /// <summary>批235: 当前还没收尾的"端点音量上下文"。幂等收尾, 正常/异常/关窗三处共用。</summary>
+        CalibVolumeContext volumeContext;
         /// <summary>实际分流用的输出缓冲档位 (毫秒)。测量必须用同一个值, 否则两路的缓冲差测不准。</summary>
         readonly int outLatencyMs;
         /// <summary>
@@ -269,8 +328,8 @@ namespace StereoSplitter
         public LatencyCalibrationForm(IList<CalibLane> lanes, int outLatencyMs, Action<string, int> applyDelay,
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
             Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null,
-            Func<int> currentCaptureRate = null, Action<string, int> applyVolume = null,
-            Func<Action> enterVolumeContext = null)
+            Func<int> currentCaptureRate = null, CalibVolumeWriter applyVolume = null,
+            Func<CalibVolumeContext> enterVolumeContext = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
@@ -1317,9 +1376,12 @@ namespace StereoSplitter
         string VolumeCellText(CalibLane l)
         {
             if (!l.HasVolumeSuggestion) return l.VolumeNote ?? "—";
-            if (volumeApplied) return l.SuggestedVolumePercent + "% 已写入";
-            if (l.SuggestedVolumePercent == l.CurrentVolumePercent) return "已平衡";
-            return l.SuggestedVolumePercent + "%（" + l.VolumeDeltaDb.ToString("+0.0;-0.0") + "dB）" +
+            // 批240: 失败要如实显示 —— 旧实现写完无条件显示"已写入"。
+            if (l.VolumeWriteFailed) return "写入失败";
+            if (l.VolumeApplied) return l.CurrentVolumePercent + "% 已写入";
+            if (l.VolumeDeltaDb == 0) return "已平衡";
+            // dB 是权威建议, 百分比只是按曲线估的 (端点由写回时的闭环实测确定)。
+            return l.VolumeDeltaDb.ToString("+0.0;-0.0") + "dB ≈" + l.SuggestedVolumePercent + "%" +
                 (l.VolumeNote != null ? "*" : "");
         }
 
@@ -1407,13 +1469,17 @@ namespace StereoSplitter
                 btnApply.Enabled = !applied && changes > 0;
                 // 批233: 音量建议也在这句状态里点一下数量 —— 不然用户只看到延迟"无需改动",
                 // 不会注意到右边还有一个待应用的音量建议。
-                int volChanges = 0;
+                // 批240: 数量按 dB 建议算 (估算百分比可能恰好等于当前值), 且已写成功的路不再算待办。
+                int volChanges = 0, volPending = 0;
                 for (int i = 0; i < lanes.Count; i++)
-                    if (lanes[i].HasVolumeSuggestion &&
-                        lanes[i].SuggestedVolumePercent != lanes[i].CurrentVolumePercent) volChanges++;
-                if (volChanges > 0)
-                    lblState.Text += " 音量建议调整 " + volChanges + " 路。";
-                else if (volumeApplied)
+                {
+                    if (!lanes[i].HasVolumeSuggestion || lanes[i].VolumeDeltaDb == 0) continue;
+                    volChanges++;
+                    if (!lanes[i].VolumeApplied) volPending++;
+                }
+                if (volPending > 0)
+                    lblState.Text += " 音量建议调整 " + volPending + " 路。";
+                else if (volChanges > 0)
                     lblState.Text += " 音量建议已写入。";
             }
             else
@@ -1546,7 +1612,10 @@ namespace StereoSplitter
             l.HasVolumeSuggestion = false;
             l.SuggestedVolumePercent = l.CurrentVolumePercent;
             l.VolumeDeltaDb = 0;
+            l.VolumeTargetLevelDb = double.NaN;
             l.VolumeNote = null;
+            l.VolumeWriteFailed = false;
+            l.VolumeApplied = false;
             // 批235: 这一条就是上面说的那个漏 —— 失败标记必须随每轮复位。
             l.NoSignal = false;
         }
@@ -1555,16 +1624,48 @@ namespace StereoSplitter
         /// 批235 (审查 L2-1): 进入"测量与运行同条件"的音量上下文 —— 让主窗口按卡片值把各端点
         /// 音量写一遍, 使校准读数与真实分流时的条件一致。只直连模式需要: 合测所有路一起发声,
         /// 分不出单路音量, 也就不生成音量建议。
+        /// <para>批240: 进入之后**必须重读各路的端点真实电平** —— 开窗时读到的那个值是进入前的,
+        /// 停止态下它根本不等于卡片值; 平衡音量的余量、容差、目标电平全都要以此刻的电平为准。</para>
         /// </summary>
         void EnterVolumeContext()
         {
             ExitVolumeContext();     // 上一轮若没收尾 (异常/换代), 先还原掉, 别把两次改动叠在一起
             if (enterVolumeContext == null) return;
-            try { volumeContextExit = enterVolumeContext(); }
+            CalibVolumeContext ctx = null;
+            try { ctx = enterVolumeContext(); }
             catch (Exception ex)
             {
                 Append("[注意] 测量前写入端点音量失败: " + ex.Message +
                     "；本轮读数按端点当前值, 平衡建议可能偏（请先在主窗口调整音量后重测）。");
+                return;
+            }
+            if (ctx == null) return;
+            volumeContext = ctx;
+            RefreshEndpointLevels(ctx);
+        }
+
+        /// <summary>
+        /// 批240: 按当前上下文重读各路端点的真实电平与上限电平。
+        /// 读不到的保持 NaN —— 后续一律按"未知"处理 (不许提升、百分比标为待实测), 不猜。
+        /// </summary>
+        void RefreshEndpointLevels(CalibVolumeContext ctx)
+        {
+            if (ctx == null || ctx.ReadLevel == null) return;
+            for (int i = 0; i < lanes.Count; i++)
+            {
+                CalibLane l = lanes[i];
+                if (!l.VolumeIsEndpoint) continue;
+                double[] lv = null;
+                try { lv = ctx.ReadLevel(l.DeviceId); }
+                catch { lv = null; }
+                if (lv == null || lv.Length < 2)
+                {
+                    l.VolumeCurrentDb = double.NaN;
+                    l.VolumeMaxDb = 0;
+                    continue;
+                }
+                l.VolumeCurrentDb = lv[0];
+                l.VolumeMaxDb = lv[1];
             }
         }
 
@@ -1574,10 +1675,10 @@ namespace StereoSplitter
         /// </summary>
         void ExitVolumeContext()
         {
-            Action a = volumeContextExit;
-            volumeContextExit = null;
-            if (a == null) return;
-            try { a(); } catch { /* 还原失败不该影响收尾; 端点绑定自己会把原因写进日志 */ }
+            CalibVolumeContext ctx = volumeContext;
+            volumeContext = null;
+            if (ctx == null || ctx.Exit == null) return;
+            try { ctx.Exit(); } catch { /* 还原失败不该影响收尾; 端点绑定自己会把原因写进日志 */ }
         }
 
         void StartMeasure(bool split)
@@ -1957,21 +2058,47 @@ namespace StereoSplitter
         /// 典型 Windows 端点音量标尺: 0 → 100% 约 65.25dB。拿不到设备自己的量程时按它换算,
         /// 并在日志里注明 —— 换算比例直接决定"−3dB 到底走几个百分点", 不能悄悄猜。
         /// </summary>
-        internal const double TypicalEndpointSpanDb = 65.25;
+        /// <summary>
+        /// 端点音量"标量 → dB"曲线的幂律系数 (<c>dB ≈ k·log10(标量)</c>)。
+        /// <para>批239 实测本机 10 个渲染端点, 系数落在 32.9~34.9 (中位 ≈ 34.5), 且**与设备
+        /// VolumeRange 跨度基本无关**。这里只是**估算与初值**: 真正的百分比由写回时的
+        /// "写候选 → 读回真实 dB → 修正" 闭环决定, 曲线形式错了也照样收敛。</para>
+        /// <para>读得到当前点时按该点拟合 (<see cref="FitEndpointCurveK"/>), 读不到才用这个默认值。</para>
+        /// </summary>
+        internal const double DefaultEndpointCurveK = 34.5;
         /// <summary>路间响度差超过这个值就不给建议: 多半是某路音量设得太低, 或读数不可信。</summary>
         internal const double MaxVolumeSpreadDb = 24.0;
         /// <summary>单次调整上限 (dB)。防止一条坏读数把某一路直接摁到 0%。</summary>
         internal const double MaxVolumeTrimDb = 12.0;
         /// <summary>本路各段 dB 极差门槛: 超过它说明响度读数本身不稳, 不给建议。</summary>
         internal const double MaxVolumeTakeSpreadDb = 3.0;
-        /// <summary>小于这个差就算"已平衡" (百分比量化本身约 0.65dB 一格)。</summary>
+        /// <summary>
+        /// 小于这个差就算"已平衡"的下限 (dB)。
+        /// <para>批240 (审查 A2): 实际容差取 <c>max(这个值, 该路当前点 1 个百分点的真实步长)</c> ——
+        /// 低音量区 1% 可达 1.5dB (10% 处), 固定 0.5dB 会让那一路每轮都来回抖; 高音量区 1% 只有
+        /// 0.19dB (80% 处), 固定 0.5dB 又相当于"三步以内都不动"。</para>
+        /// </summary>
         internal const double VolumeMatchToleranceDb = 0.5;
 
-        /// <summary>端点音量标尺: 一个百分点等于多少 dB。</summary>
-        internal static double DbPerPercent(double spanDb)
+        /// <summary>
+        /// 批240: 由端点当前的 (标量, 真实 dB) 拟合幂律系数 <c>k = dB / log10(标量)</c>。
+        /// <para>要求标量在 (0,1) 内且 dB 为负 —— 100% 时 dB=0、log10 也为 0, 这一点拟合不出系数,
+        /// 返回 false 由调用方退回经验默认值 (并在界面上标明"按经验曲线估算")。</para>
+        /// <para>这个拟合只用于**估算百分比与容差**; 真正写回时走"写候选 → 读回真实 dB → 修正"的
+        /// 闭环, 所以曲线形式与真实驱动不一致也不会让结果算错。</para>
+        /// </summary>
+        internal static bool FitEndpointCurveK(double scalar, double db, out double k)
         {
-            if (double.IsNaN(spanDb) || spanDb < 1.0) spanDb = TypicalEndpointSpanDb;
-            return spanDb / 100.0;
+            k = 0;
+            if (double.IsNaN(scalar) || double.IsNaN(db)) return false;
+            if (scalar <= 0.0 || scalar >= 1.0) return false;
+            if (db >= 0.0 || double.IsInfinity(db)) return false;
+            double lg = Math.Log10(scalar);
+            if (lg > -1e-9) return false;            // 贴着 100% 时 log10→0, 系数无意义
+            double v = db / lg;
+            if (double.IsNaN(v) || double.IsInfinity(v) || v < 5.0 || v > 200.0) return false;
+            k = v;
+            return true;
         }
 
         /// <summary>
@@ -1989,24 +2116,43 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 该路从当前百分比还能往上加多少 dB。
-        /// <para>端点按 dB 线性、混音增益按线性幅度 —— 两者是不同的尺子, 这里各按各的算。</para>
+        /// 该路从当前音量还能往上加多少 dB。
+        /// <para>端点: <b>不需要任何模型</b> —— 余量 = 端点上限电平 − 当前真实电平, 两个都是读出来的。
+        /// 读不到当前电平时返回 0 (保守: 那一路不许被提升, 免得目标定得根本达不到)。</para>
+        /// <para>混音增益: 线性幅度, 精确。</para>
         /// </summary>
-        internal static double HeadroomDb(int volPercent, bool endpointCarrier, double spanDb)
+        internal static double HeadroomDb(int volPercent, bool endpointCarrier, double currentDb, double maxDb)
         {
             int p = Math.Max(0, Math.Min(100, volPercent));
             if (p >= 100) return 0;
-            if (endpointCarrier) return (100 - p) * DbPerPercent(spanDb);
-            return 20.0 * Math.Log10(100.0 / Math.Max(1, p));
+            if (!endpointCarrier) return 20.0 * Math.Log10(100.0 / Math.Max(1, p));
+            if (double.IsNaN(currentDb) || double.IsNaN(maxDb)) return 0;
+            double h = maxDb - currentDb;
+            return h > 0 ? h : 0;
         }
 
-        /// <summary>把 dB 调整落到百分比上 —— <see cref="HeadroomDb"/> 那把尺子的逆运算。</summary>
-        internal static int ApplyVolumeTrim(int volPercent, double deltaDb, bool endpointCarrier, double spanDb)
+        /// <summary>
+        /// 把 dB 调整落到百分比上 (<see cref="HeadroomDb"/> 的逆运算)。<b>这是估算值。</b>
+        /// <para>混音增益按线性幅度换算, 精确; 端点按 <paramref name="curveK"/> 那条幂律曲线估算,
+        /// 真正的值由写回时的闭环决定 —— 两者可能差一两个百分点, 界面与日志以闭环结果为准。</para>
+        /// <para>返回 -1 = 估算不出来 (端点读不到当前电平/系数无效), 调用方必须显式说明,
+        /// 不能当成 0% 或 100%。</para>
+        /// </summary>
+        internal static int ApplyVolumeTrim(int volPercent, double currentDb, double deltaDb,
+            bool endpointCarrier, double curveK)
         {
             int p = Math.Max(0, Math.Min(100, volPercent));
-            double np = endpointCarrier
-                ? p + deltaDb / DbPerPercent(spanDb)
-                : Math.Max(1, p) * Math.Pow(10.0, deltaDb / 20.0);
+            double np;
+            if (!endpointCarrier)
+            {
+                np = Math.Max(1, p) * Math.Pow(10.0, deltaDb / 20.0);
+            }
+            else
+            {
+                if (double.IsNaN(currentDb) || double.IsNaN(curveK) || curveK <= 0) return -1;
+                np = Math.Pow(10.0, (currentDb + deltaDb) / curveK) * 100.0;
+            }
+            if (double.IsNaN(np) || double.IsInfinity(np)) return -1;
             int r = (int)Math.Round(np);
             if (r < 0) r = 0;
             if (r > 100) r = 100;
@@ -2014,7 +2160,41 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 平衡音量: 给出每一路的建议百分比。返回 false 时 <paramref name="note"/> 说明为什么不做。
+        /// 批240 (审查 A2): 该路当前点上, **一个百分点等于多少 dB**。
+        /// <para>端点按幂律曲线算 (10% 处约 1.5dB、80% 处约 0.19dB), 混音增益按线性幅度算。
+        /// 容差取 <c>max(VolumeMatchToleranceDb, 这个值)</c> —— 否则低音量区永远达不到容差、
+        /// 每轮来回抖一格, 高音量区又"三步以内都不动"。</para>
+        /// </summary>
+        internal static double StepDbAt(int volPercent, bool endpointCarrier, double curveK)
+        {
+            int p = Math.Max(0, Math.Min(100, volPercent));
+            if (!endpointCarrier)
+            {
+                int a = Math.Max(1, Math.Min(99, p));
+                return 20.0 * Math.Log10((a + 1) / (double)a);
+            }
+            if (double.IsNaN(curveK) || curveK <= 0) return VolumeMatchToleranceDb;
+            double s = Math.Max(0.01, p / 100.0);
+            double step = curveK * Math.Abs(Math.Log10((s + 0.01) / s));
+            if (double.IsNaN(step) || double.IsInfinity(step) || step <= 0) return VolumeMatchToleranceDb;
+            return step;
+        }
+
+        /// <summary>
+        /// 这一路的容差: 至少 <see cref="VolumeMatchToleranceDb"/>, 但不小于该路一个百分点的真实步长。
+        /// </summary>
+        internal static double VolumeToleranceDb(int volPercent, bool endpointCarrier, double curveK)
+        {
+            double step = StepDbAt(volPercent, endpointCarrier, curveK);
+            return step > VolumeMatchToleranceDb ? step : VolumeMatchToleranceDb;
+        }
+
+        /// <summary>
+        /// 平衡音量: 给出每一路**要调多少 dB**。返回 false 时 <paramref name="note"/> 说明为什么不做。
+        ///
+        /// <para><b>批240: 建议的权威表达是 dB, 不是百分比。</b> 百分比要靠"标量 ↔ dB"的换算,
+        /// 而端点那一侧实测并不存在一个可靠的通用换算 (批239: 按量程线性换算偏差 14~52dB)。
+        /// 所以这里只在 dB 域做决策, 百分比由调用方按曲线估算、写回时再由闭环实测确定。</para>
         ///
         /// <para><b>基准为什么取中位数、再被"提升上限"夹一次</b>: 只以"最安静的一路"为基准,
         /// 等于把所有路都往下压, 整体白白变轻; 只以"最响的一路"为基准, 又要给安静的那几路
@@ -2025,22 +2205,26 @@ namespace StereoSplitter
         /// 与当前最响那一路同电平, 不构成新的削顶风险。真正该防的是**读数**削顶, 那由
         /// <c>CalibLane.Clipped</c> 在输入端拦住。</para>
         ///
-        /// <para><paramref name="effectiveDb"/> 里 NaN = 这一路不参与 (读数不稳/未测到)。</para>
+        /// <para><paramref name="effectiveDb"/> 里 NaN = 这一路不参与 (读数不稳/未测到);
+        /// <paramref name="headroomDb"/> 是该路还能往上加多少 dB (读不到时给 0 = 不许提升);
+        /// <paramref name="toleranceDb"/> 是该路"算已平衡"的容差 (见 <see cref="VolumeToleranceDb"/>)。</para>
         /// </summary>
         internal static bool BalanceVolumes(double[] effectiveDb, int[] percent, bool[] endpointCarrier,
-            double[] spanDb, out int[] suggestedPercent, out double targetDb, out string note)
+            double[] headroomDb, double[] toleranceDb,
+            out double[] deltaDb, out double targetDb, out string note)
         {
-            suggestedPercent = null;
+            deltaDb = null;
             targetDb = double.NaN;
             note = null;
-            if (effectiveDb == null || percent == null || endpointCarrier == null || spanDb == null)
+            if (effectiveDb == null || percent == null || endpointCarrier == null
+                || headroomDb == null || toleranceDb == null)
             {
                 note = "内部数据缺失，未生成音量建议。";
                 return false;
             }
 
-            int n = Math.Min(Math.Min(effectiveDb.Length, percent.Length),
-                Math.Min(endpointCarrier.Length, spanDb.Length));
+            int n = Math.Min(Math.Min(Math.Min(effectiveDb.Length, percent.Length),
+                Math.Min(endpointCarrier.Length, headroomDb.Length)), toleranceDb.Length);
             var idx = new List<int>(n);
             for (int i = 0; i < n; i++)
             {
@@ -2080,23 +2264,27 @@ namespace StereoSplitter
             for (int k = 0; k < idx.Count; k++)
             {
                 int i = idx[k];
-                double maxReachable = effectiveDb[i] + HeadroomDb(percent[i], endpointCarrier[i], spanDb[i]);
+                double h = headroomDb[i];
+                if (double.IsNaN(h) || double.IsInfinity(h) || h < 0) h = 0;   // 读不到 = 不许提升
+                double maxReachable = effectiveDb[i] + h;
                 if (maxReachable < cap) cap = maxReachable;
             }
             targetDb = Math.Min(med, cap);
 
-            var outp = new int[n];
-            for (int i = 0; i < n; i++) outp[i] = percent[i];
+            var outp = new double[n];
             for (int k = 0; k < idx.Count; k++)
             {
                 int i = idx[k];
                 double d = targetDb - effectiveDb[i];
                 if (d > MaxVolumeTrimDb) d = MaxVolumeTrimDb;
                 else if (d < -MaxVolumeTrimDb) d = -MaxVolumeTrimDb;
-                if (Math.Abs(d) < VolumeMatchToleranceDb) continue;
-                outp[i] = ApplyVolumeTrim(percent[i], d, endpointCarrier[i], spanDb[i]);
+                // 批240 (A2): 容差按该路自己的量化步长取 —— 低音量区一格 1.5dB, 固定 0.5dB 会每轮抖。
+                double tol = toleranceDb[i];
+                if (double.IsNaN(tol) || tol < VolumeMatchToleranceDb) tol = VolumeMatchToleranceDb;
+                if (Math.Abs(d) < tol) continue;      // 0 = 这一路不动
+                outp[i] = d;
             }
-            suggestedPercent = outp;
+            deltaDb = outp;
             return true;
         }
 
@@ -2233,18 +2421,45 @@ namespace StereoSplitter
             var db = new double[n];
             var pct = new int[n];
             var ep = new bool[n];
-            var span = new double[n];
+            var head = new double[n];
+            var tol = new double[n];
             for (int i = 0; i < n; i++)
             {
                 CalibLane l = lanes[i];
                 l.HasVolumeSuggestion = false;
                 l.SuggestedVolumePercent = l.CurrentVolumePercent;
                 l.VolumeDeltaDb = 0;
+                l.VolumeTargetLevelDb = double.NaN;
                 l.VolumeNote = null;
+                l.VolumeWriteFailed = false;
+                l.VolumeApplied = false;
                 db[i] = double.NaN;
                 pct[i] = Math.Max(0, Math.Min(100, l.CurrentVolumePercent));
                 ep[i] = l.VolumeIsEndpoint;
-                span[i] = l.VolumeSpanDb;
+
+                // 批240: 端点这一侧不再用"量程 ÷ 100"当尺子 —— 先把当前点拟合成幂律系数,
+                // 余量则直接用"上限电平 − 当前真实电平" (两个都是读出来的, 没有模型)。
+                if (l.VolumeIsEndpoint)
+                {
+                    double k;
+                    if (FitEndpointCurveK(pct[i] / 100.0, l.VolumeCurrentDb, out k))
+                    {
+                        l.VolumeCurveK = k;
+                        l.VolumeCurveAssumed = false;
+                    }
+                    else
+                    {
+                        l.VolumeCurveK = DefaultEndpointCurveK;
+                        l.VolumeCurveAssumed = true;
+                    }
+                }
+                else
+                {
+                    l.VolumeCurveK = double.NaN;
+                    l.VolumeCurveAssumed = false;
+                }
+                head[i] = HeadroomDb(pct[i], l.VolumeIsEndpoint, l.VolumeCurrentDb, l.VolumeMaxDb);
+                tol[i] = VolumeToleranceDb(pct[i], l.VolumeIsEndpoint, l.VolumeCurveK);
 
                 if (double.IsNaN(l.MeasuredDb)) { l.VolumeNote = "未测到"; continue; }
                 if (!l.Converged) { l.VolumeNote = "预热不足"; continue; }
@@ -2256,10 +2471,10 @@ namespace StereoSplitter
                 db[i] = EffectiveDb(l.MeasuredDb, l.CurrentVolumePercent, l.VolumeIsEndpoint);
             }
 
-            int[] sug;
+            double[] delta;
             double target;
             string note;
-            if (!BalanceVolumes(db, pct, ep, span, out sug, out target, out note))
+            if (!BalanceVolumes(db, pct, ep, head, tol, out delta, out target, out note))
             {
                 volumeSkipNote = note;
                 volumeTargetDb = double.NaN;
@@ -2272,19 +2487,32 @@ namespace StereoSplitter
             {
                 if (double.IsNaN(db[i])) continue;
                 CalibLane l = lanes[i];
-                l.SuggestedVolumePercent = sug[i];
                 l.HasVolumeSuggestion = true;
-                // 报出去的调整量按**百分比真正落到的**换算, 不按理论目标 —— 百分比是整数
-                // (端点约 0.65dB 一格), 还可能被 ±上限截断, 两者都会让"说出来的 dB"与
-                // "实际改了多少"对不上。
-                double applied = l.VolumeIsEndpoint
-                    ? (sug[i] - l.CurrentVolumePercent) * DbPerPercent(l.VolumeSpanDb)
-                    : 20.0 * Math.Log10(Math.Max(1, sug[i]) / (double)Math.Max(1, l.CurrentVolumePercent));
-                l.VolumeDeltaDb = applied;
+                l.VolumeDeltaDb = delta[i];     // 建议的权威表达: 要调多少 dB (0 = 不动)
+
+                // 百分比只是**估算**: 混音增益精确, 端点按拟合曲线估, 真值由写回时的闭环决定。
+                int est = ApplyVolumeTrim(pct[i], l.VolumeCurrentDb, delta[i], l.VolumeIsEndpoint, l.VolumeCurveK);
+                if (est < 0)
+                {
+                    // 读不到端点当前电平 → 估不出百分比, 但 dB 建议仍然有效 (写回时闭环能解)。
+                    l.SuggestedVolumePercent = l.CurrentVolumePercent;
+                    if (delta[i] != 0)
+                        l.VolumeNote = "端点当前电平读不到，百分比待写入时实测确定";
+                }
+                else
+                {
+                    l.SuggestedVolumePercent = est;
+                }
+
+                // 端点要落到的**绝对**目标电平: 写回时端点可能已不在测量时的值上 (停止态会还原),
+                // 只有绝对目标才仍然成立。
+                if (l.VolumeIsEndpoint && !double.IsNaN(l.VolumeCurrentDb))
+                    l.VolumeTargetLevelDb = l.VolumeCurrentDb + delta[i];
+
                 double want = target - db[i];
                 if (Math.Abs(want) > MaxVolumeTrimDb)
                     l.VolumeNote = "已按 ±" + MaxVolumeTrimDb.ToString("0") + "dB 上限调整，仍差 " +
-                        (want - applied).ToString("+0.0;-0.0") + " dB";
+                        (want - delta[i]).ToString("+0.0;-0.0") + " dB";
             }
         }
 
@@ -2297,7 +2525,7 @@ namespace StereoSplitter
                 CalibLane l = lanes[i];
                 if (!l.HasVolumeSuggestion) continue;
                 valid++;
-                if (l.SuggestedVolumePercent != l.CurrentVolumePercent) changes++;
+                if (l.VolumeDeltaDb != 0) changes++;      // 批240: 以 dB 建议为准, 不看估算的百分比
             }
             if (valid == 0)
             {
@@ -2316,10 +2544,15 @@ namespace StereoSplitter
                         Append(l.Display + ": 未生成音量建议（" + l.VolumeNote + "）");
                     continue;
                 }
-                int diff = l.SuggestedVolumePercent - l.CurrentVolumePercent;
-                Append(string.Format("{0}: 音量 {1}% → {2}%（{3:0.0}dB 相对基准）",
-                    l.Display, l.CurrentVolumePercent, l.SuggestedVolumePercent, l.VolumeDeltaDb)
-                    + (diff == 0 ? "，已平衡" : "")
+                // 批240: 先说要调多少 dB (权威), 再说估算的百分比 —— 端点那一侧百分比是按曲线估的,
+                // 真正写入哪个百分比由写回时的"写候选→读回真实 dB→修正"闭环决定。
+                string head = string.Format("{0}: 建议 {1} dB", l.Display, l.VolumeDeltaDb.ToString("+0.0;-0.0"));
+                if (l.VolumeDeltaDb == 0) head = l.Display + ": 已平衡";
+                else if (!double.IsNaN(l.VolumeTargetLevelDb))
+                    head += string.Format("（端点目标电平 {0:0.0} dB）", l.VolumeTargetLevelDb);
+                Append(head
+                    + (l.VolumeDeltaDb == 0 ? ""
+                        : string.Format("，音量 {0}% → 约 {1}%", l.CurrentVolumePercent, l.SuggestedVolumePercent))
                     + (l.VolumeNote != null ? "；" + l.VolumeNote : ""));
             }
             if (volumeSkipNote != null) Append(volumeSkipNote);
@@ -2330,15 +2563,17 @@ namespace StereoSplitter
             else
             {
                 Append("点「平衡音量」写入各路卡片音量（走卡片音量滑条同一条路径，含存盘）。" +
-                    "端点承载的卡片按 dB 换算，混音增益的卡片按线性幅度换算 —— 两种尺子不同，已分别处理。");
-                // 只有拿不到设备量程时才需要提示"用了典型值"。
+                    "端点承载的卡片按**实测电平**闭环求解（写候选 → 读回真实 dB → 修正），" +
+                    "混音增益的卡片按线性幅度换算 —— 两种承载方式不同，已分别处理。");
+                // 读不到端点当前电平时, 估算的百分比用的是经验曲线, 要说清楚。
                 bool assumed = false;
                 for (int i = 0; i < lanes.Count; i++)
-                    if (lanes[i].HasVolumeSuggestion && lanes[i].VolumeIsEndpoint &&
-                        Math.Abs(lanes[i].VolumeSpanDb - TypicalEndpointSpanDb) < 1e-9) assumed = true;
+                    if (lanes[i].HasVolumeSuggestion && lanes[i].VolumeIsEndpoint && lanes[i].VolumeCurveAssumed)
+                        assumed = true;
                 if (assumed)
-                    Append("注: 有设备的端点音量量程读不到，按典型 " + TypicalEndpointSpanDb.ToString("0.00") +
-                        "dB 换算（0→100%）；若听感差一口气，可手动微调后重测。");
+                    Append("注: 有设备读不到端点当前电平，上面的百分比按经验曲线（dB ≈ " +
+                        DefaultEndpointCurveK.ToString("0.0") + "·log10(音量)）估算；" +
+                        "写入时会按设备实测修正，最终以写入后的读回值为准。");
             }
             Append("提示: 平衡音量不改变总音量太多 —— 目标取各路中位电平，只会把偏响的压下来、"
                 + "偏轻的提上去，两端都受设备音量上限约束。");
@@ -2409,6 +2644,8 @@ namespace StereoSplitter
         /// <summary>
         /// 批233: 把音量建议写回卡片。走的是与用户拖卡片音量滑条**同一条**路径 (主窗口回调),
         /// 因此端点音量/混音增益的归属、存盘、运行期热更新都由既有逻辑决定, 这里不另开写入通道。
+        /// <para>批240 (审查 C1): 写完**必须读回**才算成功 —— 回调返回实际写入的百分比, 失败返回 -1。
+        /// 找不到卡片、端点写不进、读回对不上, 一律如实显示"写入失败", 不再显示"已写入"。</para>
         /// </summary>
         void ApplyVolumes()
         {
@@ -2417,29 +2654,47 @@ namespace StereoSplitter
                 Append("[跳过] 从当前入口打开的校准窗不提供音量写回（没有卡片音量通道）。");
                 return;
             }
-            int n = 0;
+            int ok = 0, fail = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
+                l.VolumeWriteFailed = false;
+                l.VolumeApplied = false;
                 if (!l.HasVolumeSuggestion) continue;
-                if (l.SuggestedVolumePercent == l.CurrentVolumePercent) continue;
+                if (l.VolumeDeltaDb == 0) continue;      // 批240: 以 dB 建议为准, 估算百分比相同不代表不用写
+                int got;
                 try
                 {
-                    applyVolume(l.DeviceId, l.SuggestedVolumePercent);
-                    l.CurrentVolumePercent = l.SuggestedVolumePercent;
-                    n++;
+                    got = applyVolume(l.DeviceId, l.VolumeIsEndpoint, l.SuggestedVolumePercent, l.VolumeTargetLevelDb);
                 }
                 catch (Exception ex)
                 {
+                    got = -1;
                     Append("[写入失败] " + l.Display + " 音量: " + ex.Message);
                 }
+                if (got < 0)
+                {
+                    fail++;
+                    l.VolumeWriteFailed = true;
+                    l.VolumeNote = "写入失败（详见日志）";
+                    continue;
+                }
+                // 以**读回的实际值**为准: 端点闭环落到的百分比可能与估算差一两格。
+                l.CurrentVolumePercent = got;
+                l.SuggestedVolumePercent = got;
+                l.VolumeApplied = true;
+                if (l.VolumeNote != null && l.VolumeNote.StartsWith("端点当前电平读不到"))
+                    l.VolumeNote = null;
+                ok++;
             }
-            // 与延迟一致: 点过就算"已确认", 哪怕算出来的建议刚好等于当前值。
-            bool any = false;
-            for (int i = 0; i < lanes.Count; i++) if (lanes[i].HasVolumeSuggestion) any = true;
-            volumeApplied = any;
+            // 批240: 只有全部写成功才算"已写入"。有失败就保持可点, 让用户能重试。
+            volumeApplied = fail == 0;
             for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
-            Append(n == 0 ? "音量建议与当前一致，无需改动。" : "已写入 " + n + " 路的音量。");
+            if (fail > 0)
+                Append("有 " + fail + " 路音量写入失败（已写入 " + ok + " 路）；" +
+                    "失败的各路仍保留建议值，可再点一次「平衡音量」重试。");
+            else
+                Append(ok == 0 ? "音量建议与当前一致，无需改动。" : "已写入 " + ok + " 路的音量（已读回确认）。");
             Append(hostRunning
                 ? "音量已生效（分流运行中，端点/增益立即改动）。"
                 : "音量已写入卡片；分流未运行，端点音量会在下次启动分流时按新值写入。");
@@ -2447,7 +2702,10 @@ namespace StereoSplitter
             RefreshState();
         }
 
-        /// <summary>批233: 「平衡音量」的可点条件 —— 有建议、且确有路需要改、且不在测量中。</summary>
+        /// <summary>
+        /// 批233: 「平衡音量」的可点条件 —— 有建议、且确有路需要改、且不在测量中。
+        /// <para>批240: 以 dB 建议为准 (估算的百分比可能恰好等于当前值, 但那不代表不用调)。</para>
+        /// </summary>
         void RefreshBalanceButton()
         {
             if (btnBalance == null) return;
@@ -2457,7 +2715,8 @@ namespace StereoSplitter
                 for (int i = 0; i < lanes.Count; i++)
                 {
                     CalibLane l = lanes[i];
-                    if (l.HasVolumeSuggestion && l.SuggestedVolumePercent != l.CurrentVolumePercent)
+                    // 批240: 已写成功的路不再算"待调" —— 部分失败时按钮只为失败的那几路留着。
+                    if (l.HasVolumeSuggestion && l.VolumeDeltaDb != 0 && !l.VolumeApplied)
                     {
                         any = true;
                         break;

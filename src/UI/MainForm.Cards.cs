@@ -1247,6 +1247,14 @@ namespace StereoSplitter
                 string id = SafeDeviceId(cards[i].SelectedDeviceIndex);
                 if (string.IsNullOrEmpty(id)) continue;   // 未选设备 / 「已保存设备当前不可用」占位项
                 if (!seen.Add(id)) continue;              // 同一台设备只测一次 (延迟本来就是设备级的)
+                double curDb, maxDb;
+                bool epAvail = EndpointVolumeAvailable(id);
+                if (!epAvail || !EndpointVolumeLevel(id, out curDb, out maxDb))
+                {
+                    // 读不到就老实填 NaN —— 后续一律按"未知"处理 (不许提升、百分比标为待实测), 不猜。
+                    curDb = double.NaN;
+                    maxDb = 0;
+                }
                 list.Add(new CalibLane
                 {
                     DeviceId = id,
@@ -1255,11 +1263,13 @@ namespace StereoSplitter
                     // 批206 (审查 P1-5): 校准必须按真实分流给这台设备的输出声道数播放,
                     // 否则链路差异 (声道数不同 → 端点分配的缓冲不同) 会被算进延迟读数。
                     OutChannels = CalibOutChannels(id),
-                    // 批233: 平衡音量需要的三件事 —— 当前音量、它由谁承载、端点标尺的 dB 跨度。
+                    // 批233/240: 平衡音量需要的三件事 —— 当前音量、它由谁承载、端点当前的**真实电平**。
                     // 承载者决定"校准读数里有没有这个衰减": 扫频直接送进端点, 绕过路由矩阵。
+                    // 真实电平: 百分比↔dB 没有可靠的通用换算 (批239 实测推翻"量程线性"), 只能读设备。
                     CurrentVolumePercent = Math.Max(0, Math.Min(100, cards[i].volTrack.Value)),
-                    VolumeIsEndpoint = EndpointVolumeAvailable(id),
-                    VolumeSpanDb = EndpointVolumeSpanDb(id)
+                    VolumeIsEndpoint = epAvail,
+                    VolumeCurrentDb = curDb,
+                    VolumeMaxDb = maxDb
                 });
             }
             return list;
@@ -1308,20 +1318,191 @@ namespace StereoSplitter
         /// <para>同一设备可能挂多张卡片 (端点音量本来就是设备级单值), 一并写成同一个值 ——
         /// 否则 ini 里两张卡的主音量会互相打架, 下次启动按谁算都不对。</para>
         /// </summary>
-        void ApplyCalibratedVolume(string deviceId, int percent)
+        /// <summary>
+        /// 批240 (审查 A1 + C1): 把校准算出的音量写回卡片, **并读回校验**; 返回实际写入的百分比, 失败 -1。
+        ///
+        /// <para><b>端点承载为什么要闭环</b>: 端点"百分比 ↔ dB"没有可靠的通用换算 —— 批239 实测
+        /// "标量在 VolumeRange 内按 dB 线性"是错的, 偏差 14~52dB。所以这里不套任何模型:
+        /// 写候选百分比 → 读回 <c>MasterVolumeLevel</c> 真实 dB → 用两点拟合的幂律修正候选,
+        /// 2~4 次收敛到最接近目标电平的整数百分比。曲线形式与真实驱动不一致也照样收敛。</para>
+        ///
+        /// <para><b>停止态为什么要还原端点</b>: 停止态拖卡片音量只存盘、不写端点, 端点属于用户。
+        /// 闭环期间为了读真实 dB 不得不写端点, 收敛后必须写回原值; 卡片百分比存盘后,
+        /// 下次启动分流会按新值写进端点 —— 与停止态语义一致。</para>
+        ///
+        /// <para><b>运行态为什么用 volSyncing 包住</b>: 闭环期间端点音量会跳几次, 触发本程序自己的
+        /// 音量通知 → <c>HandleSinkVolumeNotification</c> 会把卡片滑条改来改去并反复存盘。
+        /// 抑制掉通知, 收敛后一次性写最终值。</para>
+        /// </summary>
+        int ApplyCalibratedVolume(string deviceId, bool endpointCarrier, int percent, double targetLevelDb)
         {
-            int v = Math.Max(0, Math.Min(100, percent));
-            int n = 0;
+            int want = Math.Max(0, Math.Min(100, percent));
+            var idx = new List<int>();
             for (int i = 0; i < cards.Count; i++)
+                if (string.Equals(SafeDeviceId(cards[i].SelectedDeviceIndex), deviceId, StringComparison.Ordinal))
+                    idx.Add(i);
+            if (idx.Count == 0)
             {
-                if (!string.Equals(SafeDeviceId(cards[i].SelectedDeviceIndex), deviceId, StringComparison.Ordinal))
-                    continue;
-                if (cards[i].volTrack.Value != v) cards[i].volTrack.Value = v;   // 触发端点写入/热更新 + SaveSettings
-                cards[i].Model.Volume = v;      // 控件是权威源; 这里让模型当场跟上, 不依赖后续同步
-                n++;
+                // 批240 (C1): 校准窗是非模态的, 用户可能已经删了那张卡片 —— 旧实现照样打日志、照样显示"已写入"。
+                Log("[校准] 找不到 " + DevNameFor(deviceId) + " 的卡片，音量未写入。");
+                return -1;
             }
-            Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + v + "%" +
-                (n > 1 ? "（同设备 " + n + " 张卡片一并写入）" : ""));
+
+            // ---- 混音增益: 百分比就是精确解, 写完读回卡片值核对 ----
+            if (!endpointCarrier)
+            {
+                for (int k = 0; k < idx.Count; k++)
+                {
+                    if (cards[idx[k]].volTrack.Value != want) cards[idx[k]].volTrack.Value = want;
+                    cards[idx[k]].Model.Volume = want;
+                }
+                int back = cards[idx[0]].volTrack.Value;
+                if (back != want)
+                {
+                    Log("[校准] " + DevNameFor(deviceId) + " 混音增益读回不一致: 写 " + want + "%，读回 " + back + "%");
+                    return -1;
+                }
+                Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + want + "%（混音增益）" +
+                    (idx.Count > 1 ? "，同设备 " + idx.Count + " 张卡片一并写入" : ""));
+                return want;
+            }
+
+            // ---- 端点承载: 闭环求"能落到 targetLevelDb 的整数百分比" ----
+            if (catalog == null || double.IsNaN(targetLevelDb))
+            {
+                Log("[校准] " + DevNameFor(deviceId) + " 端点目标电平不可用，音量未写入。");
+                return -1;
+            }
+            bool live = running && bindings != null;      // 运行态: 端点本就该跟卡片走, 不还原
+            MMDevice d = null;
+            EndpointVolumeBinding b = null;
+            int final = -1;
+            double achieved = double.NaN;
+            try
+            {
+                d = catalog.Open(deviceId);
+                if (d == null) { Log("[校准] " + DevNameFor(deviceId) + " 端点打不开，音量未写入。"); return -1; }
+                b = new EndpointVolumeBinding(d, "校准", Log);   // 所有权转移, 下面不再管 d
+                d = null;
+                if (!b.IsValid) { Log("[校准] " + DevNameFor(deviceId) + " 端点音量接口不可用，音量未写入。"); return -1; }
+
+                float orig = b.ReadVolume();
+                double d0;
+                if (!b.ReadLevelDb(out d0)) { Log("[校准] " + DevNameFor(deviceId) + " 读不到端点电平，音量未写入。"); return -1; }
+
+                bool prevSync = volSyncing;
+                volSyncing = true;      // 抑制本程序自己的音量通知, 免得卡片滑条跟着跳、反复存盘
+                try
+                {
+                    double k = double.NaN;
+                    double k0;
+                    if (LatencyCalibrationForm.FitEndpointCurveK(orig, d0, out k0)) k = k0;
+                    int cand = want;
+                    int best = -1;
+                    int lastWritten = -1;
+                    double bestErr = double.MaxValue;
+                    for (int iter = 0; iter < 6; iter++)
+                    {
+                        if (!b.WriteVolume(cand / 100f)) break;
+                        lastWritten = cand;
+                        double got;
+                        if (!b.ReadLevelDb(out got)) break;
+                        double err = Math.Abs(got - targetLevelDb);
+                        if (err < bestErr)
+                        {
+                            bestErr = err;
+                            best = cand;
+                            achieved = got;
+                        }
+                        // 已经落进该设备一个百分点的真实步长内 → 再调也只是换一格, 收手。
+                        double tol = Math.Max(LatencyCalibrationForm.VolumeMatchToleranceDb,
+                            LatencyCalibrationForm.StepDbAt(cand, true, k));
+                        if (err <= tol) break;
+                        // 用刚读到的这一点重新拟合曲线, 再算下一个候选 (割线式的"写→读→修正")。
+                        double k1;
+                        if (!LatencyCalibrationForm.FitEndpointCurveK(cand / 100.0, got, out k1)) break;
+                        k = k1;
+                        double s = Math.Pow(10.0, targetLevelDb / k) * 100.0;
+                        if (double.IsNaN(s) || double.IsInfinity(s)) break;
+                        int next = (int)Math.Round(s);
+                        if (next < 0) next = 0;
+                        if (next > 100) next = 100;
+                        if (next == cand) break;       // 整数百分比上已无更近的一格
+                        cand = next;
+                    }
+                    final = best;
+                    // 循环可能停在"比最优候选更差"的那一格上 (上一轮更接近目标, 之后又试了一格)。
+                    // 端点此刻停在 lastWritten, 不一定就是 best —— 必须把端点落回 best 并重读,
+                    // 否则运行态下卡片写 final、端点却停在别的百分比上 (卡片值 == final 时卡片那条
+                    // 路径根本不触发, 差值就永久留在端点里)。
+                    if (final >= 0 && lastWritten != final)
+                    {
+                        double got2;
+                        if (b.WriteVolume(final / 100f) && b.ReadLevelDb(out got2))
+                        {
+                            achieved = got2;
+                        }
+                        else
+                        {
+                            final = -1;     // 落不回最优格: 如实报失败, 不假装写成功
+                        }
+                    }
+                }
+                finally
+                {
+                    // 停止态: 端点必须回到用户原来的值 (卡片百分比存盘即可, 下次启动再写端点)。
+                    if (!live)
+                    {
+                        try
+                        {
+                            if (Math.Abs(b.ReadVolume() - orig) > 0.005f) b.WriteVolume(orig);
+                        }
+                        catch { }
+                    }
+                    volSyncing = prevSync;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("[警告] " + DevNameFor(deviceId) + " 音量写入异常: " + ex.Message);
+                return -1;
+            }
+            finally
+            {
+                if (b != null) { try { b.Dispose(); } catch { } }
+                else if (d != null) { try { d.Dispose(); } catch { } }
+            }
+
+            if (final < 0)
+            {
+                Log("[校准] " + DevNameFor(deviceId) + " 端点音量写入/读回失败，未改动卡片音量。");
+                return -1;
+            }
+
+            // 卡片百分比走与用户拖滑条同一条路径 (端点写入/热更新 + 存盘)。
+            for (int k = 0; k < idx.Count; k++)
+            {
+                if (cards[idx[k]].volTrack.Value != final) cards[idx[k]].volTrack.Value = final;
+                cards[idx[k]].Model.Volume = final;
+            }
+            int readBack = cards[idx[0]].volTrack.Value;
+            if (readBack != final)
+            {
+                Log("[校准] " + DevNameFor(deviceId) + " 卡片音量读回不一致: 写 " + final + "%，读回 " + readBack + "%");
+                return -1;
+            }
+
+            double resid = double.IsNaN(achieved) ? double.NaN : achieved - targetLevelDb;
+            string tail = double.IsNaN(resid) ? ""
+                : (Math.Abs(resid) <= LatencyCalibrationForm.VolumeMatchToleranceDb
+                    ? string.Format("（实测 {0:0.0} dB）", achieved)
+                    : (final >= 100 || final <= 0
+                        // 顶到 0%/100% 不是"音量格太粗", 是这一路已经到头了 (目标电平够不着)。
+                        ? string.Format("；已顶到音量 {0}%，仍差 {1:+0.0;-0.0} dB，请手动处理", final, resid)
+                        : string.Format("；该设备音量格较粗，仍差 {0:+0.0;-0.0} dB，请手动微调", resid)));
+            Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + final + "%（端点闭环" + tail + "）" +
+                (idx.Count > 1 ? "，同设备 " + idx.Count + " 张卡片一并写入" : ""));
+            return final;
         }
 
         /// <summary>
@@ -1334,11 +1515,20 @@ namespace StereoSplitter
         /// 建议方向甚至反向。所以测量前先按卡片值写一遍端点, 测完再还原。</para>
         /// <para>分流在跑时端点本来就是卡片值 (启动时写入 + 滑条直写), 无需进入。混音增益承载的设备
         /// 运行时不写端点 (端点由用户/系统决定), 这里也不碰 —— 否则测量条件反而与运行期不同。</para>
-        /// <para>返回 null = 不需要或进入失败; 返回值是幂等的"还原"动作。</para>
+        /// <para>批240: 返回值改成 <see cref="CalibVolumeContext"/> —— 除了幂等的"还原动作", 还带一个
+        /// "读端点真实电平"的入口。平衡音量的余量/容差/目标电平都要以**进入上下文之后**的电平为准,
+        /// 开窗时读到的那个值在停止态下根本不等于卡片值。<c>Exit</c> 为 null = 不需要还原。</para>
         /// </summary>
-        Action EnterCalibVolumeContext()
+        CalibVolumeContext EnterCalibVolumeContext()
         {
-            if (running || catalog == null) return null;
+            var ctx = new CalibVolumeContext();
+            ctx.ReadLevel = delegate(string id)
+            {
+                double cur, mx;
+                if (!EndpointVolumeLevel(id, out cur, out mx)) return null;
+                return new double[] { cur, mx };
+            };
+            if (running || catalog == null) return ctx;     // 运行态: 端点已是卡片值, 无需写/还原
             var opened = new List<EndpointVolumeBinding>();
             var before = new List<float>();
             var written = new List<string>();
@@ -1376,14 +1566,14 @@ namespace StereoSplitter
                         else if (d != null) { try { d.Dispose(); } catch { } }
                     }
                 }
-                if (opened.Count == 0) return null;
+                if (opened.Count == 0) return ctx;     // 没有需要写/还原的端点, 但电平仍要能读
                 if (written.Count > 0)
                     Log("[校准] 停止态: 先按卡片值把端点音量写成与运行期一致（测完还原）: " +
                         string.Join(", ", written.ToArray()));
                 float[] prevs = before.ToArray();
                 EndpointVolumeBinding[] held = opened.ToArray();
                 bool finished = false;
-                return delegate
+                ctx.Exit = delegate
                 {
                     if (finished) return;      // 幂等: 正常收尾/异常收尾/关窗兜底都会调
                     finished = true;
@@ -1403,38 +1593,44 @@ namespace StereoSplitter
                     if (restored > 0)
                         Log("[校准] 端点音量已还原 " + restored + " 路（测前值）");
                 };
+                return ctx;
             }
             catch (Exception ex)
             {
                 for (int k = 0; k < opened.Count; k++) { try { opened[k].Dispose(); } catch { } }
                 Log("[警告] 校准前写入端点音量失败: " + ex.Message +
                     "；本轮读数按端点当前值, 平衡建议可能偏");
-                return null;
+                return ctx;      // Exit 为 null: 没有可还原的东西
             }
         }
 
         /// <summary>
-        /// 批233: 该设备端点音量标尺的 dB 跨度 (0 → 100% 对应多少 dB)。拿不到就返回典型值。
-        /// <para>为什么要问设备: Windows 的端点百分比在该端点自己的 <c>VolumeRange</c> 内按 dB
-        /// 线性分布, 而混音增益是线性幅度 —— 两把尺子不同。按线性幅度去换算端点百分比,
-        /// 80% 处的 −3dB 会变成 −23 个百分点 (实际约 −8dB)。</para>
+        /// 批240 (审查 A1): 读该设备端点**当前的真实电平**与音量上限电平 (dB)。读不到返回 false。
+        /// <para><b>为什么不再读"量程跨度"</b>: 批239 在本机 10 个渲染端点实测,
+        /// <c>MasterVolumeLevelScalar</c> **不是**在 <c>VolumeRange</c> 内按 dB 线性 ——
+        /// 按量程换算与实测偏差 14~52dB。所以平衡音量一律读真实 dB, 量程跨度不再参与任何换算。</para>
         /// </summary>
-        double EndpointVolumeSpanDb(string deviceId)
+        bool EndpointVolumeLevel(string deviceId, out double currentDb, out double maxDb)
         {
-            if (catalog == null || string.IsNullOrEmpty(deviceId))
-                return LatencyCalibrationForm.TypicalEndpointSpanDb;
+            currentDb = double.NaN;
+            maxDb = 0;
+            if (catalog == null || string.IsNullOrEmpty(deviceId)) return false;
             MMDevice d = null;
             EndpointVolumeBinding b = null;
             try
             {
                 d = catalog.Open(deviceId);
-                if (d == null) return LatencyCalibrationForm.TypicalEndpointSpanDb;
+                if (d == null) return false;
                 b = new EndpointVolumeBinding(d, "读取", Log);
-                double span;
-                if (b.IsValid && b.ReadVolumeSpanDb(out span)) return span;
-                return LatencyCalibrationForm.TypicalEndpointSpanDb;
+                if (!b.IsValid) return false;
+                double cur, mx;
+                if (!b.ReadLevelDb(out cur)) return false;
+                if (!b.ReadMaxLevelDb(out mx)) mx = 0;      // 上限读不到按 0dB (实测所有设备上限都是 0)
+                currentDb = cur;
+                maxDb = mx;
+                return true;
             }
-            catch { return LatencyCalibrationForm.TypicalEndpointSpanDb; }
+            catch { return false; }
             finally
             {
                 // 与 ReadEndpointPercent 同一套所有权: 绑定建起来由它释放 MMDevice, 否则这里释放。

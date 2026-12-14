@@ -122,23 +122,43 @@ namespace StereoSplitter.Devices
         }
 
         /// <summary>
-        /// 批233: 端点音量标尺的 dB 跨度 —— 即"百分比从 0 走到 100 相当于多少 dB"。
-        /// <para>为什么需要它: Windows 的 <c>MasterVolumeLevelScalar</c> 在端点的
-        /// <c>VolumeRange</c> 内是**按 dB 线性**分布的, 而混音增益是**线性幅度**。两者不是
-        /// 同一把尺子 —— 把 −3dB 当成"百分比 × 10^(−3/20)"去算, 在 80% 处会算出 −23 个
-        /// 百分点 (实际约 −8dB)。所以平衡音量必须先问端点自己的量程。</para>
-        /// <para>返回 false = 拿不到 (绑定失效/范围非法), 调用方退回典型 65.25dB 并在日志里说明。</para>
+        /// 批240 (审查 A1): 读端点**当前的真实电平** (dB, <c>MasterVolumeLevel</c>)。
+        /// <para><b>为什么不能靠 VolumeRange 推</b>: 批239 在本机 10 个渲染端点实测,
+        /// <c>MasterVolumeLevelScalar</c> **不是**在 <c>VolumeRange</c> 内按 dB 线性 ——
+        /// 预测值与实测偏差 14~52 dB。真实关系近似 <c>dB ≈ k·log10(标量)</c> (每减半约 −10.4dB),
+        /// 且与设备自己的量程跨度基本无关。所以凡是要把 dB 与百分比互相换算的地方, 一律读真实
+        /// dB, 不再用"量程 ÷ 100"当尺子。</para>
+        /// <para>返回 false = 读不到 (绑定失效/接口不支持), 调用方必须按"未知"处理, 不能瞎猜。</para>
         /// </summary>
-        public bool ReadVolumeSpanDb(out double spanDb)
+        public bool ReadLevelDb(out double db)
         {
-            spanDb = 0;
+            db = 0;
+            if (!IsValid) return false;
+            try
+            {
+                float v = vol.MasterVolumeLevel;
+                if (float.IsNaN(v) || float.IsInfinity(v)) return false;
+                db = v;
+                return true;
+            }
+            catch (Exception ex) { Fail(ex); return false; }
+        }
+
+        /// <summary>
+        /// 批240: 端点音量拉满时对应的电平 (dB, <c>VolumeRange.MaxDecibels</c>)。
+        /// <para>用来算"这一路还能往上加多少 dB" —— 余量 = 上限 − 当前电平, 不需要任何模型。
+        /// 实测所有设备的上限都是 0dB, 但仍按设备实际读, 不写死。</para>
+        /// </summary>
+        public bool ReadMaxLevelDb(out double maxDb)
+        {
+            maxDb = 0;
             if (!IsValid) return false;
             try
             {
                 AudioEndpointVolumeVolumeRange r = vol.VolumeRange;
-                double span = (double)r.MaxDecibels - r.MinDecibels;
-                if (span < 1.0 || double.IsNaN(span) || double.IsInfinity(span)) return false;
-                spanDb = span;
+                double m = r.MaxDecibels;
+                if (double.IsNaN(m) || double.IsInfinity(m)) return false;
+                maxDb = m;
                 return true;
             }
             catch (Exception ex) { Fail(ex); return false; }

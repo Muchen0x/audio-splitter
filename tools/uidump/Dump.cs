@@ -3369,17 +3369,31 @@ namespace StereoSplitter
                     Console.Out.WriteLine("CALIBBAL229 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
                 };
 
-                const double span229 = LatencyCalibrationForm.TypicalEndpointSpanDb;
+                const double K229 = LatencyCalibrationForm.DefaultEndpointCurveK;
 
-                // ---- 1) 两把尺子: 端点按 dB 线性, 混音增益按线性幅度 ----
-                check229("端点 80% −3dB → 75%（不按幅度算成 " + 57 + "%）",
-                    LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, true, span229) == 75);
-                check229("混音增益 80% −3dB → 57%",
-                    LatencyCalibrationForm.ApplyVolumeTrim(80, -3.0, false, span229) == 57);
+                // ---- 1) 端点按实测幂律曲线 (批239: "量程线性" 被实测推翻), 混音增益按线性幅度 ----
+                double d80_229 = K229 * Math.Log10(0.8);
+                check229("端点 80% 处 −3dB → 65%（旧的「量程线性」模型给 75%，差 10 个百分点）",
+                    LatencyCalibrationForm.ApplyVolumeTrim(80, d80_229, -3.0, true, K229) == 65);
+                check229("混音增益 80% 处 −3dB → 57%（线性幅度，精确）",
+                    LatencyCalibrationForm.ApplyVolumeTrim(80, double.NaN, -3.0, false, double.NaN) == 57);
+                check229("端点读不到当前电平 → 估算不出来返回 -1（不许瞎给一个百分比）",
+                    LatencyCalibrationForm.ApplyVolumeTrim(80, double.NaN, -3.0, true, K229) == -1);
+                check229("端点余量 = 上限电平 − 当前真实电平（不需要任何模型）",
+                    Math.Abs(LatencyCalibrationForm.HeadroomDb(60, true, -7.4, 0) - 7.4) < 1e-9);
                 check229("端点 100% 无可加余量",
-                    LatencyCalibrationForm.HeadroomDb(100, true, span229) == 0);
-                check229("端点 +2.61dB = +4 个百分点 → 70% 变 74%",
-                    LatencyCalibrationForm.ApplyVolumeTrim(70, 2.61, true, span229) == 74);
+                    LatencyCalibrationForm.HeadroomDb(100, true, 0, 0) == 0);
+                check229("端点读不到电平 → 余量按 0（保守：那一路不许被提升）",
+                    LatencyCalibrationForm.HeadroomDb(60, true, double.NaN, 0) == 0);
+                double kf229;
+                check229("当前点可拟合出曲线系数 k ≈ 34.55（每减半约 −10.4dB）",
+                    LatencyCalibrationForm.FitEndpointCurveK(0.5, -10.4, out kf229) && Math.Abs(kf229 - 34.548) < 0.01);
+                double kn229;
+                check229("100% 处拟合不出系数，报 false 而不是给个假值",
+                    !LatencyCalibrationForm.FitEndpointCurveK(1.0, 0.0, out kn229));
+                check229("容差按一个百分点的真实步长取（10% 处 1.43dB；80% 处仍 0.5dB）",
+                    Math.Abs(LatencyCalibrationForm.VolumeToleranceDb(10, true, K229) - 1.4281) < 0.001 &&
+                    Math.Abs(LatencyCalibrationForm.VolumeToleranceDb(80, true, K229) - 0.5) < 1e-9);
 
                 // ---- 2) 混音增益承载的卡片: 校准读数里不含它, 要解析补回 ----
                 check229("混音增益 50% 补 −6.02dB",
@@ -3387,41 +3401,45 @@ namespace StereoSplitter
                 check229("端点承载不做补偿",
                     Math.Abs(LatencyCalibrationForm.EffectiveDb(-20.0, 50, true) + 20.0) < 1e-9);
 
-                // ---- 3) 基准: 中位 + 上限夹取, 不做无谓的整体压低 ----
+                // ---- 3) 基准: 中位 + 上限夹取, 不做无谓的整体压低 (建议以 dB 为权威表达) ----
                 double[] dbA = { 0, -6 };
                 int[] pcA = { 60, 60 };
                 bool[] epA = { true, true };
-                double[] spA = { span229, span229 };
+                double[] hdA = { 7.654, 7.654 };        // 端点 60% ≈ −7.65dB, 上限 0dB
+                double[] tlA = { 0.5, 0.5 };
                 double tA;
-                int[] sA;
+                double[] sA;
                 string nA;
-                bool okA = LatencyCalibrationForm.BalanceVolumes(dbA, pcA, epA, spA, out sA, out tA, out nA);
-                check229("两路 60% / 差 6dB: 一降一升 (55% / 65%)",
-                    okA && sA != null && sA[0] == 55 && sA[1] == 65 && Math.Abs(tA + 3.0) < 1e-6);
+                bool okA = LatencyCalibrationForm.BalanceVolumes(dbA, pcA, epA, hdA, tlA, out sA, out tA, out nA);
+                check229("两路 60% / 差 6dB: 一降一升各 3dB, 目标 = 中位 −3dB",
+                    okA && sA != null && Math.Abs(sA[0] + 3.0) < 1e-9 && Math.Abs(sA[1] - 3.0) < 1e-9
+                    && Math.Abs(tA + 3.0) < 1e-6);
 
                 double[] dbB = { 0, -6 };
                 int[] pcB = { 100, 100 };
+                double[] hdB = { 0, 0 };
+                double[] tlB = { 0.5, 0.5 };
                 double tB;
-                int[] sB;
+                double[] sB;
                 string nB;
-                bool okB = LatencyCalibrationForm.BalanceVolumes(dbB, pcB, epA, spA, out sB, out tB, out nB);
-                check229("两路已满音量: 目标被夹到 −6dB, 只压偏响的一路 (91% / 100%)",
-                    okB && sB != null && sB[0] == 91 && sB[1] == 100);
+                bool okB = LatencyCalibrationForm.BalanceVolumes(dbB, pcB, epA, hdB, tlB, out sB, out tB, out nB);
+                check229("两路已满音量: 目标被夹到 −6dB, 只压偏响的一路",
+                    okB && sB != null && Math.Abs(sB[0] + 6.0) < 1e-9 && sB[1] == 0);
 
-                // ---- 4) 参与资格: 差过大 / 可信路不足 / 0% ----
+                // ---- 4) 参与资格: 差过大 / 可信路不足 ----
                 double[] dbC = { 0, -30 };
                 double tC;
-                int[] sC;
+                double[] sC;
                 string nC;
                 check229("路间差 30dB → 拒判并说明原因",
-                    !LatencyCalibrationForm.BalanceVolumes(dbC, pcB, epA, spA, out sC, out tC, out nC)
+                    !LatencyCalibrationForm.BalanceVolumes(dbC, pcB, epA, hdB, tlB, out sC, out tC, out nC)
                     && sC == null && nC != null);
                 double[] dbD = { -12, double.NaN };
                 double tD;
-                int[] sD;
+                double[] sD;
                 string nD;
                 check229("可信读数仅 1 路 → 拒判",
-                    !LatencyCalibrationForm.BalanceVolumes(dbD, pcB, epA, spA, out sD, out tD, out nD)
+                    !LatencyCalibrationForm.BalanceVolumes(dbD, pcB, epA, hdB, tlB, out sD, out tD, out nD)
                     && sD == null);
 
                 // ---- 5) 源码接线 ----
@@ -3430,6 +3448,8 @@ namespace StereoSplitter
                     "src", "UI", "LatencyCalibrationForm.cs"));
                 string cardsSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
                     "src", "UI", "MainForm.Cards.cs"));
+                string bindSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
+                    "src", "Devices", "EndpointVolumeBinding.cs"));
                 string probeSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
                     "src", "Audio", "MicLatencyProbe.cs"));
                 string chirpSrc229 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo229,
@@ -3445,10 +3465,10 @@ namespace StereoSplitter
                 check229("直连模式才生成音量建议",
                     calibSrc229.Contains("ComputeVolumeSuggestions();") &&
                     calibSrc229.Contains("if (!measuredThroughSplitter)"));
-                check229("音量写回走主窗口回调 (与滑条同一路径)",
-                    calibSrc229.Contains("applyVolume(l.DeviceId, l.SuggestedVolumePercent)") &&
-                    cardsSrc229.Contains("void ApplyCalibratedVolume(string deviceId, int percent)") &&
-                    cardsSrc229.Contains("cards[i].volTrack.Value = v"));
+                check229("音量写回走主窗口回调 (与滑条同一路径), 回调带读回校验",
+                    calibSrc229.Contains("applyVolume(l.DeviceId, l.VolumeIsEndpoint, l.SuggestedVolumePercent, l.VolumeTargetLevelDb)") &&
+                    cardsSrc229.Contains("int ApplyCalibratedVolume(string deviceId, bool endpointCarrier, int percent, double targetLevelDb)") &&
+                    cardsSrc229.Contains("cards[idx[k]].volTrack.Value = final"));
                 check229("列数 6 由 ColCount 统一 (不再散落字面量 5)",
                     calibSrc229.Contains("const int ColCount = 6;") &&
                     calibSrc229.Contains("new int[ColCount]"));
@@ -3475,9 +3495,57 @@ namespace StereoSplitter
                 check229("停止态测量前把端点写成运行期同条件, 测完还原",
                     calibSrc229.Contains("if (!split) EnterVolumeContext();") &&
                     calibSrc229.Contains("ExitVolumeContext();") &&
-                    cardsSrc229.Contains("Action EnterCalibVolumeContext()") &&
+                    cardsSrc229.Contains("CalibVolumeContext EnterCalibVolumeContext()") &&
                     cardsSrc229.Contains("EnterCalibVolumeContext);"));
                 check229("自检已登记批235 的复位用例", testSrc235.Contains("CaseCalibrationRunReset"));
+
+                // ---- 批240 (审查 A1/A2/C1) 的接线 ----
+                check229("A1: 端点绑定提供真实电平读取, 且已移除「量程跨度」那把错尺子",
+                    bindSrc229.Contains("public bool ReadLevelDb(out double db)") &&
+                    bindSrc229.Contains("public bool ReadMaxLevelDb(out double maxDb)") &&
+                    !bindSrc229.Contains("ReadVolumeSpanDb"));
+                check229("A1: 写回走闭环 —— 写候选 → 读回真实 dB → 按差值修正",
+                    cardsSrc229.Contains("if (!b.WriteVolume(cand / 100f)) break;") &&
+                    cardsSrc229.Contains("if (!b.ReadLevelDb(out got)) break;") &&
+                    cardsSrc229.Contains("LatencyCalibrationForm.FitEndpointCurveK(cand / 100.0, got, out k1)"));
+                check229("A1: 停止态闭环后把端点还原成用户原值 (端点属于用户, 卡片值存盘即可)",
+                    cardsSrc229.Contains("if (!live)") &&
+                    cardsSrc229.Contains("if (Math.Abs(b.ReadVolume() - orig) > 0.005f) b.WriteVolume(orig);"));
+                check229("A1: 闭环期间抑制本程序自己的音量通知 (免得卡片滑条跟着跳、反复存盘)",
+                    cardsSrc229.Contains("volSyncing = true;") && cardsSrc229.Contains("volSyncing = prevSync;"));
+                check229("A1: 测量前按上下文重读各路端点真实电平 (开窗时读的值在停止态不作数)",
+                    calibSrc229.Contains("void RefreshEndpointLevels(CalibVolumeContext ctx)") &&
+                    calibSrc229.Contains("ctx.ReadLevel(l.DeviceId)"));
+                check229("A1: 建议以 dB 为权威表达, 百分比只是估算",
+                    calibSrc229.Contains("l.VolumeDeltaDb = delta[i];") &&
+                    calibSrc229.Contains("public double VolumeTargetLevelDb = double.NaN;") &&
+                    calibSrc229.Contains("public double VolumeCurrentDb = double.NaN;"));
+                check229("A2: 容差按该路一个百分点的真实步长取",
+                    calibSrc229.Contains("internal static double StepDbAt(int volPercent, bool endpointCarrier, double curveK)") &&
+                    calibSrc229.Contains("double tol = toleranceDb[i];"));
+                check229("C1: 找不到卡片 / 读回不一致都返回 -1, 不再假装写入成功",
+                    cardsSrc229.Contains("的卡片，音量未写入。") &&
+                    cardsSrc229.Contains("卡片音量读回不一致") &&
+                    calibSrc229.Contains("volumeApplied = fail == 0;") &&
+                    calibSrc229.Contains("l.VolumeWriteFailed = true;") &&
+                    calibSrc229.Contains("public bool VolumeWriteFailed;"));
+                check229("自检已登记批240 的平衡音量用例 (旧的错误模型断言已一并重写)",
+                    testSrc235.Contains("批240 平衡音量") &&
+                    testSrc235.Contains("旧错误模型给 75%") &&
+                    !testSrc235.Contains("TypicalEndpointSpanDb"));
+
+                // ---- 批240 复查补的三处 (端点终态 / 逐路已写入 / 顶到 0%/100% 的说明) ----
+                check229("闭环收尾把端点落回最优候选并重读 (循环可能停在更差的一格上)",
+                    cardsSrc229.Contains("int lastWritten = -1;") &&
+                    cardsSrc229.Contains("if (final >= 0 && lastWritten != final)") &&
+                    cardsSrc229.Contains("b.WriteVolume(final / 100f) && b.ReadLevelDb(out got2)"));
+                check229("端点落在 0%/100% 时说明是「顶到头」而不是「音量格太粗」",
+                    cardsSrc229.Contains("已顶到音量 {0}%，仍差"));
+                check229("逐路记「已写入」: 部分失败时成功的那几路不退回显示建议值",
+                    calibSrc229.Contains("public bool VolumeApplied;") &&
+                    calibSrc229.Contains("if (l.VolumeApplied) return l.CurrentVolumePercent + \"% 已写入\";") &&
+                    calibSrc229.Contains("l.VolumeApplied = true;") &&
+                    calibSrc229.Contains("l.VolumeDeltaDb != 0 && !l.VolumeApplied"));
 
                 // ---- 批236: 校准窗最小化键的源码接线 ----
                 // (运行期行为在 calib 窗口探针的 CALIB-MINBTN / CALIB-MINCLICK 里钉死; 这里只钉接线)
