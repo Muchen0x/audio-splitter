@@ -185,6 +185,12 @@ namespace StereoSplitter
         /// <summary>标题栏高度 (设计像素), 与主窗口同一支; ScaleForm 会再乘一次 DPI。</summary>
         const int TitleBarDesignHeight = 32;
 
+        // 批251: 动作按钮行 —— 四个按钮统一宽 115 设计px, 整行 5 段留白 (左端 + 3 个中缝 + 右端)
+        // 严格等宽, 与「添加设备」弹窗的「留白-取消-留白-添加-留白」同一手法。
+        // 默认 600 设计宽: 4×115 + 5×28 = 600。
+        const int ActionBtnWDesign = 115;
+        const int ActionBtnGapMinDesign = 8;
+
         // 批105: 与主窗口同款自绘标题栏 —— 系统键只留一个关闭, 左上角小图标由窗体图标缩放。
         // 批236: 补最小化键 (与主窗口 btnMin 同款, 排在关闭键左边)。
         CaptionButton titleClose;
@@ -241,13 +247,13 @@ namespace StereoSplitter
         /// </summary>
         readonly Rectangle parentBounds;
         /// <summary>
-        /// 批159: 分流正在捕获的回环源设备 ID。「分流延迟测量」把扫频送回这个设备, 由分流链路
+        /// 批159: 分流正在捕获的回环源设备 ID。「测分流总延迟」把扫频送回这个设备, 由分流链路
         /// 自己送到各路; 空 = 分流没跑/拿不到源设备, 该模式不可用。
         /// </summary>
         readonly string captureDeviceId;
         /// <summary>
         /// 批167: 运行期回环源查询回调 (主窗口给)。校准窗是非模态的 —— 先开窗口再启动分流
-        /// 是正常用法, 打开时快照到的 captureDeviceId 不能当真。每次按下「分流延迟测量」
+        /// 是正常用法, 打开时快照到的 captureDeviceId 不能当真。每次按下「测分流总延迟」
         /// 都现查一次; 返回 null/空 = 分流当前没在跑。回调优先于构造时快照 (探针仍可只传快照)。
         /// </summary>
         readonly Func<string> currentCaptureId;
@@ -261,7 +267,7 @@ namespace StereoSplitter
         readonly Func<CrossoverSettings> currentCrossover;
         /// <summary>批244 (审查 L6-1): 将校准窗口日志同步转发到主会话日志，避免关窗后丢失排查记录。</summary>
         readonly Action<string> hostLog;
-        /// <summary>批247 (P2-5): 应用 2.1 低音极性建议的回调（仅用户点「应用建议值」时触发）。</summary>
+        /// <summary>批247 (P2-5): 应用 2.1 低音极性建议的回调（仅用户点「应用延迟建议」时触发）。</summary>
         readonly Action<bool> applySubInvert;
         /// <summary>批244: 本轮音量平衡是否采用了 2.1 分频段粉红噪声读数。</summary>
         bool usedBandLoudness;
@@ -278,14 +284,14 @@ namespace StereoSplitter
         readonly SeamBar seamBar = new SeamBar();
         readonly Label lblState = new Label();
         readonly RoundButton btnStart = new RoundButton { Text = "开始校准" };
-        readonly RoundButton btnApply = new RoundButton { Text = "应用建议值" };
+        readonly RoundButton btnApply = new RoundButton { Text = "应用延迟建议" };
         /// <summary>
-        /// 批163: 「分流延迟测量」不再是一个"模式选项", 而是一个**动作按钮** —— 按下就直接开始
+        /// 批163: 「测分流总延迟」不再是一个"模式选项", 而是一个**动作按钮** —— 按下就直接开始
         /// 测分流链路的延迟 (不需要先选模式再点开始)。左边「开始校准」仍然是原来的直连设备校准。
         /// </summary>
-        readonly RoundButton btnSplit = new RoundButton { Text = "分流延迟测量" };
+        readonly RoundButton btnSplit = new RoundButton { Text = "测分流总延迟" };
         /// <summary>
-        /// 批233: 「平衡音量」—— 与「应用建议值」并列的第二个应用动作。分开放的理由与延迟一样:
+        /// 批233: 「平衡音量」—— 与「应用延迟建议」并列的第二个应用动作。分开放的理由与延迟一样:
         /// 用户可能只想改其中一项, 而延迟改的是链路参数、音量改的是设备端点, 混在一个按钮里没法反悔。
         /// </summary>
         readonly RoundButton btnBalance = new RoundButton { Text = "平衡音量" };
@@ -310,7 +316,7 @@ namespace StereoSplitter
         /// <summary>批159: 本轮测量用的模式。建议值公式按它选, 测量中不会被改动。</summary>
         bool measuredThroughSplitter;
         /// <summary>
-        /// 批163: 分流延迟测量的一次合测结果 (ms)。该模式下所有路一起发声, 麦克风听到的是
+        /// 批163: 测分流总延迟的一次合测结果 (ms)。该模式下所有路一起发声, 麦克风听到的是
         /// 整条链路的声音, 只能给出一个总延迟 —— 不再逐路读数, 所以单独存一个值。
         /// </summary>
         double chainMeasuredMs = double.NaN;
@@ -337,7 +343,7 @@ namespace StereoSplitter
         bool closeAfterStop;
 
         /// <summary>
-        /// 分流延迟测量是否具备运行条件 (分流在跑 + 拿得到回环源)。
+        /// 测分流总延迟是否具备运行条件 (分流在跑 + 拿得到回环源)。
         /// <para>批160: 它不再控制按钮 Enabled —— 按钮随时可点; 按下时用它校验,
         /// 不具备条件就明确提示, 不静默退回直连。</para>
         /// <para>批163: 不再要求「能逐路静音」—— 合测模式不碰任何路的静音状态。</para>
@@ -561,24 +567,26 @@ namespace StereoSplitter
             // 批135: 默认 400 宽下状态行放不下整句 —— 单行省略号截断, 拉宽窗口即完整显示。
             lblState.AutoEllipsis = true;
 
-            btnStart.Location = new Point(12, 68 + top);
-            btnStart.Size = new Size(112, 28);
+            // 批251: 初始摆位与 LayoutBody 同构 (设计像素): 112→115 统一宽, 五段等宽留白 28。
+            btnStart.Location = new Point(28, 68 + top);
+            btnStart.Size = new Size(ActionBtnWDesign, 28);
             btnStart.Click += (s, e) => ToggleMeasure();
 
-            btnApply.Location = new Point(132, 68 + top);
-            btnApply.Size = new Size(112, 28);
+            btnApply.Location = new Point(171, 68 + top);
+            btnApply.Size = new Size(ActionBtnWDesign, 28);
             btnApply.Click += (s, e) => ApplySuggestions();
 
-            // 批163: 「分流延迟测量」是一个动作按钮 —— 按下直接开始测分流链路, 不用先选模式。
-            // 左边「开始校准」保持原样 (直连设备逐路校准 + 建议值)。
-            btnSplit.Location = new Point(252, 68 + top);
-            btnSplit.Size = new Size(124, 28);
-            btnSplit.Click += (s, e) => ToggleSplitMeasure();
-
             // 批233: 音量建议与延迟建议分开应用 —— 延迟改链路、音量改设备端点, 混一起没法反悔。
-            btnBalance.Location = new Point(384, 68 + top);
-            btnBalance.Size = new Size(112, 28);
+            // 批251: 「平衡音量」移到「应用延迟建议」右边 (紧邻两个应用动作)。
+            btnBalance.Location = new Point(314, 68 + top);
+            btnBalance.Size = new Size(ActionBtnWDesign, 28);
             btnBalance.Click += (s, e) => ApplyVolumes();
+
+            // 批163: 「测分流总延迟」是一个动作按钮 —— 按下直接开始测分流链路, 不用先选模式。
+            // 批251: 移到最右, 与前三项 (直连校准 + 两个应用动作) 分开。
+            btnSplit.Location = new Point(457, 68 + top);
+            btnSplit.Size = new Size(ActionBtnWDesign, 28);
+            btnSplit.Click += (s, e) => ToggleSplitMeasure();
 
             // 批129: 底部「关闭」键移除, 只留标题栏 × (右上角)。
 
@@ -605,7 +613,7 @@ namespace StereoSplitter
             txtLog.ContextMenuStrip = BuildLogMenu();
 
             // 按钮换成主窗口同款自绘圆角描边按钮 (白底 + 同一支浅灰边框 + 深灰字)
-            foreach (var b in new[] { btnRescan, btnStart, btnApply, btnSplit, btnBalance })
+            foreach (var b in new[] { btnRescan, btnStart, btnApply, btnBalance, btnSplit })
             {
                 b.Outline = true;
                 b.FillColor = Color.White;
@@ -629,7 +637,7 @@ namespace StereoSplitter
             Controls.AddRange(new Control[]
             {
                 lblMic, cmbMic, btnRescan, lblState,
-                btnStart, btnApply, btnSplit, btnBalance, listShell, seamBar, logShell, titleClose, titleMin
+                btnStart, btnApply, btnBalance, btnSplit, listShell, seamBar, logShell, titleClose, titleMin
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
             Load += (s2, e2) =>
@@ -676,6 +684,38 @@ namespace StereoSplitter
         /// 与 BuildUi 的初值同构 (100% DPI、初始尺寸下逐项相等)。多出来的宽度给横向铺满的
         /// 控件 (提示/列表/状态/日志), 多出来的高度按 2:3 分给列表与日志。
         /// </summary>
+        /// <summary>
+        /// 批251: 动作按钮行的等距布局 (纯计算, 自检/探针直接调)。4 个按钮按
+        /// 「留白-按钮-留白-按钮-留白-按钮-留白-按钮-留白」排满整行, 5 段留白严格相等;
+        /// 余数 (0~4px) 摊给前几个按钮 (每个 +1px), 留白与左右端仍完全一致。
+        /// 行宽不够放下最小留白时夹到 minGap, 按钮保持 buttonW 不缩小 (由窗口裁切, 批129)。
+        /// </summary>
+        internal static void LayoutActionRow(int rowWidth, int buttonW, int minGap,
+            out int[] xs, out int[] widths, out int gap)
+        {
+            xs = new int[4];
+            widths = new int[4];
+            int g = (rowWidth - buttonW * 4) / 5;
+            int extra = 0;
+            if (g < minGap)
+            {
+                g = minGap;
+            }
+            else
+            {
+                extra = Math.Max(0, rowWidth - g * 5 - buttonW * 4);
+            }
+            gap = g;
+            int x = g;
+            for (int i = 0; i < 4; i++)
+            {
+                int w1 = buttonW + (i < extra ? 1 : 0);
+                xs[i] = x;
+                widths[i] = w1;
+                x += w1 + g;
+            }
+        }
+
         void LayoutBody()
         {
             int w = ClientSize.Width, h = ClientSize.Height;
@@ -701,12 +741,17 @@ namespace StereoSplitter
             int topW = Math.Max(0, w - 2 * m);
             lblState.SetBounds(m, top + Dpi.S(44), topW, Dpi.S(20));
             int btnY = lblState.Bottom + Dpi.S(4);
-            btnStart.SetBounds(m, btnY, Dpi.S(112), Dpi.S(28));
-            btnApply.SetBounds(btnStart.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
-            // 批163: 「分流延迟测量」是动作按钮, 接在「应用建议值」右边 (与按钮间距同样 8 设计px)。
-            btnSplit.SetBounds(btnApply.Right + Dpi.S(8), btnY, Dpi.S(124), Dpi.S(28));
-            // 批233: 「平衡音量」接在它右边, 同一套间距。
-            btnBalance.SetBounds(btnSplit.Right + Dpi.S(8), btnY, Dpi.S(112), Dpi.S(28));
+            // 批251: 动作按钮行 —— 开始校准｜应用延迟建议｜平衡音量｜测分流总延迟, 四个等宽按钮
+            // 与 5 段等宽留白 (左端、3 个中缝、右端)。默认 600 设计宽正好 4×115 + 5×28; 拉宽窗口
+            // 时留白一起等距变宽 (余数 ≤1px 摊给按钮宽度, 保证五段留白严格相等); 缩窄到留白低于
+            // 最小值时夹紧留白、按钮保持最小可读宽, 超出部分照旧由窗口裁掉 (批129 不设最小窗宽)。
+            int[] rowX, rowW;
+            int btnGap;
+            LayoutActionRow(w, Dpi.S(ActionBtnWDesign), Dpi.S(ActionBtnGapMinDesign),
+                out rowX, out rowW, out btnGap);
+            RoundButton[] actionRow = { btnStart, btnApply, btnBalance, btnSplit };
+            for (int i = 0; i < actionRow.Length; i++)
+                actionRow[i].SetBounds(rowX[i], btnY, rowW[i], Dpi.S(28));
 
             int bodyTop = btnY + Dpi.S(28) + Dpi.S(10);
             int bodyH = Math.Max(Dpi.S(120), h - bodyTop - Padding.Bottom);
@@ -1224,10 +1269,11 @@ namespace StereoSplitter
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。" +
                 "若某一路刚被唤醒、读数还在收敛，程序会直接判「预热不足」并要求重测，不会把假读数算进去。", false);
-            Append("两个按钮各管一件事：「开始校准」逐路直接向目标设备放测试音（就是上面说的校准），" +
-                "测完给出建议值；「分流延迟测量」按下去就直接测 —— 把测试音送回环源、走真实分流链路，" +
+            Append("按钮各管一件事：「开始校准」逐路直接向目标设备放测试音（就是上面说的校准），" +
+                "测完给出建议值，点「应用延迟建议」写入；「平衡音量」把各路响度调到一致；" +
+                "「测分流总延迟」按下去就直接测 —— 把测试音送回环源、走真实分流链路，" +
                 "所有路一起发声一次测完，只报整条链路的到达总延迟（纯测量，不生成建议值、" +
-                "不改任何设置，也不会临时静音任何一路）。后者需要分流正在运行，否则按下会提示。", false);
+                "不改任何设置，也不会临时静音任何一路）。「测分流总延迟」需要分流正在运行，否则按下会提示。", false);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1519,7 +1565,7 @@ namespace StereoSplitter
             if (mics.Count == 0) { if (btnBalance != null) btnBalance.Enabled = false; return; }
             int valid = 0;
             for (int i = 0; i < lanes.Count; i++) if (!double.IsNaN(lanes[i].MeasuredMs)) valid++;
-            // 批162: 分流延迟测量是纯测量 —— 只报链路实测总延迟, 不算建议值、也不让应用。
+            // 批162: 测分流总延迟是纯测量 —— 只报链路实测总延迟, 不算建议值、也不让应用。
             // 批163: 用 measuredThroughSplitter 判断"这一轮测的是不是分流链路" (没有模式选择器了)。
             bool pureMeasure = measuredThroughSplitter && !double.IsNaN(chainMeasuredMs);
             if (pureMeasure)
@@ -1541,8 +1587,8 @@ namespace StereoSplitter
                         : "已写入卡片。点右上角 × 关闭后即可开始分流。")
                     : (changes == 0 ? "各路已对齐（测了 " + valid + " 路），无需改动。" :
                        (hostRunning
-                        ? "已算出建议值，点「应用建议值」写入卡片（分流运行中，立即生效）。"
-                        : "已算出建议值，点「应用建议值」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。"));
+                        ? "已算出建议值，点「应用延迟建议」写入卡片（分流运行中，立即生效）。"
+                        : "已算出建议值，点「应用延迟建议」写入卡片（改的是卡片上的延迟，停止状态下才会生效）。"));
                 btnApply.Enabled = !applied && changes > 0;
                 // 批233: 音量建议也在这句状态里点一下数量 —— 不然用户只看到延迟"无需改动",
                 // 不会注意到右边还有一个待应用的音量建议。
@@ -1564,7 +1610,7 @@ namespace StereoSplitter
                 // 每路 = 预热 + Takes 段测量 + 备用, 每段 1 秒, 再加开流/分析开销
                 lblState.Text = "「开始校准」逐路测直连延迟并给建议值（约 " +
                     (int)Math.Ceiling(lanes.Count * (MicLatencyProbe.TotalSegments(Takes) + 0.5)) + " 秒）；" +
-                    "「分流延迟测量」按一次直接测整条分流链路的总延迟（需分流运行）。";
+                    "「测分流总延迟」按一次直接测整条分流链路的总延迟（需分流运行）。";
                 btnApply.Enabled = false;
             }
             btnStart.Enabled = mics.Count > 0;
@@ -1614,7 +1660,7 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 「分流延迟测量」= 直接开始测分流链路的延迟 (纯测量, 只报总延迟)。
+        /// 「测分流总延迟」= 直接开始测分流链路的延迟 (纯测量, 只报总延迟)。
         /// 批163: 它不是模式开关, 按下去就测; 测量中变停止。
         /// </summary>
         void ToggleSplitMeasure()
@@ -1658,7 +1704,7 @@ namespace StereoSplitter
             bool split = measuredThroughSplitter;
             btnStart.Text = !on || split ? "开始校准" : "停止校准";
             btnStart.Enabled = on ? !split : mics.Count > 0;
-            btnSplit.Text = on && split ? "停止测量" : "分流延迟测量";
+            btnSplit.Text = on && split ? "停止测量" : "测分流总延迟";
             btnSplit.Enabled = on ? split : true;
             cmbMic.Enabled = !on;
             btnRescan.Enabled = !on;
@@ -1770,12 +1816,12 @@ namespace StereoSplitter
             int idx = cmbMic.SelectedIndex;
             if (idx < 0 || idx >= mics.Count) { Append("[跳过] 请先选择一个麦克风。"); return; }
 
-            // 批163/167: 模式由按下的按钮决定 (「开始校准」=直连, 「分流延迟测量」=合测)。
+            // 批163/167: 模式由按下的按钮决定 (「开始校准」=直连, 「测分流总延迟」=合测)。
             // 回环源现查现用 —— 先开校准窗、后启动分流是正常用法, 打开时的快照不作数。
             string capId = split ? CaptureIdNow() : "";
             if (split && string.IsNullOrEmpty(capId))
             {
-                Append("[跳过] 分流延迟测量需要分流正在运行，且要能拿到回环源。" +
+                Append("[跳过] 测分流总延迟需要分流正在运行，且要能拿到回环源。" +
                     "请先启动分流，再点此按钮（不必重开校准窗）。");
                 return;
             }
@@ -1848,7 +1894,7 @@ namespace StereoSplitter
                         "ms, 可测上限 " + MicLatencyProbe.MaxMeasurableMs.ToString("0") + "ms；" +
                         "测试音叠在正在播放的音乐上。");
                     Append(measuredThroughSplitter
-                        ? "模式: 分流延迟测量（纯测量，不生成建议值）—— 扫频送回环源, 所有路一起发声, 一次测出整条链路的总延迟; 不改动任何路的静音。"
+                        ? "模式: 测分流总延迟（纯测量，不生成建议值）—— 扫频送回环源, 所有路一起发声, 一次测出整条链路的总延迟; 不改动任何路的静音。"
                         : "模式: 直连设备校准 —— 扫频逐路直接送到目标输出设备。");
                 });
                 if (cancel) return;
@@ -1905,7 +1951,7 @@ namespace StereoSplitter
                     // 整条链路的声音。不静音任何路 (用户明确要求), 因此也分不出单路, 只报总延迟。
                     PostRun(gen, delegate
                     {
-                        lblState.Text = "分流延迟测量中…（所有路一起发声，" + Takes + " 段，约 " +
+                        lblState.Text = "测分流总延迟中…（所有路一起发声，" + Takes + " 段，约 " +
                             MicLatencyProbe.TotalSegments(Takes) + " 秒）";
                         for (int i = 0; i < lv.Items.Count && i < lanes.Count; i++)
                             lv.Items[i].SubItems[ColState].Text = "测量中…";
@@ -1982,7 +2028,7 @@ namespace StereoSplitter
                     }
                 }
 
-                // 批162: 分流延迟测量 = 纯测量 —— 只报各路到达延迟, 不算建议值、不写任何设置。
+                // 批162: 测分流总延迟 = 纯测量 —— 只报各路到达延迟, 不算建议值、不写任何设置。
                 // 批233: 音量建议同样只在直连模式生成 (合测所有路一起发声, 分不出单路)。
                 if (!measuredThroughSplitter)
                 {
@@ -2117,7 +2163,7 @@ namespace StereoSplitter
                 string msg = ex == null ? "(未知错误)" : ex.Message;
                 // 分流在跑时最常见的失败原因: 该系统的驱动不允许同一端点被两个共享流同时打开
                 string hint = measuredThroughSplitter
-                    ? " — 分流延迟测量要求分流持续运行、回环源设备不变；可改用「开始校准」测直连延迟"
+                    ? " — 测分流总延迟要求分流持续运行、回环源设备不变；可改用「开始校准」测直连延迟"
                     : (hostRunning
                         ? " — 若提示「打不开输出设备/被占用」，说明该设备不允许与分流同时打开，请停止分流后重测"
                         : "");
@@ -2219,7 +2265,7 @@ namespace StereoSplitter
         /// <summary>
         /// 单路建议值 (直连模式): reference = 各路实测最大值, 建议 = 最大值 − 本路实测
         /// (最慢路归零, 总延迟下限)。
-        /// <para>批162: 「分流延迟测量」是纯测量模式, 不再有经分流的建议值公式 ——
+        /// <para>批162: 「测分流总延迟」是纯测量模式, 不再有经分流的建议值公式 ——
         /// 那个公式曾把实测里已含的 DelayLine 补偿扣掉再算, 现在该模式只报实测、不写设置。</para>        /// </summary>
         internal static int SuggestedDelay(double measured, double reference)
         {
@@ -2550,7 +2596,7 @@ namespace StereoSplitter
         /// 把基准抬起来等于给所有路白白叠加一层的等待时间; 让最慢的那一路保持 0,
         /// 总延迟就是"最慢那台的延迟", 这是这套方案能达到的下限。</para>
         /// <para>基准由**实测**决定, 与卡片上原有的手动值无关 —— 原有延迟会被覆盖 (日志里会写明)。
-        /// 只对直连模式调用; 「分流延迟测量」是纯测量, 不产建议值。</para>
+        /// 只对直连模式调用; 「测分流总延迟」是纯测量, 不产建议值。</para>
         /// <para>批199: 先过质量门 —— r 偏低或极差过大的路不参与基准取 max 也不生成建议,
         /// 标"读数不稳, 建议重测"; 可信路不足 2 条时不产建议, 原因写进报告 (不再说
         /// "本来就一致")。</para>
@@ -2600,12 +2646,12 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 批162: 「分流延迟测量」纯测量报告。批163 起该模式是整条链路的一次合测 (所有路一起发声,
+        /// 批162: 「测分流总延迟」纯测量报告。批163 起该模式是整条链路的一次合测 (所有路一起发声,
         /// 不静音任何路), 所以只有一个总延迟, 没有单路读数。
         /// </summary>
         void ReportThroughMeasurement()
         {
-            Append("分流延迟测量完成：以下为整条分流链路的到达总延迟（回环捕获 + 分流处理 + 延迟补偿 + 设备端到端）。");
+            Append("测分流总延迟完成：以下为整条分流链路的到达总延迟（回环捕获 + 分流处理 + 延迟补偿 + 设备端到端）。");
             if (double.IsNaN(chainMeasuredMs))
             {
                 Append("未取到有效读数。");
@@ -2620,7 +2666,7 @@ namespace StereoSplitter
                 Append("[预热不足] " + (chainDispersionNote ?? "链路仍在收敛") +
                     " —— 上面的数字偏大, 不可采信; 请先让分流出声活动几十秒后重测。");
             Append("本模式为纯测量，不生成建议值、不改动任何卡片设置，也不会临时静音任何一路。" +
-                "若要调整各路延迟，请用「开始校准」测直连延迟并应用建议值。");
+                "若要调整各路延迟，请用「开始校准」测直连延迟并点「应用延迟建议」。");
         }
 
         /// <summary>
@@ -2927,7 +2973,7 @@ namespace StereoSplitter
             applied = any;
             for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
             Append(n == 0 ? "建议值与当前一致, 无需改动。" : "已写入 " + n + " 路的延迟值。");
-            // 批247 (P2-5): 若本轮得出明确的 2.1 低音极性结论，随「应用建议值」同步写入分频反相开关。
+            // 批247 (P2-5): 若本轮得出明确的 2.1 低音极性结论，随「应用延迟建议」同步写入分频反相开关。
             if (applySubInvert != null && polarityResult != null && polarityResult.Ok && polarityResult.Conclusive)
             {
                 try

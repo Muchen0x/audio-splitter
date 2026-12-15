@@ -3283,6 +3283,59 @@ namespace StereoSplitter
                 Environment.Exit(allX250 ? 0 : 1);
             }
 
+            // 批251: 校准窗动作按钮行 —— 顺序 开始校准｜应用延迟建议｜平衡音量｜测分流总延迟,
+            // 四等宽按钮 + 五段等宽留白 (仿添加设备弹窗的三等份留白); 两个按钮改名。
+            if (args.Length >= 1 && args[0] == "calibrow251")
+            {
+                bool allR251 = true;
+                Action<string, bool> chkR251 = (name, ok) =>
+                {
+                    allR251 &= ok;
+                    Console.Out.WriteLine("CALIBROW251 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                int[] xs251, ws251; int gap251;
+                LatencyCalibrationForm.LayoutActionRow(600, 115, 8, out xs251, out ws251, out gap251);
+                chkR251("默认 600 宽: 4×115 + 5×28 = 600 (x=28/171/314/457, 五段留白严格相等)",
+                    gap251 == 28 && ws251[0] == 115 && ws251[1] == 115 && ws251[2] == 115 && ws251[3] == 115
+                    && xs251[0] == 28 && xs251[1] == 171 && xs251[2] == 314 && xs251[3] == 457
+                    && xs251[0] == gap251
+                    && xs251[1] - (xs251[0] + ws251[0]) == gap251
+                    && xs251[2] - (xs251[1] + ws251[1]) == gap251
+                    && xs251[3] - (xs251[2] + ws251[2]) == gap251
+                    && 600 - (xs251[3] + ws251[3]) == gap251);
+                LatencyCalibrationForm.LayoutActionRow(750, 144, 10, out xs251, out ws251, out gap251);
+                chkR251("750 宽 (125% DPI): 余数摊给按钮 → 4×145 + 5×34 = 750, 五段留白仍相等",
+                    gap251 == 34 && ws251[0] == 145 && ws251[1] == 145 && ws251[2] == 145 && ws251[3] == 145
+                    && xs251[0] == 34 && xs251[1] == 213 && xs251[2] == 392 && xs251[3] == 571
+                    && 750 - (xs251[3] + ws251[3]) == gap251);
+                LatencyCalibrationForm.LayoutActionRow(450, 115, 8, out xs251, out ws251, out gap251);
+                chkR251("行宽不足: 留白夹到最小 8、按钮保持 115 不缩",
+                    gap251 == 8 && ws251[0] == 115 && ws251[3] == 115 && xs251[0] == 8 && xs251[3] == 377);
+
+                // 源码接线: 文案 + 顺序 + BuildUi/LayoutBody 都改为统一的等距行
+                string repo251 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string cf251 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo251, "src", "UI", "LatencyCalibrationForm.cs"));
+                string ci251 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo251, ".github", "workflows", "build.yml"));
+                chkR251("按钮文案改名: 应用延迟建议 / 测分流总延迟 (运行态仍是停止测量)",
+                    cf251.Contains("Text = \"应用延迟建议\"") && cf251.Contains("Text = \"测分流总延迟\"")
+                    && cf251.Contains("btnSplit.Text = on && split ? \"停止测量\" : \"测分流总延迟\";")
+                    && !cf251.Contains("Text = \"应用建议值\"") && !cf251.Contains("Text = \"分流延迟测量\""));
+                chkR251("视觉与 Tab 顺序: 开始校准→应用延迟建议→平衡音量→测分流总延迟",
+                    cf251.Contains("btnStart, btnApply, btnBalance, btnSplit, listShell, seamBar, logShell"));
+                chkR251("源码接线: LayoutBody 调 LayoutActionRow, 按钮行不再逐个散写 SetBounds",
+                    cf251.Contains("LayoutActionRow(w, Dpi.S(ActionBtnWDesign), Dpi.S(ActionBtnGapMinDesign),")
+                    && cf251.Contains("RoundButton[] actionRow = { btnStart, btnApply, btnBalance, btnSplit };")
+                    && !cf251.Contains("btnStart.SetBounds(m, btnY"));
+                chkR251("状态/日志文案同步改名; CI 已登记 calibrow251",
+                    cf251.Contains("点「应用延迟建议」写入卡片")
+                    && cf251.Contains("「测分流总延迟」按一次直接测整条分流链路的总延迟")
+                    && ci251.Contains("calibrow" + "251"));
+
+                Console.Out.WriteLine("CALIBROW251 TOTAL verdict=" + (allR251 ? "OK" : "FAIL<<<"));
+                Environment.Exit(allR251 ? 0 : 1);
+            }
+
             // 批249 窗口探针: 滑条交互状态机 (非滑块拖动/单击/拖出边界/滑块跟手)
             // 沙箱/远程会话会拦截真实输入注入 (mouse_event 无 WM_MOUSE* 到达), 这里用反射调用
             // protected OnMouse* 并显式传 MouseButtons.Left 验证逻辑。不用 SendMessage 合成
@@ -8855,7 +8908,8 @@ namespace StereoSplitter
                     Control applyBtn = Field(cf, "btnApply") as Control;
                     bool modeUiOk = splitBtn != null && startBtn != null && applyBtn != null
                         && startBtn.Text == "开始校准"
-                        && splitBtn.Text == "分流延迟测量"
+                        && applyBtn.Text == "应用延迟建议"
+                        && splitBtn.Text == "测分流总延迟"
                         && Field(cf, "btnModeDirect") == null          // 直连模式键必须不存在
                         && splitBtn.Left >= applyBtn.Right
                         && Math.Abs(splitBtn.Top - applyBtn.Top) <= 2
@@ -8867,6 +8921,53 @@ namespace StereoSplitter
                         + " directBtn=" + (Field(cf, "btnModeDirect") != null)
                         + " enabled=" + (splitBtn != null && splitBtn.Enabled)
                         + " verdict=" + (modeUiOk ? "OK" : "FAIL<<<"));
+
+                    // 批251: 动作按钮行 —— 新顺序 (开始校准｜应用延迟建议｜平衡音量｜测分流总延迟)
+                    // + 四按钮等宽 + 五段留白等距 (左端/3 中缝/右端, 仿添加设备弹窗的三等份留白)。
+                    Control balBtn251 = Field(cf, "btnBalance") as Control;
+                    Control[] row251 = new Control[] { startBtn, applyBtn, balBtn251, splitBtn };
+                    bool rowText251 = startBtn != null && applyBtn != null && balBtn251 != null && splitBtn != null
+                        && startBtn.Text == "开始校准" && applyBtn.Text == "应用延迟建议"
+                        && balBtn251.Text == "平衡音量" && splitBtn.Text == "测分流总延迟";
+                    bool rowGeom251 = rowText251;
+                    if (rowGeom251)
+                    {
+                        int cw251 = cf.ClientSize.Width;
+                        int top251 = row251[0].Top;
+                        int h251 = row251[0].Height;
+                        int g0 = row251[0].Left;
+                        int g1 = row251[1].Left - row251[0].Right;
+                        int g2 = row251[2].Left - row251[1].Right;
+                        int g3 = row251[3].Left - row251[2].Right;
+                        int g4 = cw251 - row251[3].Right;
+                        for (int i = 0; i < 4; i++)
+                        {
+                            Control c = row251[i];
+                            rowGeom251 &= c.Visible && c.Top == top251 && Math.Abs(c.Height - h251) <= 1
+                                && Math.Abs(c.Width - row251[0].Width) <= 1
+                                && (i == 0 || c.Left > row251[i - 1].Right);
+                            int tw = TextRenderer.MeasureText(c.Text, c.Font, Size.Empty,
+                                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                            rowGeom251 &= tw <= c.Width - Dpi.S(8);
+                        }
+                        rowGeom251 &= g0 >= Dpi.S(8)
+                            && Math.Abs(g0 - g1) <= 1 && Math.Abs(g1 - g2) <= 1
+                            && Math.Abs(g2 - g3) <= 1 && Math.Abs(g3 - g4) <= 1;
+                        // 默认 600 设计宽: 必须正好是 4×115 + 5×28
+                        rowGeom251 &= Math.Abs(cw251 - Dpi.S(600)) <= 1
+                            && Math.Abs(row251[0].Width - Dpi.S(115)) <= 1
+                            && Math.Abs(g0 - Dpi.S(28)) <= 1;
+                        Console.Out.WriteLine("CALIB-ROW251 gaps=" + g0 + "/" + g1 + "/" + g2 + "/" + g3 + "/" + g4
+                            + " widths=" + row251[0].Width + "/" + row251[1].Width + "/" + row251[2].Width + "/" + row251[3].Width
+                            + " x=" + row251[0].Left + "/" + row251[1].Left + "/" + row251[2].Left + "/" + row251[3].Left
+                            + " text=" + rowText251);
+                    }
+                    else
+                    {
+                        Console.Out.WriteLine("CALIB-ROW251 missing controls");
+                    }
+                    Console.Out.WriteLine("CALIB-ROW251 text=" + rowText251
+                        + " verdict=" + ((rowText251 && rowGeom251) ? "OK" : "FAIL<<<"));
 
                     bool modeSrc = !System.IO.File.Exists(cardsSrcPath)
                         || System.IO.File.ReadAllText(cardsSrcPath).Contains("hostRunning, Bounds, captureId,");

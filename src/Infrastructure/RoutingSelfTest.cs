@@ -116,7 +116,8 @@ namespace StereoSplitter
                 CaseFrameSeqAndPolarity247, // 批247: 源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5)
                 CaseBandNormAndPartialFallback248, // 批248: 2.1 低音测试信号滤波后重归一化 + 单路 SNR 不足部分降级
                 CaseVolumeSliderRelativeDrag,      // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
-                CaseCrossoverPanel250              // 批250: 低音分频面板开关行 + 单选二级列表
+                CaseCrossoverPanel250,             // 批250: 低音分频面板开关行 + 单选二级列表
+                CaseCalibActionRow251              // 批251: 校准窗动作按钮行等距排布
             };
 
             int aborted = 0;
@@ -4958,6 +4959,41 @@ namespace StereoSplitter
             Check("开关翻转保留原增益/频点 (关闭态 120Hz +6dB)",
                 hpfDis.CutoffHz == 120 && hpfDis.SubGainDb == 6
                 && subDis.CutoffHz == 120 && invDis.SubGainDb == 6);
+        }
+
+        /// <summary>批251: 校准窗动作按钮行 —— 四按钮统一宽 + 5 段等宽留白 (仿添加设备弹窗的三等份留白)。</summary>
+        static void CaseCalibActionRow251()
+        {
+            Begin("批251 校准窗按钮行: 顺序/等宽/五段等距留白");
+            int[] xs, ws; int gap;
+
+            LatencyCalibrationForm.LayoutActionRow(600, 115, 8, out xs, out ws, out gap);
+            Check("默认 600 宽: 4 个 115 宽按钮, 五段留白均为 28 (x=28/171/314/457)",
+                gap == 28 && ws[0] == 115 && ws[1] == 115 && ws[2] == 115 && ws[3] == 115
+                && xs[0] == 28 && xs[1] == 171 && xs[2] == 314 && xs[3] == 457
+                && xs[0] == gap
+                && xs[1] - (xs[0] + ws[0]) == gap
+                && xs[2] - (xs[1] + ws[1]) == gap
+                && xs[3] - (xs[2] + ws[2]) == gap
+                && 600 - (xs[3] + ws[3]) == gap);
+
+            // 125% DPI 物理像素: 600→750, 115→144; 余数 4px 摊给 4 个按钮 → 145×4 + 34×5 = 750
+            LatencyCalibrationForm.LayoutActionRow(750, 144, 10, out xs, out ws, out gap);
+            Check("750 宽 (125% DPI): 留白 34, 按钮 145 补齐余数, 五段仍严格相等",
+                gap == 34 && ws[0] == 145 && ws[1] == 145 && ws[2] == 145 && ws[3] == 145
+                && xs[0] == 34 && xs[1] == 213 && xs[2] == 392 && xs[3] == 571
+                && 750 - (xs[3] + ws[3]) == gap);
+
+            LatencyCalibrationForm.LayoutActionRow(800, 115, 8, out xs, out ws, out gap);
+            Check("拉宽到 800: 留白一起变宽到 68, 按钮仍 115, 左右端与中缝一致",
+                gap == 68 && ws[0] == 115 && ws[1] == 115 && ws[2] == 115 && ws[3] == 115
+                && xs[0] == 68 && xs[1] == 251 && xs[2] == 434 && xs[3] == 617
+                && 800 - (xs[3] + ws[3]) == gap);
+
+            LatencyCalibrationForm.LayoutActionRow(450, 115, 8, out xs, out ws, out gap);
+            Check("行宽不足: 留白夹到 8、按钮保持 115 不缩 (右侧由窗口裁掉)",
+                gap == 8 && ws[0] == 115 && ws[1] == 115 && ws[2] == 115 && ws[3] == 115
+                && xs[0] == 8 && xs[1] == 131 && xs[2] == 254 && xs[3] == 377);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>
