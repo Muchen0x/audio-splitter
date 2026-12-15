@@ -3202,6 +3202,87 @@ namespace StereoSplitter
                 Environment.Exit(all249 ? 0 : 1);
             }
 
+            // 批250: 低音分频面板 — 三个布尔开关行 (胶囊开关, 原地翻转) + 两个单选值行
+            // (点开二级蓝条单选列表: 分频点 5 项 / 低音增益 4 项)
+            if (args.Length >= 1 && args[0] == "xomenu250")
+            {
+                bool allX250 = true;
+                Action<string, bool> chkX250 = (name, ok) =>
+                {
+                    allX250 &= ok;
+                    Console.Out.WriteLine("XOMENU250 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) 纯逻辑: 显示值 / 开关取反 / 单选目标保留其它位
+                chkX250("显示值: 分频点 关闭/100 Hz, 低音增益 0/+3/+9 dB",
+                    CrossoverMenu.FormatCutoffValue(CrossoverSettings.Disabled) == "关闭"
+                    && CrossoverMenu.FormatCutoffValue(new CrossoverSettings(true, 100, true, false, false, 3)) == "100 Hz"
+                    && CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 0)) == "0 dB"
+                    && CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 3)) == "+3 dB"
+                    && CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 9)) == "+9 dB");
+                var cut250 = CrossoverMenu.BuildCutoffOptions(new CrossoverSettings(true, 120, true, false, false, 6));
+                int curCut250 = 0; foreach (var o in cut250) if (o.IsCurrent) curCut250++;
+                chkX250("分频点二级列表 5 项, 仅 120Hz 当前; 选 150Hz 保留 HPF/增益",
+                    cut250.Count == 5 && curCut250 == 1 && cut250[3].IsCurrent
+                    && cut250[0].Text == "关闭分频" && cut250[4].Text.Contains("150 Hz")
+                    && cut250[4].Target.Enabled && cut250[4].Target.CutoffHz == 150
+                    && cut250[4].Target.MainHpf && !cut250[4].Target.SubsonicHpf && cut250[4].Target.SubGainDb == 6);
+                chkX250("选「关闭分频」只关分频并保留低音增益/HPF",
+                    !cut250[0].Target.Enabled && cut250[0].Target.SubGainDb == 6 && cut250[0].Target.MainHpf);
+                var gain250 = CrossoverMenu.BuildGainOptions(new CrossoverSettings(true, 100, true, true, false, 6));
+                int curGain250 = 0; foreach (var o in gain250) if (o.IsCurrent) curGain250++;
+                chkX250("低音增益二级列表 4 项, 仅 +6dB 当前; 选 +9dB 保留频点/开关位",
+                    gain250.Count == 4 && curGain250 == 1 && gain250[2].IsCurrent
+                    && gain250[3].Text == "低音增益 +9 dB"
+                    && gain250[3].Target.SubGainDb == 9 && gain250[3].Target.Enabled
+                    && gain250[3].Target.CutoffHz == 100 && gain250[3].Target.MainHpf && gain250[3].Target.SubsonicHpf);
+                var base250 = new CrossoverSettings(true, 100, false, false, false, 3);
+                var off250 = new CrossoverSettings(false, 100, true, false, false, 3);
+                chkX250("开关行以当前有效显示状态取反; 分频关闭时点开开关同时打开分频",
+                    CrossoverMenu.ToggleMainHpf(base250).MainHpf
+                    && !CrossoverMenu.ToggleMainHpf(CrossoverMenu.ToggleMainHpf(base250)).MainHpf
+                    && CrossoverMenu.ToggleSubsonic(base250).SubsonicHpf
+                    && CrossoverMenu.ToggleInvert(base250).InvertSubPolarity
+                    && CrossoverMenu.ToggleMainHpf(off250).Enabled
+                    && CrossoverMenu.ToggleSubsonic(off250).Enabled
+                    && CrossoverMenu.ToggleInvert(off250).Enabled);
+
+                // 2) 源码接线: 面板用 MenuRow (开关行/箭头行), 二级列表独立类; 回调用 current 委托实时读
+                string repo250 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string sf250 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo250, "src", "UI", "SettingsFlyout.cs"));
+                string ci250 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo250, ".github", "workflows", "build.yml"));
+                int xoStart250 = sf250.IndexOf("internal sealed class CrossoverMenu", StringComparison.Ordinal);
+                int xoEnd250 = sf250.IndexOf("internal sealed class CrossoverOptionMenu", StringComparison.Ordinal);
+                string xoBody250 = xoStart250 >= 0 && xoEnd250 > xoStart250
+                    ? sf250.Substring(xoStart250, xoEnd250 - xoStart250) : "";
+                chkX250("CrossoverMenu 改为 MenuRow 面板 (ToolStripControlHost), 不再平铺 XoItem",
+                    xoBody250.Contains("new MenuRow(") && xoBody250.Contains("new ToolStripControlHost(content)")
+                    && !xoBody250.Contains("XoItem") && xoBody250.Contains("IconKind.Hpf")
+                    && xoBody250.Contains("IconKind.Subsonic") && xoBody250.Contains("IconKind.Phase"));
+                chkX250("面板 5 行: 分频点/低音增益两个箭头行 + 三个开关行 (胶囊开关)",
+                    sf250.Contains("\"分频点\"") && sf250.Contains("\"低音增益\"")
+                    && sf250.Contains("\"主声道高通 (HPF)\"") && sf250.Contains("\"低音 40Hz 保护\"")
+                    && sf250.Contains("\"低音反相 (180°)\"")
+                    && xoBody250.Contains("OpenCutoffMenu") && xoBody250.Contains("OpenGainMenu")
+                    && xoBody250.Contains("ToggleMainHpf") && xoBody250.Contains("ToggleSubsonic")
+                    && xoBody250.Contains("ToggleInvert"));
+                chkX250("二级清单独立类含蓝条渲染与 5/4 个选项文案, 选完只收二级列表",
+                    sf250.Contains("class CrossoverOptionMenu")
+                    && sf250.Contains("XoMenuRenderer") && sf250.Contains("IsCurrent")
+                    && sf250.Contains("80 Hz (LR4)") && sf250.Contains("100 Hz (LR4 · 推荐)")
+                    && sf250.Contains("120 Hz (LR4)") && sf250.Contains("150 Hz (LR4 · 小全频低音)")
+                    && sf250.Contains("低音增益 0 dB") && sf250.Contains("低音增益 +3 dB (推荐)")
+                    && sf250.Contains("低音增益 +6 dB") && sf250.Contains("低音增益 +9 dB")
+                    && sf250.Contains("if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;"));
+                chkX250("父面板构造传 current 委托 (开关翻转后按最新状态再算, 非快照)",
+                    sf250.Contains("new CrossoverMenu(() => crossover.Current(), rowFont, next =>")
+                    && sf250.Contains("optionMenu.ContainsScreenPoint(p)"));
+                chkX250("CI 已登记 xomenu250", ci250.Contains("xomenu" + "250"));
+
+                Console.Out.WriteLine("XOMENU250 TOTAL verdict=" + (allX250 ? "OK" : "FAIL<<<"));
+                Environment.Exit(allX250 ? 0 : 1);
+            }
+
             // 批249 窗口探针: 滑条交互状态机 (非滑块拖动/单击/拖出边界/滑块跟手)
             // 沙箱/远程会话会拦截真实输入注入 (mouse_event 无 WM_MOUSE* 到达), 这里用反射调用
             // protected OnMouse* 并显式传 MouseButtons.Left 验证逻辑。不用 SendMessage 合成
@@ -3349,6 +3430,151 @@ namespace StereoSplitter
 
                 Console.Out.WriteLine("SLIDERWIN249 TOTAL verdict=" + (allW249 ? "OK" : "FAIL<<<"));
                 Environment.Exit(allW249 ? 0 : 1);
+            }
+
+            // 批250 窗口探针: 低音分频面板交互 — 5 行开关/值行、开关原地翻转不关面板、
+            // 单选行弹二级蓝条列表 (锚在面板右缘外且对齐触发行)、选完只收二级列表并刷新右值
+            if (args.Length >= 1 && args[0] == "xosheet250")
+            {
+                bool allS250 = true;
+                Action<string, bool> chkS250 = (name, ok) =>
+                {
+                    allS250 &= ok;
+                    Console.Out.WriteLine("XOSHEET250 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                Action pumpS250 = () =>
+                {
+                    for (int i = 0; i < 4; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(20); }
+                };
+                CrossoverSettings stS250 = new CrossoverSettings(true, 100, false, false, false, 3);
+                int appliesS250 = 0;
+                using (var menuS250 = new CrossoverMenu(() => stS250, new Font("Microsoft YaHei UI", 9F),
+                    next => { appliesS250++; stS250 = next; }))
+                {
+                    menuS250.Show(new Point(160, 160));
+                    pumpS250();
+                    Panel contentS250 = menuS250.Content;
+                    var rowsS250 = new List<MenuRow>();
+                    foreach (Control cc in contentS250.Controls) if (cc is MenuRow) rowsS250.Add((MenuRow)cc);
+                    chkS250("面板 5 行: 分频点/低音增益/主声道高通(HPF)/低音40Hz保护/低音反相(180°)",
+                        rowsS250.Count == 5
+                        && rowsS250[0].Text == "分频点" && rowsS250[1].Text == "低音增益"
+                        && rowsS250[2].Text == "主声道高通 (HPF)" && rowsS250[3].Text == "低音 40Hz 保护"
+                        && rowsS250[4].Text == "低音反相 (180°)");
+
+                    bool geomS250 = rowsS250.Count == 5;
+                    if (geomS250)
+                    {
+                        int rh = rowsS250[0].Height;
+                        geomS250 = rh > 0 && contentS250.Height >= rh * 5;
+                        for (int i = 0; i < rowsS250.Count; i++)
+                        {
+                            MenuRow r = rowsS250[i];
+                            geomS250 &= r.Height == rh && r.Width == contentS250.Width && r.Left == 0
+                                && r.Top == i * rh
+                                && (i == 0 || r.Top == rowsS250[i - 1].Bottom);
+                        }
+                        geomS250 &= rowsS250[4].Bottom <= contentS250.Height
+                            && contentS250.Height - rowsS250[4].Bottom == rowsS250[0].Top;
+                        geomS250 &= menuS250.Width == contentS250.Width + Dpi.S(4) * 2
+                            && menuS250.Height == contentS250.Height + Dpi.S(4) * 2;
+                    }
+                    chkS250("5 行等高无重叠铺满面板, 外框=内容+四边 4px 留白", geomS250);
+
+                    Func<string> valCutS250 = Field(rowsS250[0], "valueText") as Func<string>;
+                    Func<string> valGainS250 = Field(rowsS250[1], "valueText") as Func<string>;
+                    Func<bool> togHpfS250 = Field(rowsS250[2], "toggleState") as Func<bool>;
+                    Func<bool> togSubS250 = Field(rowsS250[3], "toggleState") as Func<bool>;
+                    Func<bool> togInvS250 = Field(rowsS250[4], "toggleState") as Func<bool>;
+                    bool initS250 = valCutS250 != null && valGainS250 != null
+                        && togHpfS250 != null && togSubS250 != null && togInvS250 != null
+                        && valCutS250() == "100 Hz" && valGainS250() == "+3 dB"
+                        && !togHpfS250() && !togSubS250() && !togInvS250();
+                    chkS250("初始显示: 分频点 100 Hz / 低音增益 +3 dB / 三个开关均关",
+                        initS250);
+
+                    MethodInfo clickS250 = typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+                    Action<MenuRow> clickRowS250 = r =>
+                    {
+                        clickS250.Invoke(r, new object[] { EventArgs.Empty });
+                        pumpS250();
+                    };
+
+                    clickRowS250(rowsS250[2]);
+                    chkS250("点主声道高通开关: 开关变开且面板不关, 热更新已回调",
+                        stS250.Enabled && stS250.MainHpf && appliesS250 == 1 && menuS250.Visible && togHpfS250());
+                    clickRowS250(rowsS250[3]);
+                    chkS250("点 40Hz 保护开关: 开关变开且面板不关",
+                        stS250.SubsonicHpf && appliesS250 == 2 && menuS250.Visible && togSubS250());
+                    clickRowS250(rowsS250[4]);
+                    chkS250("点低音反相开关: 开关变开且面板不关",
+                        stS250.InvertSubPolarity && appliesS250 == 3 && menuS250.Visible && togInvS250());
+                    clickRowS250(rowsS250[2]);
+                    chkS250("再点主声道高通: 关回 false, 其余位与面板不变",
+                        !stS250.MainHpf && stS250.SubsonicHpf && stS250.InvertSubPolarity
+                        && appliesS250 == 4 && menuS250.Visible && !togHpfS250());
+
+                    // 分频点行: 弹二级列表 5 项, 蓝条在 100Hz 项, 锚在面板右缘外并对齐分频点行
+                    clickRowS250(rowsS250[0]);
+                    var optS250 = Field(menuS250, "optionMenu") as CrossoverOptionMenu;
+                    bool cutOpenS250 = optS250 != null && optS250.Visible && optS250.Items.Count == 5;
+                    int cutCurS250 = -1;
+                    if (cutOpenS250)
+                        for (int i = 0; i < optS250.Items.Count; i++)
+                            if (Field(optS250.Items[i], "IsCurrent") is bool && (bool)Field(optS250.Items[i], "IsCurrent"))
+                                cutCurS250 = i;
+                    chkS250("点分频点行弹出二级列表: 5 项且 100 Hz 为当前项",
+                        cutOpenS250 && cutCurS250 == 2);
+                    bool cutAnchorS250 = cutOpenS250
+                        && optS250.Left == menuS250.Right + Dpi.S(4)
+                        && optS250.Top == rowsS250[0].PointToScreen(Point.Empty).Y;
+                    chkS250("分频点二级列表锚在面板右缘外 4px、上缘对齐分频点行 (不重叠)",
+                        cutAnchorS250);
+                    if (cutOpenS250)
+                    {
+                        optS250.Items[4].PerformClick();   // 150 Hz (LR4 · 小全频低音)
+                        pumpS250();
+                    }
+                    var optAfterCutS250 = Field(menuS250, "optionMenu") as CrossoverOptionMenu;
+                    chkS250("选 150 Hz: 热更新生效, 只收二级列表, 面板保留且右值刷成 150 Hz、其它位保留",
+                        stS250.Enabled && stS250.CutoffHz == 150 && appliesS250 == 5 && menuS250.Visible
+                        && (optAfterCutS250 == null || !optAfterCutS250.Visible)
+                        && valCutS250() == "150 Hz"
+                        && !stS250.MainHpf && stS250.SubsonicHpf && stS250.InvertSubPolarity && stS250.SubGainDb == 3);
+
+                    // 低音增益行: 弹 4 项, 当前 +3 dB 项高亮, 锚点对齐低音增益行
+                    clickRowS250(rowsS250[1]);
+                    var optGainS250 = Field(menuS250, "optionMenu") as CrossoverOptionMenu;
+                    bool gainOpenS250 = optGainS250 != null && optGainS250.Visible && optGainS250.Items.Count == 4;
+                    int gainCurS250 = -1;
+                    if (gainOpenS250)
+                        for (int i = 0; i < optGainS250.Items.Count; i++)
+                            if (Field(optGainS250.Items[i], "IsCurrent") is bool && (bool)Field(optGainS250.Items[i], "IsCurrent"))
+                                gainCurS250 = i;
+                    bool gainAnchorS250 = gainOpenS250
+                        && optGainS250.Left == menuS250.Right + Dpi.S(4)
+                        && optGainS250.Top == rowsS250[1].PointToScreen(Point.Empty).Y;
+                    chkS250("点低音增益行弹出二级列表: 4 项且 +3 dB 当前, 锚点对齐低音增益行",
+                        gainOpenS250 && gainCurS250 == 1 && gainAnchorS250);
+                    if (gainOpenS250)
+                    {
+                        optGainS250.Items[3].PerformClick();   // +9 dB
+                        pumpS250();
+                    }
+                    var optAfterGainS250 = Field(menuS250, "optionMenu") as CrossoverOptionMenu;
+                    chkS250("选 +9 dB: 热更新生效, 只收二级列表, 面板保留且右值刷成 +9 dB, 频点/开关位保留",
+                        stS250.SubGainDb == 9 && appliesS250 == 6 && menuS250.Visible
+                        && (optAfterGainS250 == null || !optAfterGainS250.Visible)
+                        && valGainS250() == "+9 dB"
+                        && stS250.CutoffHz == 150 && !stS250.MainHpf && stS250.SubsonicHpf && stS250.InvertSubPolarity);
+
+                    menuS250.Close();
+                    pumpS250();
+                    chkS250("面板收起时二级列表一并收起", optAfterGainS250 == null || !optAfterGainS250.Visible);
+                }
+
+                Console.Out.WriteLine("XOSHEET250 TOTAL verdict=" + (allS250 ? "OK" : "FAIL<<<"));
+                Environment.Exit(allS250 ? 0 : 1);
             }
 
             // 批247: 捕获源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5)

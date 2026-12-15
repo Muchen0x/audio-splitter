@@ -115,7 +115,8 @@ namespace StereoSplitter
                 CaseBalanceAndDiffTrim246, // 批246: 端点左右平衡巡检 + 粗步进数字残差细调 + 共享组差模微调消锯齿波
                 CaseFrameSeqAndPolarity247, // 批247: 源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5)
                 CaseBandNormAndPartialFallback248, // 批248: 2.1 低音测试信号滤波后重归一化 + 单路 SNR 不足部分降级
-                CaseVolumeSliderRelativeDrag       // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
+                CaseVolumeSliderRelativeDrag,      // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
+                CaseCrossoverPanel250              // 批250: 低音分频面板开关行 + 单选二级列表
             };
 
             int aborted = 0;
@@ -4879,6 +4880,84 @@ namespace StereoSplitter
                 VolumeSlider.RelativeDragTarget(50, 10, 100, 0, 100) == 60);
             Check("跨度 <= 0 (控件尚未排版) 不除零, 保持原值",
                 VolumeSlider.RelativeDragTarget(50, 10, 0, 0, 100) == 50);
+        }
+
+        /// <summary>批250: 低音分频面板的开关行/单选项纯逻辑 (相对当前生效状态取反、单选目标保留其它位)。</summary>
+        static void CaseCrossoverPanel250()
+        {
+            Begin("批250 低音分频面板: 开关行/单选二级列表的目标配置与显示值");
+
+            var off = new CrossoverSettings(false, 120, true, true, false, 6);
+            Check("分频关闭时当前值显示「关闭」; 开启 120Hz 显示「120 Hz」",
+                CrossoverMenu.FormatCutoffValue(off) == "关闭"
+                && CrossoverMenu.FormatCutoffValue(new CrossoverSettings(true, 120, false, false, false, 3)) == "120 Hz");
+            Check("低音增益显示: 0 dB / +3 dB / +9 dB",
+                CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 0)) == "0 dB"
+                && CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 3)) == "+3 dB"
+                && CrossoverMenu.FormatGainValue(new CrossoverSettings(true, 100, true, false, false, 9)) == "+9 dB");
+
+            // 分频点列表: 5 项 (关闭 / 80 / 100 / 120 / 150)，蓝条只在当前项；选关闭保留其它声学位
+            var cfg = new CrossoverSettings(true, 100, true, true, false, 6);
+            var cut = CrossoverMenu.BuildCutoffOptions(cfg);
+            int cutCur = 0;
+            for (int i = 0; i < cut.Count; i++) if (cut[i].IsCurrent) cutCur++;
+            Check("分频点列表 5 项且仅当前 100Hz 一项带选中标记",
+                cut.Count == 5 && cutCur == 1 && cut[2].IsCurrent
+                && cut[0].Text == "关闭分频" && cut[4].Text.Contains("150 Hz"));
+            CrossoverSettings cutOff = cut[0].Target;
+            Check("选「关闭分频」只关分频, 保留 120Hz/HPF/保护/增益等其它位",
+                !cutOff.Enabled && cutOff.CutoffHz == 100 && cutOff.MainHpf && cutOff.SubsonicHpf
+                && !cutOff.InvertSubPolarity && cutOff.SubGainDb == 6);
+            CrossoverSettings cut150 = cut[4].Target;
+            Check("选 150Hz 打开分频并保留 HPF/保护/增益",
+                cut150.Enabled && cut150.CutoffHz == 150 && cut150.MainHpf && cut150.SubsonicHpf
+                && !cut150.InvertSubPolarity && cut150.SubGainDb == 6);
+            var cutDis = CrossoverMenu.BuildCutoffOptions(off);
+            Check("分频关闭时列表只有「关闭分频」带选中标记",
+                cutDis[0].IsCurrent && !cutDis[1].IsCurrent && !cutDis[4].IsCurrent);
+
+            // 低音增益列表: 4 项 (0/+3/+6/+9)，+3 默认推荐高亮；选中后打开分频并保留频点/HPF/保护/反相
+            var gain = CrossoverMenu.BuildGainOptions(cfg);
+            int gainCur = 0;
+            for (int i = 0; i < gain.Count; i++) if (gain[i].IsCurrent) gainCur++;
+            Check("低音增益列表 4 项且仅 +6 dB 一项带选中标记",
+                gain.Count == 4 && gainCur == 1 && gain[2].IsCurrent
+                && gain[1].Text == "低音增益 +3 dB (推荐)" && gain[3].Text == "低音增益 +9 dB");
+            CrossoverSettings g0 = gain[0].Target;
+            Check("选 0 dB 打开分频并保留频点/HPF/保护/反相",
+                g0.Enabled && g0.CutoffHz == 100 && g0.MainHpf && g0.SubsonicHpf
+                && !g0.InvertSubPolarity && g0.SubGainDb == 0);
+            Check("默认配置下 +3 dB 档高亮",
+                CrossoverMenu.BuildGainOptions(CrossoverSettings.Default)[1].IsCurrent);
+
+            // 开关行: 以"当前显示的有效状态"取反；分频关闭时点开任一声学开关同时打开分频
+            var baseCfg = new CrossoverSettings(true, 100, false, false, false, 3);
+            CrossoverSettings hpfOn = CrossoverMenu.ToggleMainHpf(baseCfg);
+            Check("主声道高通开: MainHpf=true 且保留频点/增益",
+                hpfOn.Enabled && hpfOn.MainHpf && hpfOn.CutoffHz == 100 && hpfOn.SubGainDb == 3
+                && !hpfOn.SubsonicHpf && !hpfOn.InvertSubPolarity);
+            Check("主声道高通关: 从开启取反回 false",
+                !CrossoverMenu.ToggleMainHpf(hpfOn).MainHpf);
+            CrossoverSettings subOn = CrossoverMenu.ToggleSubsonic(baseCfg);
+            Check("低音 40Hz 保护开: SubsonicHpf=true 且保留其它位; 再点取反回 false",
+                subOn.Enabled && subOn.SubsonicHpf && !subOn.MainHpf && subOn.CutoffHz == 100
+                && subOn.SubGainDb == 3 && !CrossoverMenu.ToggleSubsonic(subOn).SubsonicHpf);
+            CrossoverSettings invOn = CrossoverMenu.ToggleInvert(baseCfg);
+            Check("低音反相开: InvertSubPolarity=true 且保留其它位; 再点取反回 false",
+                invOn.Enabled && invOn.InvertSubPolarity && !invOn.MainHpf && !invOn.SubsonicHpf
+                && invOn.CutoffHz == 100 && invOn.SubGainDb == 3
+                && !CrossoverMenu.ToggleInvert(invOn).InvertSubPolarity);
+
+            // 分频关闭时: 开关显示为关, 点开后应为"分频开 + 该开关开"(不能因存了 hidden=true 反而关掉)
+            CrossoverSettings hpfDis = CrossoverMenu.ToggleMainHpf(off);
+            CrossoverSettings subDis = CrossoverMenu.ToggleSubsonic(off);
+            CrossoverSettings invDis = CrossoverMenu.ToggleInvert(off);
+            Check("分频关闭时点开开关 → 打开分频且该开关为开 (取有效状态取反)",
+                hpfDis.Enabled && hpfDis.MainHpf && subDis.Enabled && subDis.SubsonicHpf
+                && invDis.Enabled && invDis.InvertSubPolarity);
+            Check("开关翻转保留原增益/频点 (关闭态 120Hz +6dB)",
+                hpfDis.CutoffHz == 120 && hpfDis.SubGainDb == 6
+                && subDis.CutoffHz == 120 && invDis.SubGainDb == 6);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

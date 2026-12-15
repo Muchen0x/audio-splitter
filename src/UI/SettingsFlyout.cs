@@ -150,7 +150,7 @@ namespace StereoSplitter
         /// 重排顶层窗口 Z 序, 实测偶发把父浮层抬到子菜单前面 (子菜单左缘被盖住)。
         /// 子菜单直接置为 TOPMOST —— 父浮层无论被谁抬起来都压不到它上面; 配置弹框自己
         /// 也是 TopMost 且后创建, 仍盖在子菜单上。只动 Z 序, 不改位置与可见性。</summary>
-        static void RaiseMenu(ToolStripDropDown menu)
+        internal static void RaiseMenu(ToolStripDropDown menu)
         {
             if (menu == null || menu.IsDisposed || !menu.Visible || !menu.IsHandleCreated) return;
             try { SetWindowPos(menu.Handle, HwndTopmost, 0, 0, 0, 0, RaiseFlags); } catch { }
@@ -492,7 +492,7 @@ namespace StereoSplitter
             if (profileMenu != null) { try { profileMenu.Dispose(); } catch { } profileMenu = null; }
             if (specMenu != null) { try { specMenu.Dispose(); } catch { } specMenu = null; }
 
-            var menu = new CrossoverMenu(crossover.Current(), rowFont, next =>
+            var menu = new CrossoverMenu(() => crossover.Current(), rowFont, next =>
             {
                 if (crossover.Apply != null) crossover.Apply(next);
                 row.Invalidate();
@@ -505,7 +505,7 @@ namespace StereoSplitter
                 AutoClose = true;
                 tips.Active = true;
                 RefreshCrossoverValue();
-                if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
+                if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
                 Point mp = Control.MousePosition;
                 if (Bounds.Contains(mp)) { submenuTogglePendingMs = NowMs(); return; }
                 if (Visible) Close();
@@ -603,7 +603,7 @@ namespace StereoSplitter
             FlyoutChrome.RoundRegion(this);
         }
 
-        static long NowMs()
+        internal static long NowMs()
         {
             return (long)(System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0
                 / System.Diagnostics.Stopwatch.Frequency);
@@ -1099,13 +1099,312 @@ namespace StereoSplitter
     }
 
     /// <summary>
-    /// 「低音分频」子菜单: 与 <see cref="ProfileMenu"/> 同款白底圆角/蓝条/灰垫/圆角提示。
-    /// 前 4 项为互斥分频点 (关闭 / 80 / 100 / 120 Hz LR4)，后 3 项为可独立开关的声学选项
-    /// (主声道高通 HPF / 低音 40Hz 保护 / 低音反相 180°)，全部支持运行中无爆音热切。
+    /// 批250: 「低音分频」面板 —— 改成主菜单同款 <see cref="MenuRow"/> 行的一页开关面板。
+    /// 三个布尔项 (主声道高通 / 40Hz 保护 / 反相) 用胶囊开关行原地翻转、面板不关；
+    /// 分频点与低音增益是「标题 + 当前值 + ›」行，点开右侧二级蓝条单选择单
+    /// (<see cref="CrossoverOptionMenu"/>)，选完只收二级菜单、面板留着继续调。
     /// </summary>
     internal sealed class CrossoverMenu : ToolStripDropDown
     {
+        const int DesignW = 200, RowH = 28;
+        static readonly int DesignH = RowH * 5;
+
+        readonly Func<CrossoverSettings> current;
+        readonly Action<CrossoverSettings> apply;
+        readonly Font rowFont;
+        readonly RoundedToolTip tips = new RoundedToolTip { ShowAlways = true, InitialDelay = 350, ReshowDelay = 120 };
+        readonly Panel content;
+        readonly List<MenuRow> rows = new List<MenuRow>();
+        MenuRow cutoffRow, gainRow;
+        CrossoverOptionMenu optionMenu;
+        /// <summary>二级菜单刚被"点在本面板上"收起的时刻 (NowMs); 400ms 内的行点击视为
+        /// 同一次点击，不重开二级菜单（与 SettingsFlyout.submenuTogglePendingMs 同一套竞态）。</summary>
+        long optionTogglePendingMs;
+
+        /// <summary>承载菜单行的面板（探针用来检查行数/边界/开关状态）。</summary>
+        internal Panel Content { get { return content; } }
+
+        internal CrossoverOptionMenu OptionMenu { get { return optionMenu; } }
+
+        public CrossoverMenu(Func<CrossoverSettings> current, Font font, Action<CrossoverSettings> apply)
+        {
+            this.current = current;
+            this.rowFont = font;
+            this.apply = apply;
+            AutoSize = false;
+            AutoClose = true;
+            DropShadowEnabled = false;
+            BackColor = Color.White;
+            GripStyle = ToolStripGripStyle.Hidden;
+            Padding = Padding.Empty;
+            Renderer = new ComboPopup.PopupRenderer();
+
+            content = new Panel { Size = new Size(DesignW, DesignH), BackColor = Color.White };
+            BuildRows();
+
+            // 与 SettingsFlyout 同一套 DPI 处理: 设计像素摆好 → 整体乘一次缩放系数
+            if (Dpi.Factor != 1f) content.Scale(new SizeF(Dpi.Factor, Dpi.Factor));
+            int m = Dpi.S(4);
+            var host = new ToolStripControlHost(content)
+            {
+                Margin = new Padding(m),
+                Padding = Padding.Empty,
+                AutoSize = false,
+                Size = content.Size
+            };
+            Items.Add(host);
+            Size = new Size(content.Width + m * 2, content.Height + m * 2);
+        }
+
+        CrossoverSettings Cur()
+        {
+            CrossoverSettings s = current != null ? current() : null;
+            return s ?? CrossoverSettings.Default;
+        }
+
+        void BuildRows()
+        {
+            cutoffRow = AddRow(MenuRow.IconKind.Crossover, "分频点",
+                () => FormatCutoffValue(Cur()), null, true,
+                "选择 2.1 系统低音与主声道的 LR4 分频点（关闭 / 80 / 100 / 120 / 150 Hz）；运行中可实时切换。",
+                OpenCutoffMenu);
+            gainRow = AddRow(MenuRow.IconKind.Mixer, "低音增益",
+                () => FormatGainValue(Cur()), null, true,
+                "低音通道数字补偿（0 / +3 / +6 / +9 dB）；+3 dB 为推荐档，抵消立体声上混衰减。",
+                OpenGainMenu);
+            AddRow(MenuRow.IconKind.Hpf, "主声道高通 (HPF)", null,
+                () => { CrossoverSettings s = Cur(); return s.Enabled && s.MainHpf; }, false,
+                "对左/右主声道同步施加同频点 LR4 高通：与低音箱相位与群延迟严格一致，避免分频区重叠发闷。",
+                () => ApplyNext(ToggleMainHpf(Cur())));
+            AddRow(MenuRow.IconKind.Subsonic, "低音 40Hz 保护", null,
+                () => { CrossoverSettings s = Cur(); return s.Enabled && s.SubsonicHpf; }, false,
+                "给低音通道串联 40Hz 高通，切掉普通全频音箱无法还原的超低频，减少浑浊与过载失真。",
+                () => ApplyNext(ToggleSubsonic(Cur())));
+            AddRow(MenuRow.IconKind.Phase, "低音反相 (180°)", null,
+                () => { CrossoverSettings s = Cur(); return s.Enabled && s.InvertSubPolarity; }, false,
+                "将低音通道极性翻转 180°：若分频区低频反而变薄，开启后实时对比，挑低频更饱满的那一档。",
+                () => ApplyNext(ToggleInvert(Cur())));
+        }
+
+        MenuRow AddRow(MenuRow.IconKind icon, string title, Func<string> value, Func<bool> toggle,
+            bool arrow, string tip, Action activate)
+        {
+            var row = new MenuRow(icon, title, value, toggle, arrow)
+            {
+                Bounds = new Rectangle(0, rows.Count * RowH, DesignW, RowH),
+                Font = rowFont
+            };
+            row.Click += (s, e) => { if (row.Enabled && activate != null) activate(); };
+            tips.SetToolTip(row, tip);
+            content.Controls.Add(row);
+            rows.Add(row);
+            return row;
+        }
+
+        void ApplyNext(CrossoverSettings next)
+        {
+            if (next == null) return;
+            if (apply != null) apply(next);
+            RefreshRows();
+        }
+
+        void RefreshRows()
+        {
+            foreach (MenuRow r in rows)
+                if (r != null && !r.IsDisposed) r.Invalidate();
+        }
+
+        void OpenCutoffMenu()
+        {
+            OpenOptionMenu(cutoffRow, BuildCutoffOptions(Cur()));
+        }
+
+        void OpenGainMenu()
+        {
+            OpenOptionMenu(gainRow, BuildGainOptions(Cur()));
+        }
+
+        /// <summary>点单选项行：在面板右缘外弹二级蓝条单选列表（与父浮层弹子菜单同一套锚点/竞态）。</summary>
+        void OpenOptionMenu(MenuRow row, List<CrossoverOptionMenu.Option> options)
+        {
+            if (options == null || options.Count == 0) return;
+
+            if (optionTogglePendingMs > 0 && SettingsFlyout.NowMs() - optionTogglePendingMs < 400)
+            {
+                optionTogglePendingMs = 0;
+                return;
+            }
+            optionTogglePendingMs = 0;
+
+            if (optionMenu != null) { try { optionMenu.Dispose(); } catch { } optionMenu = null; }
+
+            var menu = new CrossoverOptionMenu(options, rowFont, ApplyNext);
+            optionMenu = menu;
+            AutoClose = false;
+            tips.Active = false;   // 二级菜单期间禁掉本面板行的悬停气泡，防抢鼠标
+            menu.Closed += (s, e) =>
+            {
+                AutoClose = true;
+                tips.Active = true;
+                RefreshRows();
+                if (menu.IsPicking || e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) return;
+                Point mp = Control.MousePosition;
+                if (Bounds.Contains(mp)) { optionTogglePendingMs = SettingsFlyout.NowMs(); return; }
+                if (Visible) Close();
+            };
+
+            // 批193/194 同一套: 二级列表锚在面板右缘外 4 设计px，上缘对齐触发它的那一行
+            Point anchor = row != null ? row.PointToScreen(Point.Empty) : PointToScreen(Point.Empty);
+            anchor.X = Right + Dpi.S(4);
+            Rectangle wa = row != null ? Screen.FromControl(row).WorkingArea : Screen.FromControl(this).WorkingArea;
+            if (anchor.X + menu.Width > wa.Right) anchor.X = wa.Right - menu.Width;
+            if (anchor.Y + menu.Height > wa.Bottom) anchor.Y = Math.Max(wa.Top, wa.Bottom - menu.Height);
+            if (anchor.X < wa.Left) anchor.X = wa.Left;
+            if (anchor.Y < wa.Top) anchor.Y = wa.Top;
+            menu.Show(anchor);
+            SettingsFlyout.RaiseMenu(menu);
+        }
+
+        // —— 纯逻辑 (自检/确定性探针直接调用) ——
+
+        /// <summary>分频点行右侧当前值 ("关闭" 或 "100 Hz")。</summary>
+        internal static string FormatCutoffValue(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            return !s.Enabled ? "关闭" : s.CutoffHz + " Hz";
+        }
+
+        /// <summary>低音增益行右侧当前值 ("0 dB" / "+3 dB" …)。</summary>
+        internal static string FormatGainValue(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            return s.SubGainDb > 0 ? "+" + s.SubGainDb + " dB" : s.SubGainDb + " dB";
+        }
+
+        /// <summary>开关行翻转: 以"当前显示的有效状态"取反, 并在分频关闭时点击任一声学开关
+        /// 同时把分频打开（与原平铺菜单里点选项的语义一致）。</summary>
+        internal static CrossoverSettings ToggleMainHpf(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            bool on = s.Enabled && s.MainHpf;
+            return new CrossoverSettings(true, s.CutoffHz, !on, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb);
+        }
+
+        internal static CrossoverSettings ToggleSubsonic(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            bool on = s.Enabled && s.SubsonicHpf;
+            return new CrossoverSettings(true, s.CutoffHz, s.MainHpf, !on, s.InvertSubPolarity, s.SubGainDb);
+        }
+
+        internal static CrossoverSettings ToggleInvert(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            bool on = s.Enabled && s.InvertSubPolarity;
+            return new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, !on, s.SubGainDb);
+        }
+
+        /// <summary>分频点二级列表 (关闭 / 80 / 100 / 120 / 150 Hz)，每项带选中蓝条与对应目标配置。</summary>
+        internal static List<CrossoverOptionMenu.Option> BuildCutoffOptions(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            return new List<CrossoverOptionMenu.Option>
+            {
+                new CrossoverOptionMenu.Option("关闭分频", !s.Enabled,
+                    "不做频段过滤，低音(LFE)声道原样直通（适合自带硬件分频器的有源低音炮且不想做主声道高通时）。",
+                    new CrossoverSettings(false, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
+                new CrossoverOptionMenu.Option("80 Hz (LR4)", s.Enabled && s.CutoffHz == 80,
+                    "标准家庭影院分频点：适合低频下潜较好的主音箱，80Hz 以下交由低音箱负责。",
+                    new CrossoverSettings(true, 80, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
+                new CrossoverOptionMenu.Option("100 Hz (LR4 · 推荐)", s.Enabled && s.CutoffHz == 100,
+                    "桌面全频音箱推荐分频点：低音箱滤除人声中高频，与主声道同相衔接。",
+                    new CrossoverSettings(true, 100, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
+                new CrossoverOptionMenu.Option("120 Hz (LR4)", s.Enabled && s.CutoffHz == 120,
+                    "适合体积较小的桌面卫星箱，将 120Hz 以下低频交由低音箱承担以减轻小箱失真。",
+                    new CrossoverSettings(true, 120, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
+                new CrossoverOptionMenu.Option("150 Hz (LR4 · 小全频低音)", s.Enabled && s.CutoffHz == 150,
+                    "适合低频下潜有限的小尺寸/便携全频音箱当低音，让其工作在更有力度的 80~150Hz 频段。",
+                    new CrossoverSettings(true, 150, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb))
+            };
+        }
+
+        /// <summary>低音增益二级列表 (0 / +3 / +6 / +9 dB)。</summary>
+        internal static List<CrossoverOptionMenu.Option> BuildGainOptions(CrossoverSettings s)
+        {
+            s = s ?? CrossoverSettings.Disabled;
+            return new List<CrossoverOptionMenu.Option>
+            {
+                new CrossoverOptionMenu.Option("低音增益 0 dB", s.Enabled && s.SubGainDb == 0,
+                    "不叠加低音数字补偿：适合低音箱本身灵敏度较高或自带独立低音功放旋钮时。",
+                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 0)),
+                new CrossoverOptionMenu.Option("低音增益 +3 dB (推荐)", s.Enabled && s.SubGainDb == 3,
+                    "抵消立体声上混 0.35L+0.35R 的 -3.1dB 历史衰减，让开启分频后的低音端回到满幅基准。",
+                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 3)),
+                new CrossoverOptionMenu.Option("低音增益 +6 dB", s.Enabled && s.SubGainDb == 6,
+                    "补足单只低音箱接管双声道低频时的量感缺口，适合普通全频音箱当低音端。",
+                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 6)),
+                new CrossoverOptionMenu.Option("低音增益 +9 dB", s.Enabled && s.SubGainDb == 9,
+                    "强低音补偿：适合低频效率偏低的小尺寸音箱（若触发限幅告警请回调一档或略降主音量）。",
+                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 9))
+            };
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FlyoutChrome.Apply(this); }
+        protected override void OnOpened(EventArgs e) { base.OnOpened(e); FlyoutChrome.Apply(this); }
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FlyoutChrome.RoundRegion(this); }
+
+        /// <summary>屏幕点是否落在本面板、二级列表或它的条目说明气泡内 (「点外部」统一判定用)。</summary>
+        internal bool ContainsScreenPoint(Point p)
+        {
+            return !IsDisposed && Visible &&
+                (Bounds.Contains(p) ||
+                 (optionMenu != null && !optionMenu.IsDisposed && optionMenu.ContainsScreenPoint(p)));
+        }
+
+        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+        {
+            if (optionMenu != null && !optionMenu.IsDisposed)
+            {
+                try { optionMenu.Close(); } catch { }
+            }
+            AutoClose = true;
+            base.OnClosed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (optionMenu != null) { try { optionMenu.Dispose(); } catch { } optionMenu = null; }
+                try { tips.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// 分频面板的单选二级列表: 白底圆角 + 左侧蓝条标记当前项 (用户截图样式)，
+    /// 悬停右侧圆角说明气泡；点选后只收本列表，面板由 <see cref="CrossoverMenu"/> 留着。
+    /// </summary>
+    internal sealed class CrossoverOptionMenu : ToolStripDropDown
+    {
         const int ItemHDesign = 23, PadXDesign = 8, PadYDesign = 2;
+
+        internal sealed class Option
+        {
+            internal readonly string Text;
+            internal readonly bool IsCurrent;
+            internal readonly string Description;
+            internal readonly CrossoverSettings Target;
+
+            internal Option(string text, bool isCurrent, string desc, CrossoverSettings target)
+            {
+                Text = text ?? "";
+                IsCurrent = isCurrent;
+                Description = desc ?? "";
+                Target = target;
+            }
+        }
 
         readonly RoundedTipForm itemTip = new RoundedTipForm();
         internal bool IsPicking { get; private set; }
@@ -1125,9 +1424,9 @@ namespace StereoSplitter
             }
         }
 
-        public CrossoverMenu(CrossoverSettings cur, Font font, Action<CrossoverSettings> apply)
+        public CrossoverOptionMenu(IList<Option> options, Font font, Action<CrossoverSettings> apply)
         {
-            CrossoverSettings s = cur ?? CrossoverSettings.Default;
+            if (options == null) options = new List<Option>();
             AutoSize = false;
             AutoClose = true;
             DropShadowEnabled = false;
@@ -1136,75 +1435,24 @@ namespace StereoSplitter
             Padding = Padding.Empty;
             Renderer = new XoMenuRenderer();
 
-            var defs = new[]
-            {
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "关闭分频", !s.Enabled,
-                    "不做频段过滤，低音(LFE)声道原样直通（适合自带硬件分频器的有源低音炮且不想做主声道高通时）。",
-                    new CrossoverSettings(false, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "80 Hz (LR4)", s.Enabled && s.CutoffHz == 80,
-                    "标准家庭影院分频点：适合低频下潜较好的主音箱，80Hz 以下交由低音箱负责。",
-                    new CrossoverSettings(true, 80, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "100 Hz (LR4 · 推荐)", s.Enabled && s.CutoffHz == 100,
-                    "桌面全频音箱推荐分频点：低音箱滤除人声中高频，与主声道同相衔接。",
-                    new CrossoverSettings(true, 100, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "120 Hz (LR4)", s.Enabled && s.CutoffHz == 120,
-                    "适合体积较小的桌面卫星箱，将 120Hz 以下低频交由低音箱承担以减轻小箱失真。",
-                    new CrossoverSettings(true, 120, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "150 Hz (LR4 · 小全频低音)", s.Enabled && s.CutoffHz == 150,
-                    "适合低频下潜有限的小尺寸/便携全频音箱当低音，让其工作在更有力度的 80~150Hz 频段。",
-                    new CrossoverSettings(true, 150, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音增益 0 dB", s.Enabled && s.SubGainDb == 0,
-                    "不叠加低音数字补偿：适合低音箱本身灵敏度较高或自带独立低音功放旋钮时。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 0)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音增益 +3 dB (推荐)", s.Enabled && s.SubGainDb == 3,
-                    "抵消立体声上混 0.35L+0.35R 的 -3.1dB 历史衰减，让开启分频后的低音端回到满幅基准。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 3)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音增益 +6 dB", s.Enabled && s.SubGainDb == 6,
-                    "补足单只低音箱接管双声道低频时的量感缺口，适合普通全频音箱当低音端。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 6)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音增益 +9 dB", s.Enabled && s.SubGainDb == 9,
-                    "强低音补偿：适合低频效率偏低的小尺寸音箱（若触发限幅告警请回调一档或略降主音量）。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 9)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "主声道高通 (HPF)", s.Enabled && s.MainHpf,
-                    "对左/右主声道同步施加同频点 LR4 高通：与低音箱相位与群延迟严格一致，避免分频区重叠发闷。",
-                    new CrossoverSettings(true, s.CutoffHz, !s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音 40Hz 保护", s.Enabled && s.SubsonicHpf,
-                    "给低音通道串联 40Hz 高通，切掉普通全频音箱无法还原的超低频，减少浑浊与过载失真。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, !s.SubsonicHpf, s.InvertSubPolarity, s.SubGainDb)),
-                new Tuple<string, bool, string, CrossoverSettings>(
-                    "低音反相 (180°)", s.Enabled && s.InvertSubPolarity,
-                    "将低音通道极性翻转 180°：若分频区低频反而变薄，开启后实时对比，挑低频更饱满的那一档。",
-                    new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, !s.InvertSubPolarity, s.SubGainDb))
-            };
-
             int wMax = 0;
-            for (int i = 0; i < defs.Length; i++)
+            for (int i = 0; i < options.Count; i++)
             {
-                int tw = TextRenderer.MeasureText(defs[i].Item1, font, Size.Empty,
+                int tw = TextRenderer.MeasureText(options[i].Text, font, Size.Empty,
                     TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
                 wMax = Math.Max(wMax, tw + Dpi.S(PadXDesign) * 2);
             }
+            if (wMax <= 0) wMax = Dpi.S(120);
 
-            for (int i = 0; i < defs.Length; i++)
+            for (int i = 0; i < options.Count; i++)
             {
-                var d = defs[i];
-                var it = new XoItem(d.Item1, d.Item2, d.Item3, font)
+                Option o = options[i];
+                var it = new XoItem(o.Text, o.IsCurrent, o.Description, font)
                 {
                     AutoSize = false,
                     Size = new Size(wMax, Dpi.S(ItemHDesign))
                 };
-                CrossoverSettings target = d.Item4;
+                CrossoverSettings target = o.Target;
                 it.Click += (sender, ev) =>
                 {
                     IsPicking = true;
@@ -1271,6 +1519,7 @@ namespace StereoSplitter
         protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); FlyoutChrome.Apply(this); }
         protected override void OnOpened(EventArgs e) { base.OnOpened(e); FlyoutChrome.Apply(this); }
         protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FlyoutChrome.RoundRegion(this); }
+
         internal bool ContainsScreenPoint(Point p)
         {
             return !IsDisposed && Visible &&
@@ -1298,7 +1547,7 @@ namespace StereoSplitter
     /// </summary>
     internal sealed class MenuRow : Control
     {
-        internal enum IconKind { Mixer, Clock, MicSlash, Tray, Stopwatch, Config, Crossover }
+        internal enum IconKind { Mixer, Clock, MicSlash, Tray, Stopwatch, Config, Crossover, Hpf, Subsonic, Phase }
 
         // 批136: 与 SettingsFlyout.RowH 同步 28 —— 面板仍整体乘 Dpi 系数, k 仍是缩放系数,
         // 图标/开关的物理尺寸不变, 只是行距与外框收紧。
@@ -1502,6 +1751,43 @@ namespace StereoSplitter
                             new PointF(cx - 2.2f * k, cy + 4.0f * k),
                             new PointF(cx + 1.6f * k, cy - 3.6f * k),
                             new PointF(cx + 6.2f * k, cy - 3.6f * k)
+                        });
+                        break;
+
+                    case IconKind.Hpf:              // 高通曲线: 低频压低, 高频平坦
+                        g.DrawLines(p, new[]
+                        {
+                            new PointF(cx - 6.2f * k, cy + 4.0f * k),
+                            new PointF(cx - 1.8f * k, cy + 4.0f * k),
+                            new PointF(cx + 2.0f * k, cy - 3.6f * k),
+                            new PointF(cx + 6.2f * k, cy - 3.6f * k)
+                        });
+                        break;
+
+                    case IconKind.Subsonic:         // 超低频波形: 40Hz 保护
+                        g.DrawLines(p, new[]
+                        {
+                            new PointF(cx - 6.2f * k, cy),
+                            new PointF(cx - 3.4f * k, cy - 3.8f * k),
+                            new PointF(cx, cy),
+                            new PointF(cx + 3.4f * k, cy + 3.8f * k),
+                            new PointF(cx + 6.2f * k, cy)
+                        });
+                        break;
+
+                    case IconKind.Phase:            // 双向箭头: 180° 反相
+                        g.DrawLine(p, cx - 6.2f * k, cy, cx + 6.2f * k, cy);
+                        g.DrawLines(p, new[]
+                        {
+                            new PointF(cx - 3.0f * k, cy - 3.0f * k),
+                            new PointF(cx - 6.2f * k, cy),
+                            new PointF(cx - 3.0f * k, cy + 3.0f * k)
+                        });
+                        g.DrawLines(p, new[]
+                        {
+                            new PointF(cx + 3.0f * k, cy - 3.0f * k),
+                            new PointF(cx + 6.2f * k, cy),
+                            new PointF(cx + 3.0f * k, cy + 3.0f * k)
                         });
                         break;
                 }
