@@ -82,11 +82,12 @@ namespace StereoSplitter
                     {
                         ChannelKey = empty ? "" : s.ChannelKey,
                         DeviceId = dev,
-                        DelayMs = Math.Max(0, c.DelayMs),
+                        DelayTenthMs = c.DelayTenthMs,
                         PhysIndex = 0,
                         // F-05: 空声道也要一条"静音占位 lane"撑住 sink 与物理声道数。
                         // ChannelKey="" → Build 不产生绑定 → Compile 全零矩阵, 但该路仍存在。
                         Volume = empty ? 0 : 100,
+                        FineTrimDb = c.FineTrimDb,
                         Mute = empty
                     };
                     if (!ep && !empty) { lane.Volume = Math.Max(0, Math.Min(100, c.Volume)); lane.Mute = c.Mute; }
@@ -109,8 +110,9 @@ namespace StereoSplitter
                     {
                         ChannelKey = empty ? "" : s.ChannelKey,
                         DeviceId = dev,
-                        DelayMs = Math.Max(0, c.DelayMs),
+                        DelayTenthMs = c.DelayTenthMs,
                         Volume = vol,
+                        FineTrimDb = c.FineTrimDb,
                         Mute = empty ? true : (!ep && c.Mute),
                         PhysIndex = p
                     });
@@ -198,7 +200,7 @@ namespace StereoSplitter
                         : (int)Math.Round(ClampVol(host.Slots[i].Volume) * hostEff / 100.0);
             }
 
-            if (src.DelayMs < host.DelayMs) host.DelayMs = src.DelayMs;   // 设备级延迟取最小
+            if (src.DelayTenthMs < host.DelayTenthMs) host.DelayTenthMs = src.DelayTenthMs;   // 设备级延迟取最小
 
             if (src.Multi)
             {
@@ -271,11 +273,25 @@ namespace StereoSplitter
 
             if (lanes == null || lanes.Count == 0) return model;
 
-            // 共享 ratio 的时机: 所有设备送的都是**同一对相关声** (立体声/单声道规格, 哪怕接了 3 台)
-            // → 必须同组, 否则各自算 ratio 会让插值方向不一致、长期平均增益有差 → 偏音。
-            // 多声道规格 (2.1/四声道/5.1) 每台设备各持**不同**声道 → 必须独立组, 否则个体水位发散
-            // 会让设备间对齐随时间漂移 (docs/多路内核移植.md「时钟组」)。
-            bool shareClock = specIndex <= 1;
+            // 时钟组 (批242 精细化):
+            //  - 立体声/单声道 (specIndex <= 1): 所有设备共享时钟组 (g0/g1...)
+            //  - 2.1 规格 (specIndex == 2): 承载 FL/FR 主声道的设备共享 g0 (保住 L/R 呈现门、同步削峰与声像稳定);
+            //    纯 LFE 低音设备独立成组 (空 ID), 防止蓝牙低音箱偶发欠载连累 L/R 压低 6dB 或阻塞呈现门。
+            //  - 四声道/5.1 (specIndex >= 3): 每台设备独立组。
+            bool shareAll = specIndex <= 1;
+            bool shareMain21 = specIndex == 2;
+            HashSet<string> mainDevs21 = null;
+            if (shareMain21)
+            {
+                mainDevs21 = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < lanes.Count; i++)
+                {
+                    string k = lanes[i].ChannelKey;
+                    string d = lanes[i].DeviceId ?? "";
+                    if (d.Length > 0 && (k == "FL" || k == "FR")) mainDevs21.Add(d);
+                }
+            }
+            int mainGroupIdx = 0;
 
             var sinkOfDevice = new Dictionary<string, SinkSpec>(StringComparer.Ordinal);
             var usedPhys = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
@@ -288,10 +304,10 @@ namespace StereoSplitter
                 if (sinkOfDevice.TryGetValue(dev, out sink))
                 {
                     // 设备级延迟: 取最小（少补总比多补好：多补会把这一路推后于其它设备）
-                    if (lane.DelayMs != sink.DelayMs)
+                    if (lane.DelayTenthMs != sink.DelayTenthMs)
                     {
                         delayConflict = true;
-                        if (lane.DelayMs < sink.DelayMs) sink.DelayMs = lane.DelayMs;
+                        if (lane.DelayTenthMs < sink.DelayTenthMs) sink.DelayTenthMs = lane.DelayTenthMs;
                     }
                 }
                 else
@@ -310,9 +326,16 @@ namespace StereoSplitter
                     // 同名标签会让日志分不清是哪一路 → 显式补序号
                     foreach (var s in sinkOfDevice.Values)
                         if (s.Label == label) label = label + (sinkOfDevice.Count + 1);
-                    sink = new SinkSpec(key, label, dev, 0, Math.Max(0, lane.DelayMs));
-                    sink.Volume = 1f;                 // 音量进绑定增益 / 端点，不走这一层
-                    sink.ClockGroupId = shareClock ? ClockGroupIdFor(sinkOfDevice.Count) : "";
+                    sink = new SinkSpec(key, label, dev, 0, 0);
+                    sink.DelayTenthMs = lane.DelayTenthMs;
+                    // 批246 (P1-3): 端点粗步进残差衰减 (FineTrimDb ∈ [-6, 0]) 走 SinkSpec.Volume，
+                    // 默认 0dB 时恒为 1f（与旧行为逐位一致）；仅负向衰减、绝不数字提升。
+                    double trimDb = Infrastructure.LaneSettingsCodec.ClampFineTrimDb(lane.FineTrimDb);
+                    sink.Volume = trimDb < -0.001 ? (float)Math.Pow(10.0, trimDb / 20.0) : 1f;
+                    if (shareAll) sink.ClockGroupId = ClockGroupIdFor(sinkOfDevice.Count);
+                    else if (shareMain21 && mainDevs21 != null && mainDevs21.Contains(dev))
+                        sink.ClockGroupId = ClockGroupIdFor(mainGroupIdx++);
+                    else sink.ClockGroupId = "";
                     sink.CachedName = deviceNameOf == null ? "" : (deviceNameOf(dev) ?? "");
                     sinkOfDevice[dev] = sink;
                     usedPhys[dev] = new HashSet<int>();

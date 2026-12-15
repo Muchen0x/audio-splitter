@@ -261,12 +261,13 @@ namespace StereoSplitter
                 ItemGrayedFilter = idx => shapeLocked && idx >= MultiItemIndex
             };
             // NoWheelNumeric: 光标停在上面滚轮不会改延迟 (误滚一下就把声场拖偏, 很难发现),
-            // 但滚轮会转给外层列表照常滚动; 上下按钮 / ↑↓ 每次 ±10ms
+            // 但滚轮会转给外层列表照常滚动; 上下按钮 / ↑↓ 每次 ±10ms，支持键入/校准写入 0.1ms 精度
             nudDelay = new NoWheelNumeric
             {
                 Width = 52,
                 Minimum = 0,
                 Maximum = 2000,
+                DecimalPlaces = 1,
                 Increment = 10
             };
             // 圆角外壳把「延迟」字样 + 数字框 + 上下箭头 + 「ms」单位包成同一个圆角矩形 (用户指定);
@@ -737,7 +738,8 @@ namespace StereoSplitter
             syncing = true;
             try
             {
-                nudDelay.Value = Math.Max(nudDelay.Minimum, Math.Min(nudDelay.Maximum, Model.DelayMs));
+                decimal dv = (decimal)Model.DelayMsExact;
+                nudDelay.Value = Math.Max(nudDelay.Minimum, Math.Min(nudDelay.Maximum, dv));
                 volTrack.Value = Math.Max(volTrack.Minimum, Math.Min(volTrack.Maximum, Model.Volume));
                 lblVol.Text = Model.Volume + "%";
                 btnMute.Muted = Model.Mute;
@@ -845,7 +847,7 @@ namespace StereoSplitter
             string key = SelectedChannelKey(channels);
             Model.Multi = key == LaneRouting.MultiKey;
 
-            Model.DelayMs = (int)nudDelay.Value;
+            Model.DelayMsExact = (double)nudDelay.Value;
             Model.Volume = volTrack.Value;
             Model.Mute = btnMute.Muted;
 

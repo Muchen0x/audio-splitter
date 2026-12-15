@@ -241,6 +241,7 @@ namespace StereoSplitter
                 delegate (string id) { return catalog == null ? "" : catalog.NameOf(id); },
                 delegate (string id) { return catalog == null ? -1 : catalog.IndexOf(id); },
                 out conflict);
+            model.Crossover = crossover ?? CrossoverSettings.Default;
             if (conflict && logDelayConflict)
                 Log("[提示] 同一设备上的多路延迟不一致，已按最小值生效（内核每台设备只有一条延迟线）");
             return model;
@@ -279,7 +280,7 @@ namespace StereoSplitter
                 var s = model.SinkSpecs[i];
                 if (!s.Enabled) continue;
                 Log("[配置] " + s.Label + " → " + FindNameById(s.DeviceId) + " (" + s.OutChannels +
-                    "ch, 延迟 " + s.DelayMs + "ms)");
+                    "ch, 延迟 " + DelayUnits.Format(s.DelayTenthMs) + "ms)");
             }
             return !hasError;
         }
@@ -458,10 +459,10 @@ namespace StereoSplitter
             if (sa.Count != sb.Count) return;
             for (int i = 0; i < sa.Count; i++)            // 先整体校验键序, 避免改了一半才发现对不上
                 if (!string.Equals(sa[i].Key, sb[i].Key, StringComparison.Ordinal)) return;
-            for (int i = 0; i < sa.Count; i++) sa[i].DelayMs = sb[i].DelayMs;
+            for (int i = 0; i < sa.Count; i++) sa[i].DelayTenthMs = sb[i].DelayTenthMs;
         }
 
-        /// <summary>日志用的延迟摘要, 如 "左=0ms / 右=180ms"。</summary>
+        /// <summary>日志用的延迟摘要, 如 "左=0ms / 右=180.5ms"。</summary>
         static string DescribeDelays(RoutingModel m)
         {
             var sinks = m.EnabledSinks();
@@ -469,7 +470,7 @@ namespace StereoSplitter
             for (int i = 0; i < sinks.Count; i++)
             {
                 if (i > 0) sb.Append(" / ");
-                sb.Append(sinks[i].Label).Append('=').Append(sinks[i].DelayMs).Append("ms");
+                sb.Append(sinks[i].Label).Append('=').Append(DelayUnits.Format(sinks[i].DelayTenthMs)).Append("ms");
             }
             return sb.ToString();
         }
@@ -486,7 +487,7 @@ namespace StereoSplitter
                 if (!string.Equals(sa[i].Key, sb[i].Key, StringComparison.Ordinal)) return false;
                 if (!string.Equals(sa[i].DeviceId, sb[i].DeviceId, StringComparison.Ordinal)) return false;
                 if (sa[i].OutChannels != sb[i].OutChannels) return false;
-                if (sa[i].DelayMs != sb[i].DelayMs) diff = true;
+                if (sa[i].DelayTenthMs != sb[i].DelayTenthMs) diff = true;
             }
             return diff;
         }
@@ -501,7 +502,7 @@ namespace StereoSplitter
             {
                 if (sa[i].DeviceId != sb[i].DeviceId) return false;
                 if (sa[i].OutChannels != sb[i].OutChannels) return false;
-                if (sa[i].DelayMs != sb[i].DelayMs) return false;
+                if (sa[i].DelayTenthMs != sb[i].DelayTenthMs) return false;
             }
             return true;
         }

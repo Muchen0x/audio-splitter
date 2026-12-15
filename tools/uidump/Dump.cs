@@ -325,7 +325,7 @@ namespace StereoSplitter
                     delaySrc203.Contains("if (fault != null) RaiseFault(fault);") &&
                     delaySrc203.Contains("public const int FaultThreshold = 3;"));
                 check203("SinkRuntime 只上报当前代管线的故障",
-                    sinkSrc203.Contains("new DelayLine(BytesOf(captureFormat, DelayMs), Consume, OnLineFaulted, LogLineError)") &&
+                    sinkSrc203.Contains("new DelayLine(BytesOfTenthMs(captureFormat, DelayTenthMs), Consume, OnLineFaulted, LogLineError)") &&
                     sinkSrc203.Contains("public event Action<SinkRuntime, Exception> LineFaulted;") &&
                     sinkSrc203.Contains("if (!ReferenceEquals(line, Line)) return;") &&
                     sinkSrc203.Contains("if (closed || paused) return;"));
@@ -3074,6 +3074,771 @@ namespace StereoSplitter
                 Environment.Exit(all230 ? 0 : 1);
             }
 
+            // 批248: 2.1 低音测试信号滤波后重归一化 (+8dB SNR) + 单路 SNR 不足部分降级
+            if (args.Length >= 1 && args[0] == "bandnorm248")
+            {
+                bool all248 = true;
+                Action<string, bool> chk248 = (name, ok) =>
+                {
+                    all248 &= ok;
+                    Console.Out.WriteLine("BANDNORM248 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                var xo248 = new CrossoverSettings(true, 150, true, true, false, 9);
+                double subRef248, mainRef248;
+                float[] subSig248 = BandLoudnessProbe.BuildBandTestSignal(48000, 1.0, ChannelFilterRole.SubLpf, xo248, out subRef248);
+                float[] mainSig248 = BandLoudnessProbe.BuildBandTestSignal(48000, 1.0, ChannelFilterRole.MainHpf, xo248, out mainRef248);
+                int lo248 = subSig248.Length / 5, hi248 = subSig248.Length - lo248;
+                double sq248 = 0.0;
+                float pk248 = 0f;
+                for (int i248 = 0; i248 < subSig248.Length; i248++)
+                {
+                    float a248 = Math.Abs(subSig248[i248]);
+                    if (a248 > pk248) pk248 = a248;
+                    if (i248 >= lo248 && i248 < hi248) sq248 += (double)subSig248[i248] * subSig248[i248];
+                }
+                double rms248 = Math.Sqrt(sq248 / (hi248 - lo248));
+                chk248("SubLpf 40~150Hz 滤波后重归一化 RMS>=0.22 且峰压<=0.905",
+                    rms248 >= 0.22 && pk248 <= 0.905f);
+
+                var ns248 = new float[12000];
+                for (int i248 = 0; i248 < ns248.Length; i248++) ns248[i248] = (i248 % 2 == 0 ? 1e-4f : -1e-4f);
+                var subRec248 = new float[subSig248.Length];
+                var mainRec248 = new float[mainSig248.Length];
+                for (int i248 = 0; i248 < subSig248.Length; i248++) { subRec248[i248] = subSig248[i248] * 0.5f; mainRec248[i248] = mainSig248[i248] * 0.5f; }
+                BandLoudnessResult rs248 = BandLoudnessProbe.AnalyzeBandRecording(ns248, subRec248, 48000, ChannelFilterRole.SubLpf, xo248, subRef248);
+                BandLoudnessResult rm248 = BandLoudnessProbe.AnalyzeBandRecording(ns248, mainRec248, 48000, ChannelFilterRole.MainHpf, xo248, mainRef248);
+                chk248("重归一化后主/低音双滤波读数 0.00dB 零偏置 (<0.25dB)",
+                    rs248.Ok && rm248.Ok && Math.Abs(rm248.LevelDb - rs248.LevelDb) < 0.25);
+
+                var lanes248 = new List<CalibLane>
+                {
+                    new CalibLane { DeviceId = "fl", MeasuredMs = 20, MeasuredDb = -15, Confidence = 0.95, SpreadMs = 0.5, SpreadDb = 0.3, CurrentVolumePercent = 50, FilterRole = ChannelFilterRole.MainHpf, BandLevelDb = -18.0 },
+                    new CalibLane { DeviceId = "fr", MeasuredMs = 20, MeasuredDb = -15, Confidence = 0.95, SpreadMs = 0.5, SpreadDb = 0.3, CurrentVolumePercent = 50, FilterRole = ChannelFilterRole.MainHpf, BandLevelDb = -17.0 },
+                    new CalibLane { DeviceId = "sub", MeasuredMs = 40, MeasuredDb = -20, Confidence = 0.95, SpreadMs = 0.5, SpreadDb = 0.3, CurrentVolumePercent = 100, FilterRole = ChannelFilterRole.SubLpf, BandLevelDb = double.NaN }
+                };
+                chk248("低音单路 SNR 不足时保留 L/R 分频响度平衡",
+                    LatencyCalibrationForm.ShouldUseBandLoudness(lanes248));
+
+                string repo248 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string bp248 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo248, "src", "Audio", "BandLoudnessProbe.cs"));
+                string cf248 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo248, "src", "UI", "LatencyCalibrationForm.cs"));
+                string ci248 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo248, ".github", "workflows", "build.yml"));
+                chk248("源码接线: BandPlayRmsTarget 与部分路跳过逻辑及 CI 登记齐备",
+                    bp248.Contains("BandPlay" + "RmsTarget")
+                    && cf248.Contains("分频段响度未通过")
+                    && ci248.Contains("bandnorm" + "248"));
+
+                Console.Out.WriteLine("BANDNORM248 TOTAL verdict=" + (all248 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all248 ? 0 : 1);
+            }
+
+            // 批249: 音量/增益条在鼠标不在滑块上时按住拖动也能相对移动 (所有条共用 VolumeSlider)
+            if (args.Length >= 1 && args[0] == "sliderdrag249")
+            {
+                bool all249 = true;
+                Action<string, bool> chk249 = (name, ok) =>
+                {
+                    all249 &= ok;
+                    Console.Out.WriteLine("SLIDERDRAG249 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) 相对换算: 以按下时的值为基准按位移等比例移动, 不按光标绝对位置跳值
+                chk249("主音量右拖 +10px → 50→60 / 左拖 -10px → 50→40",
+                    VolumeSlider.RelativeDragTarget(50, 10, 100, 0, 100) == 60 &&
+                    VolumeSlider.RelativeDragTarget(50, -10, 100, 0, 100) == 40);
+                chk249("位移 0 保持按下时的值 (不跳值)",
+                    VolumeSlider.RelativeDragTarget(37, 0, 200, 0, 100) == 37 &&
+                    VolumeSlider.RelativeDragTarget(12, 0, 300, 0, 300) == 12);
+                chk249("增益 0..300: +30px → 100→130, 超界夹到 0/300",
+                    VolumeSlider.RelativeDragTarget(100, 30, 300, 0, 300) == 130 &&
+                    VolumeSlider.RelativeDragTarget(100, -9999, 300, 0, 300) == 0 &&
+                    VolumeSlider.RelativeDragTarget(100, 9999, 300, 0, 300) == 300);
+                chk249("跨度 <= 0 不除零, 保持原值",
+                    VolumeSlider.RelativeDragTarget(50, 10, 0, 0, 100) == 50 &&
+                    VolumeSlider.RelativeDragTarget(50, 10, -3, 0, 100) == 50);
+
+                // 2) 源码接线: 非滑块按下进入相对拖动; 滑块上仍绝对跟手; 单击步进放在 base.OnMouseUp 之前
+                string repo249 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string vs249 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo249, "src", "UI", "VolumeSlider.cs"));
+                string ci249 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo249, ".github", "workflows", "build.yml"));
+                chk249("非滑块处按下记录基准 X/值并进入相对拖动",
+                    vs249.Contains("dragStartX = e.X;") &&
+                    vs249.Contains("dragStartValue = value;") &&
+                    vs249.Contains("bool relativeDrag;"));
+                chk249("相对拖动按位移换算, 滑块上仍按光标绝对跟手",
+                    vs249.Contains("Math.Abs(dx) < RelativeDragSlop") &&
+                    vs249.Contains("RelativeDragTarget(dragStartValue, dx, TrackRight - TrackLeft") &&
+                    vs249.Contains("else if (relativeDrag)") &&
+                    vs249.Contains("SetValue(XToValue(e.X), true);"));
+                chk249("轨道点击步进改为未拖动松开时触发 (按下不再立刻跳格)",
+                    !vs249.Contains("int step = e.X > cx ? largeChange : -largeChange;") &&
+                    vs249.Contains("bool clickStep = relativeDrag && !dragMoved && Enabled;") &&
+                    vs249.Contains("int step = dragStartX > cx ? largeChange : -largeChange;"));
+                int stepIdx249 = vs249.IndexOf("if (clickStep)", StringComparison.Ordinal);
+                int baseUpIdx249 = vs249.IndexOf("base.OnMouseUp(e);", StringComparison.Ordinal);
+                chk249("单击步进在 base.OnMouseUp 之前完成 (卡片 MouseUp 写回模型能读到新值)",
+                    stepIdx249 > 0 && baseUpIdx249 > stepIdx249);
+
+                string[] uiCs249 = System.IO.Directory.GetFiles(System.IO.Path.Combine(repo249, "src", "UI"), "*.cs");
+                bool noTrackbar249 = true;
+                int sliderNew249 = 0;
+                foreach (string f249 in uiCs249)
+                {
+                    string t249 = System.IO.File.ReadAllText(f249);
+                    if (t249.Contains("new TrackBar")) noTrackbar249 = false;
+                    int pos249 = 0;
+                    while ((pos249 = t249.IndexOf("new VolumeSlider", pos249, StringComparison.Ordinal)) >= 0)
+                    {
+                        sliderNew249++;
+                        pos249++;
+                    }
+                }
+                chk249("全部音量/增益条均为 VolumeSlider (主音量+总增益+卡片+声道行, 无原生 TrackBar)",
+                    noTrackbar249 && sliderNew249 >= 4);
+                chk249("CI 已登记本探针", ci249.Contains("sliderdrag" + "249"));
+
+                Console.Out.WriteLine("SLIDERDRAG249 TOTAL verdict=" + (all249 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all249 ? 0 : 1);
+            }
+
+            // 批249 窗口探针: 滑条交互状态机 (非滑块拖动/单击/拖出边界/滑块跟手)
+            // 沙箱/远程会话会拦截真实输入注入 (mouse_event 无 WM_MOUSE* 到达), 这里用反射调用
+            // protected OnMouse* 并显式传 MouseButtons.Left 验证逻辑。不用 SendMessage 合成
+            // 鼠标消息: WinForms 的 MouseMove e.Button 读系统按键状态, SendMessage 按住时
+            // e.Button=None 会被误判成松手。
+            if (args.Length >= 1 && args[0] == "sliderwin249")
+            {
+                bool allW249 = true;
+                Action<string, bool> chkW249 = (name, ok) =>
+                {
+                    allW249 &= ok;
+                    Console.Out.WriteLine("SLIDERWIN249 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+                using (var form = new Form())
+                {
+                    form.AutoScaleMode = AutoScaleMode.None;
+                    form.StartPosition = FormStartPosition.Manual;
+                    form.Location = new Point(60, 60);
+                    form.ClientSize = new Size(360, 150);
+                    form.ShowInTaskbar = false;
+                    var s249 = new VolumeSlider
+                    {
+                        Location = new Point(20, 30),
+                        Width = 300,
+                        Height = 20,
+                        Minimum = 0,
+                        Maximum = 100,
+                        Value = 50,
+                        SmallChange = 5,
+                        LargeChange = 5
+                    };
+                    int upVal249 = -1;
+                    s249.MouseUp += (o, e) => upVal249 = s249.Value;
+                    form.Controls.Add(s249);
+                    form.Show();
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); System.Threading.Thread.Sleep(15); }
+
+                    MethodInfo onDown249 = typeof(VolumeSlider).GetMethod("OnMouseDown", BindingFlags.Instance | BindingFlags.NonPublic);
+                    MethodInfo onMove249 = typeof(VolumeSlider).GetMethod("OnMouseMove", BindingFlags.Instance | BindingFlags.NonPublic);
+                    MethodInfo onUp249 = typeof(VolumeSlider).GetMethod("OnMouseUp", BindingFlags.Instance | BindingFlags.NonPublic);
+                    bool held249 = false;
+                    int curX249 = 0;
+                    Action<VolumeSlider, int> moveW249 = (s, x) =>
+                    {
+                        curX249 = x;
+                        onMove249.Invoke(s, new object[] {
+                            new MouseEventArgs(held249 ? MouseButtons.Left : MouseButtons.None, 1, x, 10, 0) });
+                        Application.DoEvents();
+                    };
+                    Action downW249 = () =>
+                    {
+                        held249 = true;
+                        onDown249.Invoke(s249, new object[] {
+                            new MouseEventArgs(MouseButtons.Left, 1, curX249, 10, 0) });
+                        Application.DoEvents();
+                    };
+                    Action upW249 = () =>
+                    {
+                        int x = curX249;
+                        held249 = false;
+                        onUp249.Invoke(s249, new object[] {
+                            new MouseEventArgs(MouseButtons.Left, 1, x, 10, 0) });
+                        Application.DoEvents();
+                    };
+
+                    // 1) 非滑块处 (x=40, thumb 在 150) 按住拖动: 不跳值, 按位移相对移动
+                    s249.Value = 50; upVal249 = -1;
+                    moveW249(s249, 40);
+                    downW249();
+                    bool hold249 = s249.Value == 50;
+                    moveW249(s249, 60);       // dx=+20 → 50 + 20*100/285 = 57.02 → 57
+                    int v60_249 = s249.Value;
+                    moveW249(s249, 70);       // dx=+30 → 50 + 30*100/285 = 60.53 → 61
+                    int v70_249 = s249.Value;
+                    upW249();
+                    chkW249("非滑块处按住拖动相对移动 (按下不跳值 +20px→57 +30px→61, 松开不步进)",
+                        hold249 && v60_249 == 57 && v70_249 == 61 && s249.Value == 61 && upVal249 == 61);
+
+                    // 2) 非滑块处单击不拖动: 仍按 LargeChange 走一格; MouseUp 订阅方看到步进后的值
+                    s249.Value = 50; upVal249 = -1;
+                    moveW249(s249, 40);
+                    downW249();
+                    upW249();
+                    chkW249("非滑块处单击仍步进一格 (50→45) 且 MouseUp 订阅看到新值",
+                        s249.Value == 45 && upVal249 == 45);
+
+                    // 3) 2px 抖动 (< 3px 容差) 算单击, 不触发相对拖动
+                    s249.Value = 50; upVal249 = -1;
+                    moveW249(s249, 40);
+                    downW249();
+                    moveW249(s249, 42);
+                    bool jitterHold249 = s249.Value == 50;
+                    upW249();
+                    chkW249("按下后 2px 抖动不触发拖动, 松开仍算单击 (50→45)",
+                        jitterHold249 && s249.Value == 45 && upVal249 == 45);
+
+                    // 4) 拖到控件外仍按位移相对换算并夹到 0/100, 回拖以起点重算不滞后
+                    s249.Value = 50; upVal249 = -1;
+                    moveW249(s249, 290);
+                    downW249();
+                    moveW249(s249, -30);      // dx=-320 → 50 - 112.28 → clamp 0
+                    int vMin249 = s249.Value;
+                    moveW249(s249, 450);      // dx=+160 → 50 + 56.14 → clamp 100
+                    int vMax249 = s249.Value;
+                    moveW249(s249, 300);      // dx=+10 → 50 + 3.51 → 54
+                    int vBack249 = s249.Value;
+                    upW249();
+                    chkW249("拖出条外仍跟随并夹到 0/100, 往回拖不滞后 (50→0→100→54)",
+                        vMin249 == 0 && vMax249 == 100 && vBack249 == 54 && s249.Value == 54 && upVal249 == 54);
+
+                    // 5) 滑块上按下仍按光标绝对位置跟手 (不改原行为)
+                    s249.Value = 50; upVal249 = -1;
+                    moveW249(s249, 150);       // thumb 中心 150
+                    downW249();
+                    moveW249(s249, 200);       // XToValue(200) = round((200-7)/285*100) = 68
+                    int vAbs249 = s249.Value;
+                    upW249();
+                    chkW249("滑块上拖动仍按光标绝对位置跟手 (200px→68)",
+                        vAbs249 == 68 && s249.Value == 68 && upVal249 == 68);
+
+                    // 6) 增益条 (0..300) 同样适用相对拖动
+                    s249.Maximum = 300;
+                    s249.Value = 100; upVal249 = -1;   // thumb cx = 7 + round(100/300*285) = 102
+                    moveW249(s249, 20);
+                    downW249();
+                    moveW249(s249, 40);        // dx=+20 → 100 + 20*300/285 = 121.05 → 121
+                    int g1_249 = s249.Value;
+                    moveW249(s249, 0);         // dx=-20 → 100 - 21.05 = 78.95 → 79
+                    int g2_249 = s249.Value;
+                    upW249();
+                    chkW249("增益条 0..300 同样相对移动 (+20px→121, 回拉-20px→79)",
+                        g1_249 == 121 && g2_249 == 79 && s249.Value == 79 && upVal249 == 79);
+
+                    // 7) 拖动过程中同一坐标重复移动不重复累加 (始终以按下时值为基准)
+                    s249.Maximum = 100;
+                    s249.Value = 50;
+                    moveW249(s249, 40);
+                    downW249();
+                    moveW249(s249, 60);
+                    moveW249(s249, 60);
+                    chkW249("相对拖动按绝对位移换算, 同一坐标重复移动不累加 (仍为 57)",
+                        s249.Value == 57);
+                    upW249();
+                }
+
+                Console.Out.WriteLine("SLIDERWIN249 TOTAL verdict=" + (allW249 ? "OK" : "FAIL<<<"));
+                Environment.Exit(allW249 ? 0 : 1);
+            }
+
+            // 批247: 捕获源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5)
+            if (args.Length >= 1 && args[0] == "frameseq247")
+            {
+                bool all247 = true;
+                Action<string, bool> chk247 = (name, ok) =>
+                {
+                    all247 &= ok;
+                    Console.Out.WriteLine("FRAMESEQ247 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) P0-2 延迟归一化源帧序号重建计算 + DelayLine.BufferedBytes
+                long normA247 = 100000L - 4800L;
+                long normB247 = (100000L - 8640L - 6720L) + 9600L;
+                chk247("P0-2 延迟线未攒满时精确只削真实落后 960 帧且遵守安全下限",
+                    ClockGroup.ComputeFrameSeqRebuildDrop(normB247, normA247, 6720, 2400) == 960
+                    && ClockGroup.ComputeFrameSeqRebuildDrop(90000L, 95200L, 3000, 2400) == 600
+                    && ClockGroup.ComputeFrameSeqRebuildDrop(96000L, 95200L, 6720, 2400) == 0);
+                var dl247 = new DelayLine(1000, delegate (byte[] b, int o, int l) { });
+                dl247.Write(new byte[320], 320);
+                chk247("P0-2 DelayLine.BufferedBytes 准确返回滞留字节", dl247.BufferedBytes == 320);
+
+                // 2) P2-5 2.1 分频区 0°/180° 相位自动判定
+                var xo247 = new CrossoverSettings(true, 120, true, true, false, 0);
+                float[] m247, s247;
+                BandLoudnessProbe.BuildPolarityTestSignals(48000, BandLoudnessProbe.PolaritySegmentSeconds, xo247, out m247, out s247);
+                var inP247 = new float[m247.Length];
+                var outP247 = new float[m247.Length];
+                for (int i247 = 0; i247 < m247.Length; i247++) { inP247[i247] = m247[i247] + s247[i247]; outP247[i247] = m247[i247] - s247[i247]; }
+                PolarityProbeResult rn247 = BandLoudnessProbe.EvaluatePolarityPair(inP247, outP247, 48000, xo247);
+                PolarityProbeResult ri247 = BandLoudnessProbe.EvaluatePolarityPair(outP247, inP247, 48000, xo247);
+                PolarityProbeResult rt247 = BandLoudnessProbe.EvaluatePolarityPair(inP247, inP247, 48000, xo247);
+                chk247("P2-5 同相/反相/无差异三种场景判定 100% 准确",
+                    rn247.Ok && rn247.Conclusive && !rn247.RecommendInvert && rn247.DiffDb < -4.0
+                    && ri247.Ok && ri247.Conclusive && ri247.RecommendInvert && ri247.DiffDb > 4.0
+                    && rt247.Ok && !rt247.Conclusive);
+
+                // 3) 源码接线断言
+                string repo247 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ae247 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo247, "src", "Audio", "AudioEngine.cs"));
+                string pr247 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo247, "src", "Audio", "MicLatencyProbe.cs"));
+                string cf247 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo247, "src", "UI", "LatencyCalibrationForm.cs"));
+                string mc247 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo247, "src", "UI", "MainForm.Cards.cs"));
+                string ci247 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo247, ".github", "workflows", "build.yml"));
+                chk247("AudioEngine 维护 captureFramesTotal 并按 NormalizedHeadFrame 对齐单路重建",
+                    ae247.Contains("captureFrames" + "Total")
+                    && ae247.Contains("NormalizedHead" + "Frame")
+                    && ae247.Contains("ComputeFrameSeq" + "RebuildDrop"));
+                chk247("MicLatencyProbe 提供 MeasureSubPolarity 且严守 CreatePlayer",
+                    pr247.Contains("MeasureSub" + "Polarity") && !pr247.Contains("new WasapiOut("));
+                chk247("LatencyCalibrationForm 与 MainForm.Cards 接入 2.1 相位自动判定与应用",
+                    cf247.Contains("MeasureSub" + "Polarity") && cf247.Contains("applySub" + "Invert")
+                    && mc247.Contains("ApplyCrossover" + "Settings"));
+                chk247("CI 已登记 frameseq247 探针", ci247.Contains("frameseq" + "247"));
+
+                Console.Out.WriteLine("FRAMESEQ247 TOTAL verdict=" + (all247 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all247 ? 0 : 1);
+            }
+
+            // 批246: 端点左右平衡巡检 (P1-4) + 粗步进数字残差细调 (P1-3) + 共享组零和差模微调 (P0-1) + 清理死代码
+            if (args.Length >= 1 && args[0] == "balance246")
+            {
+                bool all246 = true;
+                Action<string, bool> chk246 = (name, ok) =>
+                {
+                    all246 &= ok;
+                    Console.Out.WriteLine("BALANCE246 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) P1-4 端点内部平衡判别
+                double dOk246, dBad246;
+                string sOk246, sBad246;
+                chk246("P1-4 均衡端点不误报且偏置端点 (6dB) 准确检出",
+                    !StereoSplitter.Devices.EndpointVolumeBinding.EvaluateChannelBalance(new[] { -10f, -10.2f }, out dOk246, out sOk246)
+                    && StereoSplitter.Devices.EndpointVolumeBinding.EvaluateChannelBalance(new[] { -6f, -12f }, out dBad246, out sBad246)
+                    && Math.Abs(dBad246 - 6.0) < 1e-4);
+
+                // 2) P1-3 粗步进残差计算与 SinkSpec.Volume 映射
+                chk246("P1-3 残差细调严格负向 (超 +1.3dB → -1.30dB，偏低 → 0)",
+                    Math.Abs(LatencyCalibrationForm.ComputeResidualTrimDb(-9.5, -10.8) - (-1.30)) < 1e-6
+                    && LatencyCalibrationForm.ComputeResidualTrimDb(-11.5, -10.8) == 0.0);
+                bool dc246;
+                var m246 = LaneRouting.Build(new[]
+                {
+                    new OutputLane { ChannelKey = "FL", DeviceId = "devA", Volume = 100, FineTrimDb = -1.50 }
+                }, 1, 2, null, null, out dc246);
+                chk246("P1-3 FineTrimDb=-1.5dB 映射至 SinkSpec.Volume",
+                    Math.Abs(m246.SinkSpecs[0].Volume - Math.Pow(10.0, -1.5 / 20.0)) < 1e-3);
+
+                // 3) P0-1 共享组 200ppm 异构差 300s 仿真稳态漂移 < 2.5ms
+                var grp246 = new ClockGroup(4800, 48000, null);
+                grp246.MemberCount = 2;
+                double b0_246 = 5040.0, b1_246 = 4560.0, sm0_246 = b0_246, sm1_246 = b1_246;
+                double maxDr246 = 0.0;
+                for (int tk = 0; tk < 14000; tk++)
+                {
+                    b0_246 += 1024.0 - 1024.0 * grp246.RatioFor(0) * 1.0001;
+                    b1_246 += 1024.0 - 1024.0 * grp246.RatioFor(1) * 0.9999;
+                    sm0_246 += 0.01 * (b0_246 - sm0_246);
+                    sm1_246 += 0.01 * (b1_246 - sm1_246);
+                    grp246.Update(0, sm0_246);
+                    grp246.Update(1, sm1_246);
+                    if (tk > 2000 && grp246.BaselineLocked)
+                    {
+                        double dr = Math.Abs(((b0_246 - b1_246) - 480.0) * 1000.0 / 48000.0);
+                        if (dr > maxDr246) maxDr246 = dr;
+                    }
+                }
+                double sumPpm246 = (grp246.RatioPpmFor(0) - grp246.RatioPpm) + (grp246.RatioPpmFor(1) - grp246.RatioPpm);
+                chk246("P0-1 200ppm 异构共享组 300s 相对漂移 < 2.5ms 且零和",
+                    grp246.BaselineLocked && maxDr246 < 2.5 && Math.Abs(sumPpm246) < 0.1);
+
+                // 4) 源码接线与死代码清理校验
+                string repo246 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string bs246 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo246, "src", "Devices", "ChannelBindingSet.cs"));
+                string sr246 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo246, "src", "Audio", "SinkRuntime.cs"));
+                string dp246 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo246, "src", "Audio", "DriftCorrectingProvider.cs"));
+                string mc246 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo246, "src", "UI", "MainForm.Cards.cs"));
+                string ci246 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo246, ".github", "workflows", "build.yml"));
+                chk246("ChannelBindingSet 绑定输出端点时接入 CheckChannelBalance",
+                    bs246.Contains("CheckChannel" + "Balance"));
+                chk246("SinkRuntime 已清理死代码 Healthy 属性",
+                    !sr246.Contains("bool Health" + "y {"));
+                chk246("DriftCorrectingProvider 接入 RatioFor/RatioPpmFor",
+                    dp246.Contains("group.Ratio" + "For(memberId)") && dp246.Contains("group.RatioPpm" + "For(memberId)"));
+                chk246("MainForm.Cards 接入数字残差细调与手动滑条自动清零",
+                    mc246.Contains("ComputeResidual" + "TrimDb") && mc246.Contains("clearedTrim"));
+                chk246("CI 已登记 balance246 探针", ci246.Contains("balance" + "246"));
+
+                Console.Out.WriteLine("BALANCE246 TOTAL verdict=" + (all246 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all246 ? 0 : 1);
+            }
+
+            // 批245: 低音增益补偿 (+3/+6/+9dB) + 150Hz 分频预设 + 偏音/声道对齐缺陷回归
+            if (args.Length >= 1 && args[0] == "subskew245")
+            {
+                bool all245 = true;
+                Action<string, bool> chk245 = (name, ok) =>
+                {
+                    all245 &= ok;
+                    Console.Out.WriteLine("SUBSKEW245 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) SubGainDb + 150Hz 预设
+                chk245("默认低音增益 +3dB 且含 150Hz 预设",
+                    CrossoverSettings.Default.SubGainDb == 3
+                    && Array.IndexOf(CrossoverSettings.PresetCutoffs, 150) >= 0);
+                var xo0_245 = new CrossoverSettings(true, 150, true, false, false, 0);
+                var xo6_245 = new CrossoverSettings(true, 150, true, false, false, 6);
+                var flt0_245 = new ChannelCrossover(ChannelFilterRole.SubLpf, 48000, xo0_245);
+                var flt6_245 = new ChannelCrossover(ChannelFilterRole.SubLpf, 48000, xo6_245);
+                double om245 = 2.0 * Math.PI * 50.0 / 48000.0;
+                double sq0_245 = 0, sq6_245 = 0;
+                for (int i245 = 0; i245 < 48000; i245++)
+                {
+                    float x245 = (float)Math.Sin(om245 * i245);
+                    float y0 = flt0_245.Process(x245), y6 = flt6_245.Process(x245);
+                    if (i245 >= 24000) { sq0_245 += (double)y0 * y0; sq6_245 += (double)y6 * y6; }
+                }
+                double boost245 = 20.0 * Math.Log10(Math.Sqrt(sq6_245 / sq0_245));
+                chk245("SubGainDb +6dB 实测通带抬升 6.0±0.05dB", Math.Abs(boost245 - 6.0) < 0.05);
+
+                // 2) 3ch 跨 8192B Discard 整帧对齐不串声道
+                var wf3_245 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 3);
+                var ring245 = new PcmRingBuffer(wf3_245, 1000);
+                var raw245 = new float[1200 * 3];
+                for (int f245 = 0; f245 < 1200; f245++)
+                {
+                    raw245[f245 * 3 + 0] = 0.2f;
+                    raw245[f245 * 3 + 1] = 0.5f;
+                    raw245[f245 * 3 + 2] = 0.8f;
+                }
+                var b245 = new byte[raw245.Length * 4];
+                Buffer.BlockCopy(raw245, 0, b245, 0, b245.Length);
+                ring245.AddSamples(b245, 0, b245.Length);
+                int d245 = ring245.Discard(10000);
+                var rb245 = new byte[12];
+                ring245.Read(rb245, 0, 12);
+                var rf245 = new float[3];
+                Buffer.BlockCopy(rb245, 0, rf245, 0, 12);
+                chk245("3ch(12B/帧) Discard 整帧对齐且 ch0/ch1/ch2 不错位",
+                    d245 % 12 == 0
+                    && Math.Abs(rf245[0] - 0.2f) < 1e-6f
+                    && Math.Abs(rf245[1] - 0.5f) < 1e-6f
+                    && Math.Abs(rf245[2] - 0.8f) < 1e-6f);
+
+                // 3) 源码接线断言
+                string repo245 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string ae245 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo245, "src", "Audio", "AudioEngine.cs"));
+                string sf245 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo245, "src", "UI", "SettingsFlyout.cs"));
+                string sp245 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo245, "src", "Infrastructure", "SpecProfileStore.cs"));
+                string ci245 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo245, ".github", "workflows", "build.yml"));
+                chk245("AudioEngine 具备 dispatchSync 原子修剪 + 并行起播且不再跨异构缓冲削帧",
+                    ae245.Contains("dispatch" + "Sync")
+                    && ae245.Contains("StartSinks" + "Simultaneously")
+                    && !ae245.Contains("ComputeStartupAlignDrops("));
+                chk245("SettingsFlyout 暴露 150Hz 与低音增益 +3/+6/+9 dB 档位",
+                    sf245.Contains("150 Hz") && sf245.Contains("低音增益 +3 dB") && sf245.Contains("低音增益 +9 dB"));
+                chk245("SpecProfileStore 白名单含 CrossoverSubGainDb",
+                    sp245.Contains("CrossoverSubGain" + "Db"));
+                chk245("CI 已登记 subskew245 探针", ci245.Contains("subskew" + "245"));
+
+                Console.Out.WriteLine("SUBSKEW245 TOTAL verdict=" + (all245 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all245 ? 0 : 1);
+            }
+
+            // 批244: 8-tap Kaiser Sinc 重采样 + 2.1 分频段粉红噪声响度校准 + B3/C3/C5/L6-1
+            if (args.Length >= 1 && args[0] == "calib21_244")
+            {
+                bool all244 = true;
+                Action<string, bool> chk244 = (name, ok) =>
+                {
+                    all244 &= ok;
+                    Console.Out.WriteLine("CALIB21_244 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) SincResampler 10kHz@48kHz 半采样最差波动 < 0.02dB & t=0 精确直通
+                float pass244 = SincResampler.Interpolate(-0.5f, 0.2f, 0.4f, 0.618f, -0.1f, 0.3f, 0.7f, -0.2f, 0.0);
+                double omega244 = 2.0 * Math.PI * 10000.0 / 48000.0;
+                double outSq244 = 0.0, refSq244 = 0.0, maxErr244 = 0.0;
+                for (int n244 = 10; n244 < 250; n244++)
+                {
+                    float y244 = SincResampler.Interpolate(
+                        (float)Math.Sin(omega244 * (n244 - 3)), (float)Math.Sin(omega244 * (n244 - 2)),
+                        (float)Math.Sin(omega244 * (n244 - 1)), (float)Math.Sin(omega244 * n244),
+                        (float)Math.Sin(omega244 * (n244 + 1)), (float)Math.Sin(omega244 * (n244 + 2)),
+                        (float)Math.Sin(omega244 * (n244 + 3)), (float)Math.Sin(omega244 * (n244 + 4)),
+                        0.5);
+                    double ex244 = Math.Sin(omega244 * (n244 + 0.5));
+                    outSq244 += (double)y244 * y244;
+                    refSq244 += ex244 * ex244;
+                    double er244 = Math.Abs(y244 - ex244);
+                    if (er244 > maxErr244) maxErr244 = er244;
+                }
+                double droop244 = 20.0 * Math.Log10(Math.Sqrt(outSq244 / refSq244));
+                chk244("SincResampler t=0 直通且 10kHz@48kHz 半采样波动 < 0.02dB",
+                    pass244 == 0.618f && Math.Abs(droop244) < 0.02 && maxErr244 < 0.005);
+
+                // 2) 2.1 分频段粉红噪声响度: 同灵敏度主/低音读数差 < 0.25dB
+                CrossoverSettings xo244 = CrossoverSettings.Default;
+                double refM244, refS244;
+                float[] sigM244 = BandLoudnessProbe.BuildBandTestSignal(48000, BandLoudnessProbe.SignalSeconds,
+                    ChannelFilterRole.MainHpf, xo244, out refM244);
+                float[] sigS244 = BandLoudnessProbe.BuildBandTestSignal(48000, BandLoudnessProbe.SignalSeconds,
+                    ChannelFilterRole.SubLpf, xo244, out refS244);
+                var q244 = new float[16800];
+                for (int i244 = 0; i244 < q244.Length; i244++) q244[i244] = (i244 % 2 == 0 ? 1e-5f : -1e-5f);
+                var micM244 = new float[sigM244.Length];
+                var micS244 = new float[sigS244.Length];
+                for (int i244 = 0; i244 < sigM244.Length; i244++) micM244[i244] = sigM244[i244] * 0.5f;
+                for (int i244 = 0; i244 < sigS244.Length; i244++) micS244[i244] = sigS244[i244] * 0.5f;
+                BandLoudnessResult resM244 = BandLoudnessProbe.AnalyzeBandRecording(q244, micM244, 48000, ChannelFilterRole.MainHpf, xo244, refM244);
+                BandLoudnessResult resS244 = BandLoudnessProbe.AnalyzeBandRecording(q244, micS244, 48000, ChannelFilterRole.SubLpf, xo244, refS244);
+                chk244("2.1 分频段粉红噪声带宽归一化 (主/低音差 < 0.25dB)",
+                    resM244.Ok && resS244.Ok && Math.Abs(resM244.LevelDb - resS244.LevelDb) < 0.25);
+
+                // 3) B3 / C3 / C5 行为校验
+                double db244, sp244;
+                bool cl244;
+                MicLatencyProbe.SummarizeChirpDb(new double[] { 0.65, 0.66, 0.65 },
+                    0, 3, out db244, out sp244, out cl244, new bool[] { false, true, false });
+                chk244("B3 原始录音窗硬削顶检测", cl244);
+
+                string why244;
+                var mLane244 = new CalibLane { Muted = true, MeasuredDb = -12, Confidence = 0.9, SpreadMs = 1, CurrentVolumePercent = 80 };
+                chk244("C3 已静音路不参与响度平衡",
+                    !LatencyCalibrationForm.LaneEligibleForVolume(mLane244, out why244) && why244 == "已静音");
+
+                var o244 = new List<CalibLane> { new CalibLane { DeviceId = "x", MeasuredDb = -10, BandLevelDb = -11, Clipped = true } };
+                var f244 = new List<CalibLane> { new CalibLane { DeviceId = "x" } };
+                LatencyCalibrationForm.CarryMeasurements(f244, o244);
+                chk244("C5 刷新保留响度与分频段实测", f244[0].MeasuredDb == -10 && f244[0].BandLevelDb == -11 && f244[0].Clipped);
+
+                // 4) 源码接线校验
+                string repo244 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string dp244 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo244, "src", "Audio", "DriftCorrectingProvider.cs"));
+                string pr244 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo244, "src", "Audio", "MicLatencyProbe.cs"));
+                string cf244 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo244, "src", "UI", "LatencyCalibrationForm.cs"));
+                string mc244 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo244, "src", "UI", "MainForm.Cards.cs"));
+                string ci244 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo244, ".github", "workflows", "build.yml"));
+                chk244("DriftCorrectingProvider 接入 SincResampler.Interpolate",
+                    dp244.Contains("SincResampler." + "Interpolate"));
+                chk244("MicLatencyProbe 提供 MeasureBandLevel 且严守 CreatePlayer",
+                    pr244.Contains("MeasureBand" + "Level") && pr244.Contains("RecordingClip" + "Peak")
+                    && !pr244.Contains("new WasapiOut("));
+                chk244("LatencyCalibrationForm 接入 2.1 分频响度、C3/C5 与 L6-1 日志转发",
+                    cf244.Contains("ShouldUseBand" + "Loudness") && cf244.Contains("hostLog(")
+                    && cf244.Contains("LaneEligibleFor" + "Volume"));
+                chk244("MainForm.Cards 传入分频角色/静音守卫/WriteLogFileOnly",
+                    mc244.Contains("CalibLaneFilter" + "Role") && mc244.Contains("CalibLane" + "Muted")
+                    && mc244.Contains("WriteLogFile" + "Only"));
+                chk244("CI 已登记 calib21_244 探针", ci244.Contains("calib21_" + "244"));
+
+                Console.Out.WriteLine("CALIB21_244 TOTAL verdict=" + (all244 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all244 ? 0 : 1);
+            }
+
+            // 批243: 低延迟改造 (可控环回捕获缓冲 + MMCSS Pro Audio + 蓝牙保底 + 节拍观测 + 硬件周期探测)
+            if (args.Length >= 1 && args[0] == "lowlat243")
+            {
+                bool all243 = true;
+                Action<string, bool> chk243 = (name, ok) =>
+                {
+                    all243 &= ok;
+                    Console.Out.WriteLine("LOWLAT243 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                chk243("标准/低 档预估保持 160/120ms 兼容",
+                    AudioEngine.EstimatedTotalMs(100, 50) == 160 && AudioEngine.EstimatedTotalMs(50, 30) == 120);
+                chk243("极低/超低/极限 有线总预估降至 75/50/37ms",
+                    AudioEngine.EstimatedTotalMs(25, 20) == 75
+                    && AudioEngine.EstimatedTotalMs(15, 10) == 50
+                    && AudioEngine.EstimatedTotalMs(5, 5) == 37);
+                chk243("环回捕获缓冲压至 16~40ms",
+                    LatencyTuner.CaptureBufferMs(100, 50) == 40 && LatencyTuner.CaptureBufferMs(5, 5) == 16);
+                chk243("含蓝牙自动保底 80ms, 纯有线极限保持 22ms",
+                    LatencyTuner.EffectiveDriftTargetMs(5, 5, true) == 80
+                    && LatencyTuner.EffectiveDriftTargetMs(5, 5, false) == 22);
+                chk243("35ms 大块捕获节拍触发自适应抬升",
+                    LatencyTuner.EffectiveDriftTargetMs(15, 10, false, 35.0) >= 61);
+                chk243("预拉取余量缩放保证起播不碰 2× 削峰线",
+                    LatencyTuner.PrePullGuardMsFor(22) == 15 && (22 + 15) < 44);
+
+                IntPtr mm = MmcssThreadBoost.TryBoostCurrentThread();
+                chk243("MMCSS Pro Audio 提权安全可逆", mm == IntPtr.Zero || MmcssThreadBoost.TryRevert(mm));
+
+                string repo243 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string aeSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo243, "src", "Audio", "AudioEngine.cs"));
+                string dpSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo243, "src", "Audio", "DriftCorrectingProvider.cs"));
+                string rsSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo243, "src", "Audio", "RenderStreamSettings.cs"));
+                string ci243 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo243, ".github", "workflows", "build.yml"));
+                string clsCap = "LowLatency" + "LoopbackCapture";
+                string fnBoost = "TryBoost" + "CurrentThread";
+                string fnPeriod = "ProbeDevice" + "PeriodsMs";
+                chk243("AudioEngine 接入低延迟环回捕获、MMCSS 与蓝牙保底",
+                    aeSrc.Contains(clsCap) && aeSrc.Contains(fnBoost)
+                    && aeSrc.Contains("EffectiveDriftTargetMs") && aeSrc.Contains("cadenceTracker"));
+                chk243("DriftCorrectingProvider 渲染线程接入 MMCSS Pro Audio", dpSrc.Contains(fnBoost));
+                chk243("RenderStreamSettings 提供 WASAPI 硬件周期探测", rsSrc.Contains(fnPeriod));
+                chk243("CI 已登记 lowlat243 探针", ci243.Contains("lowlat" + "243"));
+
+                Console.Out.WriteLine("LOWLAT243 TOTAL verdict=" + (all243 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all243 ? 0 : 1);
+            }
+
+            // 批242: 2.1 FL/FR 共享时钟组 + 起播帧齐步 + 0.1ms 亚毫秒延迟精度
+            if (args.Length >= 1 && args[0] == "syncalign242")
+            {
+                bool all242 = true;
+                Action<string, bool> chk242 = (name, ok) =>
+                {
+                    all242 &= ok;
+                    Console.Out.WriteLine("SYNCALIGN242 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) 2.1 三设备时钟分组: FL/FR 共享 g0, LFE 独立 ""
+                bool dc242;
+                var m21 = LaneRouting.Build(new[]
+                {
+                    new OutputLane { ChannelKey = "FL", DeviceId = "devA", DelayTenthMs = 123, Volume = 100 },
+                    new OutputLane { ChannelKey = "FR", DeviceId = "devB", DelayTenthMs = 0, Volume = 100 },
+                    new OutputLane { ChannelKey = "LFE", DeviceId = "devC", DelayTenthMs = 0, Volume = 100 }
+                }, 2, 2, null, null, out dc242);
+                chk242("2.1 三设备 FL/FR 共享 g0 且 LFE 独立",
+                    m21.SinkSpecs.Count == 3
+                    && m21.SinkSpecs[0].ClockGroupId == "g0"
+                    && m21.SinkSpecs[1].ClockGroupId == "g0"
+                    && m21.SinkSpecs[2].ClockGroupId == "");
+                chk242("2.1 保留 0.1ms 延迟 (12.3ms = 123)", m21.SinkSpecs[0].DelayTenthMs == 123);
+
+                // 2) 起播帧齐步纯计算: 9ms 偏移精确对齐, <1ms 不动, 安全下限保护
+                int[] drops = ClockGroup.ComputeStartupAlignDrops(new[] { 4800, 5232, 4820 }, 2400, 48);
+                chk242("起播齐步精确削平 9ms 偏移且忽略 <1ms 抖动",
+                    drops.Length == 3 && drops[0] == 0 && drops[1] == 432 && drops[2] == 0);
+                int[] dropsFloor = ClockGroup.ComputeStartupAlignDrops(new[] { 1000, 3000 }, 2400, 48);
+                chk242("起播齐步遵守安全下限不削穿 floor", dropsFloor[0] == 0 && dropsFloor[1] == 600);
+
+                // 3) 0.1ms 延迟字节换算 + 校准建议 + GroupTrim countAsTrim=false 不污染看门狗
+                var wf48 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+                chk242("48kHz 0.1ms=5帧 / 12.5ms=600帧",
+                    SinkRuntime.BytesOfTenthMs(wf48, 1) == 40 && SinkRuntime.BytesOfTenthMs(wf48, 125) == 4800);
+                chk242("校准 0.1ms 建议 SuggestedDelayTenthMs(100.0, 112.34) == 123",
+                    LatencyCalibrationForm.SuggestedDelayTenthMs(100.0, 112.34) == 123);
+
+                var ring242 = new PcmRingBuffer(wf48, 1000);
+                ring242.AddSamples(new byte[4800 * 8], 0, 4800 * 8);
+                var prov242 = new DriftCorrectingProvider(ring242, 2400, 2, 1, 0, null, "T", 0, null);
+                int dNoCount = prov242.GroupTrim(480, false);
+                chk242("GroupTrim(countAsTrim=false) 丢帧但不累加 TrimCount",
+                    dNoCount == 480 && prov242.TrimCount == 0);
+
+                // 4) 源码接线断言
+                string repo242 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string aeSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo242, "src", "Audio", "AudioEngine.cs"));
+                string lrSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo242, "src", "UI", "LaneRouting.cs"));
+                string ocSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo242, "src", "UI", "OutputCard.cs"));
+                string ci242 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo242, ".github", "workflows", "build.yml"));
+                string fnAlign = "Align" + "StartupSinks";
+                chk242("AudioEngine 起播接入 AlignStartupSinks 与 DelayTenthMs",
+                    aeSrc.Contains(fnAlign) && aeSrc.Contains("MaxTenthMs") && aeSrc.Contains("SetDelayTenthMs"));
+                chk242("LaneRouting 2.1 按 FL/FR 分组", lrSrc.Contains("shareMain21") && lrSrc.Contains("mainDevs21"));
+                chk242("OutputCard 延迟框支持 1 位小数 (0.1ms)", ocSrc.Contains("DecimalPlaces = 1"));
+                chk242("CI 已登记 syncalign242 探针", ci242.Contains("syncalign" + "242"));
+
+                Console.Out.WriteLine("SYNCALIGN242 TOTAL verdict=" + (all242 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all242 ? 0 : 1);
+            }
+
+            // 批241: 2.1 LR4 软分频 + 40Hz 次声波保护 + 低音极性反转 + 设置持久化与热更新接线
+            if (args.Length >= 1 && args[0] == "crossover241")
+            {
+                bool all241 = true;
+                Action<string, bool> chk241 = (name, ok) =>
+                {
+                    all241 &= ok;
+                    Console.Out.WriteLine("CROSSOVER241 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
+                };
+
+                // 1) LR4 100Hz 数学特性: 分频点 -6.02dB, LPF+HPF 同相叠加 0dB, 1kHz LPF 衰减 ≥75dB
+                const int sr = 48000;
+                var xo100 = new CrossoverSettings(true, 100, true, false, false);
+                Func<double, CrossoverSettings, double[]> meas = (hz, cfg) =>
+                {
+                    var lp = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, cfg);
+                    var hp = new ChannelCrossover(ChannelFilterRole.MainHpf, sr, cfg);
+                    int warm = sr / 2, ev = sr / 2;
+                    double omega241 = 2.0 * Math.PI * hz / sr;
+                    double sIn = 0, sL = 0, sH = 0, sSum = 0;
+                    for (int i = 0; i < warm + ev; i++)
+                    {
+                        float x = (float)Math.Sin(omega241 * i);
+                        float yl = lp.Process(x), yh = hp.Process(x);
+                        if (i >= warm) { sIn += x * x; sL += yl * yl; sH += yh * yh; double t = yl + yh; sSum += t * t; }
+                    }
+                    double r0 = Math.Sqrt(sIn / ev);
+                    Func<double, double> db = s => { double v = Math.Sqrt(s / ev) / r0; return v <= 1e-12 ? -240.0 : 20.0 * Math.Log10(v); };
+                    return new[] { db(sL), db(sH), db(sSum) };
+                };
+                double[] rFc = meas(100.0, xo100);
+                double[] r1k = meas(1000.0, xo100);
+                double[] r15Sub = meas(15.0, new CrossoverSettings(true, 100, true, true, false));
+                double[] rFcInv = meas(100.0, new CrossoverSettings(true, 100, true, false, true));
+                chk241("LR4 100Hz 同相叠加平坦 (<0.1dB)", Math.Abs(rFc[2]) < 0.10 && Math.Abs(rFc[0] + 6.02) < 0.15);
+                chk241("Sub LPF 1kHz 阻带衰减 ≥75dB", r1k[0] <= -75.0);
+                chk241("40Hz 次声波保护 15Hz 衰减 ≥16dB", r15Sub[0] <= -16.0);
+                chk241("低音 180° 反相 100Hz 叠加抵消 (<-40dB)", rFcInv[2] < -40.0);
+
+                // 2) SpecProfileStore 白名单与校验支持 5 个分频键
+                var snap = new Dictionary<string, string>();
+                snap["Spec"] = "2";
+                snap["CrossoverEnabled"] = "1";
+                snap["CrossoverFreqHz"] = "120";
+                snap["CrossoverMainHpf"] = "1";
+                snap["CrossoverSubsonic"] = "1";
+                snap["CrossoverSubInvert"] = "1";
+                chk241("SpecProfileStore 合法分频配置校验通过",
+                    StereoSplitter.Infrastructure.SpecProfileStore.ValidateCandidate(snap) == null);
+                snap["CrossoverFreqHz"] = "bad";
+                chk241("SpecProfileStore 非数字分频键被拦下",
+                    StereoSplitter.Infrastructure.SpecProfileStore.ValidateCandidate(snap) != null);
+                var keys = StereoSplitter.Infrastructure.SpecProfileStore.SnapshotKeyList;
+                chk241("SpecProfileStore 白名单含 5 个分频键",
+                    keys.Contains("CrossoverEnabled") && keys.Contains("CrossoverFreqHz")
+                    && keys.Contains("CrossoverMainHpf") && keys.Contains("CrossoverSubsonic")
+                    && keys.Contains("CrossoverSubInvert"));
+
+                // 3) 源码接线断言 (词运行时拼接, 避免自指)
+                string repo241 = FindRepoRoot(System.IO.Directory.GetCurrentDirectory(), "");
+                string srSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo241, "src", "Audio", "SinkRuntime.cs"));
+                string aeSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo241, "src", "Audio", "AudioEngine.cs"));
+                string stSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo241, "src", "UI", "MainForm.Settings.cs"));
+                string fySrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repo241, "src", "UI", "SettingsFlyout.cs"));
+                string ci241 = System.IO.File.ReadAllText(System.IO.Path.Combine(repo241, ".github", "workflows", "build.yml"));
+                string mProc = "Process" + "Interleaved";
+                string mSetF = "Set" + "FilterConfig";
+                chk241("SinkRuntime.Consume 接入滤波与热切接缝淡化",
+                    srSrc.Contains(mProc) && srSrc.Contains(mSetF) && srSrc.Contains("seamPending = true"));
+                chk241("AudioEngine 启动与热更新均下发分频配置",
+                    aeSrc.Contains("compiled.SinkFilterRoles") && aeSrc.Contains(mSetF));
+                chk241("MainForm.Settings 持久化 5 个分频键",
+                    stSrc.Contains("CrossoverEnabled") && stSrc.Contains("CrossoverSubInvert"));
+                chk241("SettingsFlyout 提供低音分频菜单行与子菜单",
+                    fySrc.Contains("\"低音分频\"") && fySrc.Contains("CrossoverMenu"));
+                chk241("CI 已登记 crossover241 探针", ci241.Contains("crossover" + "241"));
+
+                Console.Out.WriteLine("CROSSOVER241 TOTAL verdict=" + (all241 ? "OK" : "FAIL<<<"));
+                Environment.Exit(all241 ? 0 : 1);
+            }
+
             // 批237: 日志标题行右侧整组缩到 2/3; 批238: 用户觉得太小, 放大 1.5 倍回原尺寸
             // (17→26px、6F→9F)。「日志」标题字不变, 125% 冷启/切换两条路径仍一致 (单次缩放)。
             // 全量走真实 MainForm.Show + ApplyFactor/WM_DPICHANGED, 每场景读实际控件尺寸。
@@ -3496,7 +4261,7 @@ namespace StereoSplitter
                     calibSrc229.Contains("if (!split) EnterVolumeContext();") &&
                     calibSrc229.Contains("ExitVolumeContext();") &&
                     cardsSrc229.Contains("CalibVolumeContext EnterCalibVolumeContext()") &&
-                    cardsSrc229.Contains("EnterCalibVolumeContext);"));
+                    cardsSrc229.Contains("EnterCalibVolumeContext,"));
                 check229("自检已登记批235 的复位用例", testSrc235.Contains("CaseCalibrationRunReset"));
 
                 // ---- 批240 (审查 A1/A2/C1) 的接线 ----
@@ -5380,15 +6145,15 @@ namespace StereoSplitter
                     Control content2 = fy2.Content;
                     var rows2 = new List<MenuRow>();
                     foreach (Control c in content2.Controls) if (c is MenuRow) rows2.Add((MenuRow)c);
-                    Console.Out.WriteLine("SPEC-ROWS count=" + rows2.Count + " expect=6 verdict="
-                        + (rows2.Count == 6 ? "OK" : "FAIL<<<"));
+                    Console.Out.WriteLine("SPEC-ROWS count=" + rows2.Count + " expect=7 verdict="
+                        + (rows2.Count == 7 ? "OK" : "FAIL<<<"));
                     MenuRow cfgRow = null;
                     foreach (MenuRow r in rows2) if (r.Text == "配置") cfgRow = r;
                     int cfgIdx = cfgRow != null ? rows2.IndexOf(cfgRow) : -1;
                     Console.Out.WriteLine("SPEC-ROW index=" + cfgIdx + " enabled="
                         + (cfgRow != null && cfgRow.Enabled) + " verdict="
                         + (cfgRow != null && cfgIdx == 0 && cfgRow.Enabled ? "OK" : "FAIL<<<"));
-                    int expectH = Dpi.S(28) * 6;
+                    int expectH = Dpi.S(28) * 7;
                     Console.Out.WriteLine("SPEC-HEIGHT h=" + content2.ClientSize.Height
                         + " expect=" + expectH + " verdict="
                         + (content2.ClientSize.Height == expectH ? "OK" : "FAIL<<<"));
@@ -6954,7 +7719,7 @@ namespace StereoSplitter
                     int cfgProbeIdx = cfgProbeRow != null ? allRows.IndexOf(cfgProbeRow) : -1;
                     Console.Out.WriteLine("FLYOUT-CONFIG-ROW count=" + allRows.Count
                         + " idx=" + cfgProbeIdx + " enabled=" + (cfgProbeRow != null && cfgProbeRow.Enabled)
-                        + " verdict=" + (allRows.Count == 6 && cfgProbeIdx == 0
+                        + " verdict=" + (allRows.Count == 7 && cfgProbeIdx == 0
                             && cfgProbeRow != null && !cfgProbeRow.Enabled ? "OK" : "FAIL<<<"));
                     var sb2 = new StringBuilder();
                     sb2.AppendLine("SETTINGS content=" + content.ClientSize + " popup=" + fy.Size

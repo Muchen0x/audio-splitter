@@ -164,6 +164,72 @@ namespace StereoSplitter.Devices
             catch (Exception ex) { Fail(ex); return false; }
         }
 
+        /// <summary>
+        /// 批246 (偏音排查 P1-4): 端点内部各通道电平差超过此值 (dB) 即判定 Windows 声音属性存在平衡偏移。
+        /// </summary>
+        public const double ChannelSkewThresholdDb = 0.5;
+
+        /// <summary>
+        /// 批246: 纯逻辑判定端点各物理声道电平（dB）是否存在左右/多声道平衡偏移。
+        /// 仅用于只读诊断，绝不擅自改动用户系统平衡设置。
+        /// </summary>
+        internal static bool EvaluateChannelBalance(float[] channelDb, out double maxDiffDb, out string detail)
+        {
+            maxDiffDb = 0.0;
+            detail = null;
+            if (channelDb == null || channelDb.Length < 2) return false;
+            double lo = double.MaxValue, hi = double.MinValue;
+            int valid = 0;
+            for (int i = 0; i < channelDb.Length; i++)
+            {
+                float v = channelDb[i];
+                if (float.IsNaN(v) || float.IsInfinity(v)) continue;
+                valid++;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            if (valid < 2) return false;
+            maxDiffDb = hi - lo;
+            if (maxDiffDb <= ChannelSkewThresholdDb) return false;
+
+            if (channelDb.Length == 2)
+                detail = string.Format("L={0:0.0}dB / R={1:0.0}dB (差 {2:0.0} dB)",
+                    channelDb[0], channelDb[1], maxDiffDb);
+            else
+                detail = string.Format("{0} 声道范围 {1:0.0}~{2:0.0}dB (最大差 {3:0.0} dB)",
+                    channelDb.Length, lo, hi, maxDiffDb);
+            return true;
+        }
+
+        /// <summary>
+        /// 批246 (偏音排查 P1-4): 只读巡检端点内部声道平衡。
+        /// <para><c>MasterVolumeLevelScalar</c> 会保留 Windows 声音属性里隐藏的左右平衡比例；
+        /// 若用户曾在系统声音面板把某台音箱拉偏，本程序软件全链路即使完全对称也会持续偏音。
+        /// 本方法只读不改、异常静默（绝不触发 <see cref="Fail"/>），发现偏移超过 0.5dB 时打告警提示。</para>
+        /// </summary>
+        public bool CheckChannelBalance(out double diffDb, out string summary)
+        {
+            diffDb = 0.0;
+            summary = null;
+            if (!IsValid) return false;
+            try
+            {
+                var chs = vol.Channels;
+                if (chs == null || chs.Count < 2) return false;
+                var dbs = new float[chs.Count];
+                for (int i = 0; i < chs.Count; i++) dbs[i] = chs[i].VolumeLevel;
+                if (!EvaluateChannelBalance(dbs, out diffDb, out summary)) return false;
+                if (log != null)
+                    log("[警告] " + role + "端点(" + (DeviceName ?? "?") + ")在 Windows 声音属性中存在声道平衡偏移: "
+                        + summary + "；这会导致持续偏音，请在系统声音设置中将该设备左右平衡归平");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>写端点静音, 同步维护 LastMuteWeWrote / MuteApplied 基线。</summary>
         public bool WriteMute(bool mute)
         {

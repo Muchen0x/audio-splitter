@@ -79,14 +79,24 @@ namespace StereoSplitter
                 // 即便 ReadFully=false 已让短读如实返回, 仍要先夹一次 —— TrimOverfill 会把
                 // 这个返回值折算成削掉的帧数, 并把 smoothedTotal 直接对齐到 keep; 一旦记账
                 // 虚增, 真实水位和"以为的水位"就会分叉, 校正环与看门狗判据都跟着失真。
+                // 批245 (偏音审查): 丢弃字节必须按整帧 BlockAlign 对齐，否则 3ch/5ch/6ch 等非 2 的幂声道
+                // 在 8192B 分块读时会出现半帧截断，后续声道整体错位（L→R→LFE 串声道）。
+                int align = Math.Max(1, inner.WaveFormat.BlockAlign);
                 int want = Math.Min(count, inner.BufferedBytes);
+                want -= want % align;
                 if (want <= 0) return 0;
+
+                int maxChunk = (scratch.Length / align) * align;
+                if (maxChunk < align) maxChunk = align;
+                byte[] buf = maxChunk <= scratch.Length ? scratch : new byte[maxChunk];
 
                 int dropped = 0;
                 while (dropped < want)
                 {
-                    int chunk = Math.Min(want - dropped, scratch.Length);
-                    int got = inner.Read(scratch, 0, chunk);
+                    int chunk = Math.Min(want - dropped, maxChunk);
+                    chunk -= chunk % align;
+                    if (chunk <= 0) break;
+                    int got = inner.Read(buf, 0, chunk);
                     if (got <= 0) break;
                     dropped += got;
                 }

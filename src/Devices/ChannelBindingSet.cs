@@ -115,6 +115,10 @@ namespace StereoSplitter.Devices
             }
             sinks[deviceId] = binding;
             sinkOrder.Add(deviceId);
+            // 批246 (偏音排查 P1-4): 绑定成功时只读巡检端点内部左右声道平衡，发现系统隐藏偏置立即留痕。
+            double skewDb;
+            string skewDetail;
+            binding.CheckChannelBalance(out skewDb, out skewDetail);
             return binding;
         }
 

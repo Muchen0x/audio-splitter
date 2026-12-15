@@ -37,18 +37,22 @@ namespace StereoSplitter
         /// <summary>延迟合法范围 (与 UI 数字框、配置编解码、延迟线目标上限保持一致)。</summary>
         public const int MinMs = 0;
         public const int MaxMs = 2000;
+        /// <summary>批242: 0.1 ms 刻度上限 (2000.0 ms = 20000)。</summary>
+        public const int MaxTenthMs = MaxMs * 10;
 
         /// <summary>
         /// 一路延迟的可编排视图: 当前值 + 预校验 + 提交 + 回滚。
         /// <para>真实链路里这三个委托分别对应 <c>SinkRuntime</c> 的状态检查与
-        /// <c>SetDelayMs</c>; 自检里可以直接注入失败。</para>
+        /// <c>SetDelayTenthMs</c>; 自检里可以直接注入失败。</para>
         /// </summary>
         public sealed class Route
         {
             /// <summary>稳定键 (设备 + 声道规格), 与 RoutingModel.SinkSpecs 的 Key 同一套。</summary>
             public string Key;
-            /// <summary>当前运行中的延迟 (毫秒)。</summary>
+            /// <summary>当前运行中的延迟 (默认单位 ms; 若设置 <see cref="MaxTarget"/> = <see cref="MaxTenthMs"/> 则为 0.1 ms)。</summary>
             public int CurrentMs;
+            /// <summary>本路目标上限 (默认 <see cref="MaxMs"/> = 2000; 引擎按 0.1ms 刻度传 <see cref="MaxTenthMs"/>)。</summary>
+            public int MaxTarget = MaxMs;
             /// <summary>预校验: 该路现在能不能改延迟 (不改任何状态)。</summary>
             public Func<int, bool> Validate;
             /// <summary>提交新值; 返回 false = 提交失败。</summary>
@@ -78,7 +82,8 @@ namespace StereoSplitter
                 if (r.Key == null || !wanted.TryGetValue(r.Key, out raw))
                     return DelayBatchResult.Reject(DelayBatchOutcome.RejectedMissingRoute,
                         "新模型里找不到第 " + i + " 路 (" + (r.Key ?? "无键") + ")");
-                int target = Clamp(raw);
+                int maxLim = r.MaxTarget > 0 ? r.MaxTarget : MaxMs;
+                int target = Clamp(raw, maxLim);
                 if (r.Validate != null && !r.Validate(target))
                     return DelayBatchResult.Reject(DelayBatchOutcome.RejectedUnavailable,
                         "第 " + i + " 路 (" + r.Key + ") 当前不可改延迟 (管线正在重建或已拆)");
@@ -131,9 +136,14 @@ namespace StereoSplitter
         /// <summary>把目标值夹到合法范围 (与延迟线/配置编解码同一套上下限)。</summary>
         public static int Clamp(int ms)
         {
-            if (ms < MinMs) return MinMs;
-            if (ms > MaxMs) return MaxMs;
-            return ms;
+            return Clamp(ms, MaxMs);
+        }
+
+        public static int Clamp(int v, int max)
+        {
+            if (v < MinMs) return MinMs;
+            if (v > max) return max;
+            return v;
         }
 
         static void Note(Action<string> log, string msg)

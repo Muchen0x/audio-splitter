@@ -43,7 +43,19 @@ namespace StereoSplitter
     {
         public string DeviceId = "";
         public string Display = "";        // 设备友好名
-        public int CurrentDelayMs;         // 卡片上当前的延迟值
+        int currentDelayTenthMs;
+        /// <summary>卡片上当前的延迟值（0.1 ms 刻度，批242）。</summary>
+        public int CurrentDelayTenthMs
+        {
+            get { return currentDelayTenthMs; }
+            set { currentDelayTenthMs = Model.DelayUnits.ClampTenthMs(value); }
+        }
+        /// <summary>卡片上当前的延迟值（整毫秒兼容属性）。</summary>
+        public int CurrentDelayMs
+        {
+            get { return (int)Math.Round(currentDelayTenthMs / 10.0); }
+            set { currentDelayTenthMs = Model.DelayUnits.ClampTenthMs(value * 10); }
+        }
         /// <summary>
         /// 批206: 绑到这台设备上的卡片实际输出声道数 (真实分流时 SinkSpec.OutChannels)。
         /// <para>校准必须按这个声道数播放 —— 旧实现用端点完整 MixFormat 声道数, 与真实输出不同,
@@ -53,7 +65,19 @@ namespace StereoSplitter
         public double MeasuredMs = double.NaN;
         public double Confidence;
         public double SpreadMs;
-        public int SuggestedMs;
+        int suggestedTenthMs;
+        /// <summary>建议延迟（0.1 ms 刻度，批242）。</summary>
+        public int SuggestedTenthMs
+        {
+            get { return suggestedTenthMs; }
+            set { suggestedTenthMs = Model.DelayUnits.ClampTenthMs(value); }
+        }
+        /// <summary>建议延迟（整毫秒兼容属性）。</summary>
+        public int SuggestedMs
+        {
+            get { return (int)Math.Round(suggestedTenthMs / 10.0); }
+            set { suggestedTenthMs = Model.DelayUnits.ClampTenthMs(value * 10); }
+        }
         public bool HasSuggestion;
         /// <summary>
         /// 批199 (审查P3-2): 质量门判定的"读数不稳"说明 (null = 可信)。不稳的路不参与
@@ -101,6 +125,14 @@ namespace StereoSplitter
         public double SpreadDb;
         /// <summary>扫频幅度贴满幅 → 可能削顶, 不给音量建议。</summary>
         public bool Clipped;
+        /// <summary>批246 (P1-3): 本路当前生效的数字残差细调 (dB, ∈ [-6, 0])，用于二次校准对齐基线。</summary>
+        public double FineTrimDb;
+        /// <summary>批244 (审查 C3): 卡片当前是否已静音 —— 已静音的路不参与响度平衡基准、不被自动解除静音。</summary>
+        public bool Muted;
+        /// <summary>批244: 该路在 2.1/多声道低音管理中的分频角色 (Bypass / MainHpf / SubLpf)。</summary>
+        public ChannelFilterRole FilterRole;
+        /// <summary>批244: 2.1 分频段粉红噪声测得的带内传递增益 (dB); NaN = 未测或未启用分频。</summary>
+        public double BandLevelDb = double.NaN;
 
         /// <summary>建议音量百分比 (估算值); 只在 HasVolumeSuggestion 为 true 时有效。</summary>
         public int SuggestedVolumePercent;
@@ -178,7 +210,8 @@ namespace StereoSplitter
         /// 麦克风。空 = 调用方没给回源 (探针直接 new 的场景), 此时只重绘现有表格。
         /// </summary>
         readonly Func<IList<CalibLane>> rescanLanes;
-        readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存
+        readonly Action<string, int> applyDelay;   // (deviceId, delayMs) → 写回卡片并保存 (整毫秒兼容)
+        readonly Action<string, int> applyDelayTenth;   // 批242: (deviceId, delayTenthMs) → 0.1ms 精度写回
         /// <summary>批233: (deviceId, 音量%) → 写回卡片音量并保存。null = 该入口不支持写回音量。</summary>
         readonly CalibVolumeWriter applyVolume;
         /// <summary>
@@ -224,6 +257,16 @@ namespace StereoSplitter
         /// 探针退回"按被测端点混音格式播放"并在结果里写明这处差异。
         /// </summary>
         readonly Func<int> currentCaptureRate;
+        /// <summary>批244: 当前 2.1 低音分频配置回调（用于直连校准后追加分频段粉红噪声响度测量）。</summary>
+        readonly Func<CrossoverSettings> currentCrossover;
+        /// <summary>批244 (审查 L6-1): 将校准窗口日志同步转发到主会话日志，避免关窗后丢失排查记录。</summary>
+        readonly Action<string> hostLog;
+        /// <summary>批247 (P2-5): 应用 2.1 低音极性建议的回调（仅用户点「应用建议值」时触发）。</summary>
+        readonly Action<bool> applySubInvert;
+        /// <summary>批244: 本轮音量平衡是否采用了 2.1 分频段粉红噪声读数。</summary>
+        bool usedBandLoudness;
+        /// <summary>批247 (P2-5): 本轮 2.1 分频区 0°/180° 相位自动判定结果。</summary>
+        PolarityProbeResult polarityResult;
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
@@ -322,6 +365,13 @@ namespace StereoSplitter
             if (currentCaptureRate == null) return 0;
             try { return currentCaptureRate(); } catch { return 0; }
         }
+        /// <summary>批244: 现取当前低音分频配置；回调未提供或异常时退回禁用状态。</summary>
+        CrossoverSettings CrossoverNow()
+        {
+            if (currentCrossover == null) return CrossoverSettings.Disabled;
+            try { return currentCrossover() ?? CrossoverSettings.Disabled; }
+            catch { return CrossoverSettings.Disabled; }
+        }
         /// <summary>本轮测量是否走了分流链路 (探针读)。</summary>
         internal bool MeasuredThroughSplitter { get { return measuredThroughSplitter; } }
 
@@ -329,12 +379,15 @@ namespace StereoSplitter
             bool hostRunning = false, Rectangle parentBounds = default(Rectangle), string captureDeviceId = null,
             Func<IList<CalibLane>> rescanLanes = null, Func<string> currentCaptureId = null,
             Func<int> currentCaptureRate = null, CalibVolumeWriter applyVolume = null,
-            Func<CalibVolumeContext> enterVolumeContext = null)
+            Func<CalibVolumeContext> enterVolumeContext = null, Action<string, int> applyDelayTenth = null,
+            Func<CrossoverSettings> currentCrossover = null, Action<string> hostLog = null,
+            Action<bool> applySubInvert = null)
         {
             if (lanes == null) throw new ArgumentNullException("lanes");
             this.lanes = lanes;
             this.rescanLanes = rescanLanes;
             this.applyDelay = applyDelay;
+            this.applyDelayTenth = applyDelayTenth;
             this.applyVolume = applyVolume;
             this.enterVolumeContext = enterVolumeContext;
             this.outLatencyMs = Math.Max(5, Math.Min(500, outLatencyMs));
@@ -343,6 +396,9 @@ namespace StereoSplitter
             this.captureDeviceId = captureDeviceId;
             this.currentCaptureId = currentCaptureId;
             this.currentCaptureRate = currentCaptureRate;
+            this.currentCrossover = currentCrossover;
+            this.hostLog = hostLog;
+            this.applySubInvert = applySubInvert;
 
             Text = "延迟校准";
             // 批128: 窗口不再挂在 MainForm 之下 —— 主窗口获得焦点时可以盖住校准窗,
@@ -1167,11 +1223,11 @@ namespace StereoSplitter
                 MicLatencyProbe.ReserveSegments + " 段备用），测出每一路「声音到达耳朵」的时间差，再把差值补到较快的那一路。" +
                 "缓冲按当前「延迟」档位测量；测试音会叠在正在播放的音乐上，不必停音乐，" +
                 "但音乐太响时会测不准（程序会直接报错，不会给一个错的值）。" +
-                "若某一路刚被唤醒、读数还在收敛，程序会直接判「预热不足」并要求重测，不会把假读数算进去。");
+                "若某一路刚被唤醒、读数还在收敛，程序会直接判「预热不足」并要求重测，不会把假读数算进去。", false);
             Append("两个按钮各管一件事：「开始校准」逐路直接向目标设备放测试音（就是上面说的校准），" +
                 "测完给出建议值；「分流延迟测量」按下去就直接测 —— 把测试音送回环源、走真实分流链路，" +
                 "所有路一起发声一次测完，只报整条链路的到达总延迟（纯测量，不生成建议值、" +
-                "不改任何设置，也不会临时静音任何一路）。后者需要分流正在运行，否则按下会提示。");
+                "不改任何设置，也不会临时静音任何一路）。后者需要分流正在运行，否则按下会提示。", false);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1231,6 +1287,20 @@ namespace StereoSplitter
                     for (int i = 0; i < fresh.Count; i++) lanes.Add(fresh[i]);
                 }
             }
+            // 批244 (审查 C5): 刷新后卡片当前音量/静音状态可能已变更，重置 volumeApplied 并基于保留的
+            // 响度实测重算建议，避免「保留延迟却丢掉音量建议」或旧 volumeApplied 锁死按钮。
+            volumeApplied = false;
+            volumeSkipNote = null;
+            volumeTargetDb = double.NaN;
+            if (!measuredThroughSplitter)
+            {
+                bool anyMeasuredDb = false;
+                for (int i = 0; i < lanes.Count; i++)
+                {
+                    if (!double.IsNaN(lanes[i].MeasuredDb)) { anyMeasuredDb = true; break; }
+                }
+                if (anyMeasuredDb) ComputeVolumeSuggestions();
+            }
             FillLanes();                 // 行集/列宽/滑条全部按新快照重算
             // 恢复本轮已测读数: 直连轮次逐路写回; 合测轮次各路「合测不分路」+ 表尾链行。
             if (measuredThroughSplitter) MarkAggregateRows();
@@ -1239,8 +1309,8 @@ namespace StereoSplitter
         }
 
         /// <summary>
-        /// 按设备 ID 把旧快照的测量结果搬到新快照 —— 刷新只更新「当前延迟/设备列表」,
-        /// 不动已经测出来的延迟与建议值。抽成静态方法供自检/探针直测。
+        /// 按设备 ID 把旧快照的测量结果搬到新快照 —— 刷新只更新「当前延迟/当前音量/静音/设备列表」,
+        /// 不动已经测出来的延迟与响度实测。抽成静态方法供自检/探针直测。
         /// </summary>
         internal static void CarryMeasurements(IList<CalibLane> fresh, IList<CalibLane> old)
         {
@@ -1255,11 +1325,16 @@ namespace StereoSplitter
                     f.MeasuredMs = o.MeasuredMs;
                     f.Confidence = o.Confidence;
                     f.SpreadMs = o.SpreadMs;
-                    f.SuggestedMs = o.SuggestedMs;
+                    f.SuggestedTenthMs = o.SuggestedTenthMs;
                     f.HasSuggestion = o.HasSuggestion;
                     f.QualityNote = o.QualityNote;
                     f.Converged = o.Converged;
                     f.DispersionNote = o.DispersionNote;
+                    // 批244 (审查 C5): 保留响度实测事实，供 ReloadLanes 按新音量/静音快照重算音量建议。
+                    f.MeasuredDb = o.MeasuredDb;
+                    f.SpreadDb = o.SpreadDb;
+                    f.Clipped = o.Clipped;
+                    f.BandLevelDb = o.BandLevelDb;
                     f.Samples.Clear();
                     for (int k = 0; k < o.Samples.Count; k++) f.Samples.Add(o.Samples[k]);
                     break;
@@ -1324,7 +1399,7 @@ namespace StereoSplitter
                 {
                     CalibLane l = lanes[i];
                     var it = new ListViewItem(l.Display);
-                    it.SubItems.Add(l.CurrentDelayMs + " ms");
+                    it.SubItems.Add(Model.DelayUnits.Format(l.CurrentDelayTenthMs) + " ms");
                     it.SubItems.Add("-");
                     it.SubItems.Add("-");
                     // 批233: 音量列。合测模式所有路一起发声, 分不出单路 → 不给音量建议。
@@ -1361,9 +1436,9 @@ namespace StereoSplitter
             if (i < 0 || i >= lv.Items.Count || i >= lanes.Count) return;
             CalibLane l = lanes[i];
             ListViewItem it = lv.Items[i];
-            it.SubItems[ColDelay].Text = l.CurrentDelayMs + " ms";
+            it.SubItems[ColDelay].Text = Model.DelayUnits.Format(l.CurrentDelayTenthMs) + " ms";
             it.SubItems[ColMeasured].Text = double.IsNaN(l.MeasuredMs) ? "-" : l.MeasuredMs.ToString("0.0") + " ms";
-            it.SubItems[ColSuggest].Text = l.HasSuggestion ? (l.SuggestedMs + " ms")
+            it.SubItems[ColSuggest].Text = l.HasSuggestion ? (Model.DelayUnits.Format(l.SuggestedTenthMs) + " ms")
                 : (l.QualityNote != null ? "不稳·重测" : "-");
             // 批236: 音量在状态之前。
             if (it.SubItems.Count > ColVolume) it.SubItems[ColVolume].Text = VolumeCellText(l);
@@ -1404,8 +1479,10 @@ namespace StereoSplitter
             // 文案保持短: 默认 400 宽下状态列只有 80~90px, 长句会被省略号吃掉。
             if (l.SpreadMs > MaxSuggestSpreadMs) return "不稳 " + l.SpreadMs.ToString("0") + "ms";
             if (!l.HasSuggestion) return "r=" + l.Confidence.ToString("0.00");
-            int diff = l.SuggestedMs - l.CurrentDelayMs;
-            return diff == 0 ? "已对齐" : "需 " + (diff > 0 ? "+" : "") + diff + "ms";
+            int diffT = l.SuggestedTenthMs - l.CurrentDelayTenthMs;
+            if (diffT == 0) return "已对齐";
+            string sign = diffT > 0 ? "+" : "-";
+            return "需 " + sign + Model.DelayUnits.Format(Math.Abs(diffT)) + "ms";
         }
 
         /// <summary>
@@ -1457,7 +1534,7 @@ namespace StereoSplitter
             {
                 int changes = 0;
                 for (int i = 0; i < lanes.Count; i++)
-                    if (lanes[i].HasSuggestion && lanes[i].SuggestedMs != lanes[i].CurrentDelayMs) changes++;
+                    if (lanes[i].HasSuggestion && lanes[i].SuggestedTenthMs != lanes[i].CurrentDelayTenthMs) changes++;
                 lblState.Text = applied
                     ? (hostRunning
                         ? "已写入卡片，新的延迟已生效（分流无需重启）。"
@@ -1496,7 +1573,7 @@ namespace StereoSplitter
             RefreshBalanceButton();
         }
 
-        void Append(string line)
+        void Append(string line, bool mirrorToHost = true)
         {
             if (txtLog.IsDisposed) return;
             // 批129: 每条日志之间空一行 (段间距), 缩小一半的日志框里更易读。
@@ -1508,6 +1585,11 @@ namespace StereoSplitter
             txtLog.SelectionStart = txtLog.TextLength;
             txtLog.SelectionLength = 0;
             txtLog.ScrollToCaret();
+            // 批244 (审查 L6-1): 同步落到主会话日志，关闭校准窗后仍可追溯完整测量数据与拒判原因。
+            if (mirrorToHost && hostLog != null && !string.IsNullOrEmpty(line))
+            {
+                try { hostLog("[校准] " + line); } catch { }
+            }
         }
 
         void Post(Action a)
@@ -1607,6 +1689,7 @@ namespace StereoSplitter
             l.Samples.Clear();
             // 批233: 音量建议与延迟建议同源, 每轮一起清。
             l.MeasuredDb = double.NaN;
+            l.BandLevelDb = double.NaN;
             l.SpreadDb = 0;
             l.Clipped = false;
             l.HasVolumeSuggestion = false;
@@ -1712,6 +1795,7 @@ namespace StereoSplitter
             applied = false;
             volumeApplied = false;
             volumeSkipNote = null;
+            polarityResult = null;
             FillLanes();
 
             runGen++;
@@ -1902,8 +1986,113 @@ namespace StereoSplitter
                 // 批233: 音量建议同样只在直连模式生成 (合测所有路一起发声, 分不出单路)。
                 if (!measuredThroughSplitter)
                 {
+                    // 批244: 2.1 分频开启且存在 LFE 低音路时，追加分频段粉红噪声响度测量，
+                    // 解决普通全频音箱当低音时「宽带扫频响度 ≠ 40~100Hz 实际低音量感」的系统误差。
+                    CrossoverSettings xo = CrossoverNow();
+                    if (xo != null && xo.Enabled && HasActiveSubLane(lanes))
+                    {
+                        PostRun(gen, delegate
+                        {
+                            Append("已开启 2.1 低音分频（" + xo.CutoffHz +
+                                "Hz）：追加分频段粉红噪声响度测量，按各路实际工作频段对齐响度…");
+                        });
+                        for (int i = 0; i < lanes.Count; i++)
+                        {
+                            if (cancel) return;
+                            CalibLane lane = lanes[i];
+                            if (lane.Muted || lane.NoSignal || double.IsNaN(lane.MeasuredMs)) continue;
+                            int row = i;
+                            string roleLabel = lane.FilterRole == ChannelFilterRole.SubLpf
+                                ? "低音 " + (xo.SubsonicHpf ? "40~" : "20~") + xo.CutoffHz + "Hz"
+                                : "主声道 " + (xo.MainHpf ? xo.CutoffHz.ToString() : "20") + "~2000Hz";
+                            PostRun(gen, delegate
+                            {
+                                lblState.Text = "分频段响度测量… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
+                                    lane.Display + "（" + roleLabel + "）";
+                            });
+                            try
+                            {
+                                BandLoudnessResult br = probe.MeasureBandLevel(
+                                    lane.DeviceId, lane.FilterRole, xo, lane.MeasuredMs,
+                                    lane.OutChannels, captureRate);
+                                if (cancel) return;
+                                if (br != null && br.Ok)
+                                {
+                                    lane.BandLevelDb = br.LevelDb;
+                                    if (br.Clipped) lane.Clipped = true;
+                                    PostRun(gen, delegate
+                                    {
+                                        Append(string.Format("[分频响度] {0} ({1}): {2:0.0} dB (SNR {3:0.0} dB){4}",
+                                            lane.Display, roleLabel, br.LevelDb, br.SnrDb,
+                                            br.Clipped ? "；录音削顶" : ""));
+                                    });
+                                }
+                                else
+                                {
+                                    string why = (br != null && !string.IsNullOrEmpty(br.Note)) ? br.Note : "未测到有效信号";
+                                    PostRun(gen, delegate
+                                    {
+                                        Append("[分频响度] " + lane.Display + " (" + roleLabel + "): 跳过 — " + why +
+                                            "（本路不参与分频平衡；其余有效路仍按分频响度平衡）");
+                                    });
+                                }
+                            }
+                            catch (OperationCanceledException) { return; }
+                            catch (Exception ex)
+                            {
+                                if (cancel) return;
+                                PostRun(gen, delegate
+                                {
+                                    Append("[分频响度] " + lane.Display + ": 失败 — " + ex.Message +
+                                        "（本路不参与分频平衡；其余有效路仍按分频响度平衡）");
+                                });
+                            }
+                        }
+                    }
+
                     ComputeSuggestions();
                     ComputeVolumeSuggestions();
+
+                    // 批247 (P2-5): 2.1 分频开启且延迟建议就绪时，自动同播对比 0° 与 180° 分频区叠加响度
+                    if (!cancel && xo != null && xo.Enabled && HasActiveSubLane(lanes))
+                    {
+                        var mainList = new List<CalibLane>();
+                        CalibLane subLane = null;
+                        for (int i = 0; i < lanes.Count; i++)
+                        {
+                            CalibLane l = lanes[i];
+                            if (l.Muted || l.NoSignal || double.IsNaN(l.MeasuredMs)) continue;
+                            if (l.FilterRole == ChannelFilterRole.SubLpf) { if (subLane == null) subLane = l; }
+                            else mainList.Add(l);
+                        }
+                        if (subLane != null && mainList.Count > 0)
+                        {
+                            PostRun(gen, delegate
+                            {
+                                lblState.Text = "2.1 分频区相位自动判定中（对比 0° 与 180° 低音反相）…";
+                            });
+                            PolarityProbeResult pr = probe.MeasureSubPolarity(mainList, subLane, xo, captureRate);
+                            if (!cancel && pr != null)
+                            {
+                                polarityResult = pr;
+                                PostRun(gen, delegate
+                                {
+                                    if (pr.Ok)
+                                    {
+                                        string verdict = pr.Conclusive
+                                            ? (pr.RecommendInvert ? "建议开启「低音反相 180°」" : "建议保持「0° 正常极性」")
+                                            : "两档接近（差 < " + BandLoudnessProbe.MinPolarityMarginDb.ToString("0.0") + " dB），保持当前即可";
+                                        Append(string.Format("[分频相位] 0° 正常={0:0.0} dB vs 180° 反相={1:0.0} dB (差 {2:+0.0;-0.0} dB) → {3}",
+                                            pr.NormalDb, pr.InvertedDb, pr.DiffDb, verdict));
+                                    }
+                                    else if (!string.IsNullOrEmpty(pr.Note))
+                                    {
+                                        Append("[分频相位] 跳过 — " + pr.Note);
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
 
                 PostRun(gen, delegate
@@ -2041,6 +2230,12 @@ namespace StereoSplitter
             return ms;
         }
 
+        /// <summary>批242: 0.1 ms 亚毫秒精度的建议延迟 (单位 0.1 ms, 范围 0..20000)。</summary>
+        internal static int SuggestedDelayTenthMs(double measured, double reference)
+        {
+            return Model.DelayUnits.FromMsExact(reference - measured);
+        }
+
         // ---- 批199 (审查P3-2): 建议值质量门 ----
         // 建议值的基准是"实测最慢的一路"; 若那一路读数抖 (相关低/极差大), 其余各路的
         // 建议会全部继承它的误差 —— 比不校准更歪, 而界面此前只把 r/极差显示出来不参与判定。
@@ -2107,12 +2302,35 @@ namespace StereoSplitter
         /// (扫频直接送进端点, 绕过了路由矩阵), 必须按 20·log10(pct/100) 补回来 ——
         /// 否则"卡片音量 50%"的那一路会被当成比实际响 6dB。</para>
         /// </summary>
+        /// <summary>
+        /// 批246 (P1-3): 计算端点闭环落格后的数字残差细调 (dB, ∈ [-6, 0])。
+        /// <para>当端点实际电平 <paramref name="achievedDb"/> 高于目标 <paramref name="targetDb"/> 超过 0.25dB 时，
+        /// 用纯浮点数字衰减精确吸收该残差，使粗步进蓝牙/USB 端点也能达到 ±0.1dB 级听感平衡。</para>
+        /// </summary>
+        internal static double ComputeResidualTrimDb(double achievedDb, double targetDb)
+        {
+            if (double.IsNaN(achievedDb) || double.IsNaN(targetDb)
+                || double.IsInfinity(achievedDb) || double.IsInfinity(targetDb))
+                return 0.0;
+            double over = achievedDb - targetDb;
+            if (over <= 0.25) return 0.0;
+            double trim = -over;
+            if (trim < -6.0) trim = -6.0;
+            return Math.Round(trim, 2);
+        }
+
         internal static double EffectiveDb(double measuredDb, int volPercent, bool endpointCarrier)
         {
+            return EffectiveDb(measuredDb, volPercent, endpointCarrier, 0.0);
+        }
+
+        internal static double EffectiveDb(double measuredDb, int volPercent, bool endpointCarrier, double fineTrimDb)
+        {
             if (double.IsNaN(measuredDb) || double.IsInfinity(measuredDb)) return double.NaN;
-            if (endpointCarrier) return measuredDb;
+            double trim = Infrastructure.LaneSettingsCodec.ClampFineTrimDb(fineTrimDb);
+            if (endpointCarrier) return measuredDb + trim;
             double g = Math.Max(1, Math.Min(100, volPercent)) / 100.0;
-            return measuredDb + 20.0 * Math.Log10(g);
+            return measuredDb + 20.0 * Math.Log10(g) + trim;
         }
 
         /// <summary>
@@ -2371,7 +2589,7 @@ namespace StereoSplitter
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs) || l.QualityNote != null) continue;
-                l.SuggestedMs = SuggestedDelay(l.MeasuredMs, maxRef);
+                l.SuggestedTenthMs = SuggestedDelayTenthMs(l.MeasuredMs, maxRef);
                 l.HasSuggestion = true;
                 // 夹取提示: 补偿超上限时残余错位必须说出来 (按当前量程不可达, 防将来放大量程)
                 double raw = maxRef - l.MeasuredMs;
@@ -2415,6 +2633,58 @@ namespace StereoSplitter
         /// <para><b>为什么音量 0%、削顶、读数不稳的路连基准都不能参与</b>: 一个偏低的读数会被
         /// 判成"这一路很安静", 目标电平随之被拉低, 结果是其余健康的那些路被冤枉衰减。</para>
         /// </summary>
+        /// <summary>批244: 是否存在至少一路未静音的 LFE 低音通道且整体有效路数 ≥ 2（需要 2.1 分频段响度测量）。</summary>
+        internal static bool HasActiveSubLane(IList<CalibLane> list)
+        {
+            if (list == null) return false;
+            bool hasSub = false;
+            int valid = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                CalibLane l = list[i];
+                if (l == null || l.Muted || l.NoSignal || double.IsNaN(l.MeasuredMs)) continue;
+                valid++;
+                if (l.FilterRole == ChannelFilterRole.SubLpf) hasSub = true;
+            }
+            return hasSub && valid >= 2;
+        }
+
+        /// <summary>批244 (审查 C3): 判断一路是否可参与响度平衡，不可参与时返回说明。</summary>
+        internal static bool LaneEligibleForVolume(CalibLane l, out string skipReason)
+        {
+            skipReason = null;
+            if (l == null) { skipReason = "未测到"; return false; }
+            if (l.Muted) { skipReason = "已静音"; return false; }
+            if (double.IsNaN(l.MeasuredDb)) { skipReason = "未测到"; return false; }
+            if (!l.Converged) { skipReason = "预热不足"; return false; }
+            if (!SuggestionQualityOk(l.Confidence, l.SpreadMs, l.Converged)) { skipReason = "读数不稳"; return false; }
+            if (l.SpreadDb > MaxVolumeTakeSpreadDb) { skipReason = "响度不稳"; return false; }
+            if (l.Clipped) { skipReason = "扫频削顶"; return false; }
+            if (l.CurrentVolumePercent <= 0) { skipReason = "音量为0%"; return false; }
+            return true;
+        }
+
+        /// <summary>批244/248: 存在未静音的低音端且至少 2 路可参与平衡的路具备 2.1 分频段响度时，
+        /// 采用分频段读数；单路（如低音箱 40~150Hz 滚降过大导致 SNR 不足）未测得有效分频响度时，
+        /// 仅跳过该路，不再拖垮其余主声道退回宽带扫频。</summary>
+        internal static bool ShouldUseBandLoudness(IList<CalibLane> list)
+        {
+            if (list == null) return false;
+            int bandValid = 0;
+            bool hasSubLane = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                CalibLane l = list[i];
+                if (l == null) continue;
+                if (l.FilterRole == ChannelFilterRole.SubLpf && !l.Muted) hasSubLane = true;
+                string why;
+                if (!LaneEligibleForVolume(l, out why)) continue;
+                if (double.IsNaN(l.BandLevelDb) || double.IsInfinity(l.BandLevelDb)) continue;
+                bandValid++;
+            }
+            return hasSubLane && bandValid >= 2;
+        }
+
         void ComputeVolumeSuggestions()
         {
             int n = lanes.Count;
@@ -2423,6 +2693,7 @@ namespace StereoSplitter
             var ep = new bool[n];
             var head = new double[n];
             var tol = new double[n];
+            usedBandLoudness = ShouldUseBandLoudness(lanes);
             for (int i = 0; i < n; i++)
             {
                 CalibLane l = lanes[i];
@@ -2461,14 +2732,22 @@ namespace StereoSplitter
                 head[i] = HeadroomDb(pct[i], l.VolumeIsEndpoint, l.VolumeCurrentDb, l.VolumeMaxDb);
                 tol[i] = VolumeToleranceDb(pct[i], l.VolumeIsEndpoint, l.VolumeCurveK);
 
-                if (double.IsNaN(l.MeasuredDb)) { l.VolumeNote = "未测到"; continue; }
-                if (!l.Converged) { l.VolumeNote = "预热不足"; continue; }
-                if (!SuggestionQualityOk(l.Confidence, l.SpreadMs, l.Converged)) { l.VolumeNote = "读数不稳"; continue; }
-                if (l.SpreadDb > MaxVolumeTakeSpreadDb) { l.VolumeNote = "响度不稳"; continue; }
-                if (l.Clipped) { l.VolumeNote = "扫频削顶"; continue; }
-                if (l.CurrentVolumePercent <= 0) { l.VolumeNote = "音量为0%"; continue; }
+                string skipReason;
+                if (!LaneEligibleForVolume(l, out skipReason))
+                {
+                    l.VolumeNote = skipReason;
+                    continue;
+                }
 
-                db[i] = EffectiveDb(l.MeasuredDb, l.CurrentVolumePercent, l.VolumeIsEndpoint);
+                // 批248: 启用 2.1 分频响度时，个别路若未测得有效分频读数，仅跳过该路而非回退全局
+                if (usedBandLoudness && (double.IsNaN(l.BandLevelDb) || double.IsInfinity(l.BandLevelDb)))
+                {
+                    l.VolumeNote = "分频段响度未通过，未参与平衡";
+                    continue;
+                }
+
+                double rawLevelDb = usedBandLoudness ? l.BandLevelDb : l.MeasuredDb;
+                db[i] = EffectiveDb(rawLevelDb, l.CurrentVolumePercent, l.VolumeIsEndpoint, l.FineTrimDb);
             }
 
             double[] delta;
@@ -2507,7 +2786,9 @@ namespace StereoSplitter
                 // 端点要落到的**绝对**目标电平: 写回时端点可能已不在测量时的值上 (停止态会还原),
                 // 只有绝对目标才仍然成立。
                 if (l.VolumeIsEndpoint && !double.IsNaN(l.VolumeCurrentDb))
-                    l.VolumeTargetLevelDb = l.VolumeCurrentDb + delta[i];
+                    l.VolumeTargetLevelDb = l.VolumeCurrentDb
+                        + Infrastructure.LaneSettingsCodec.ClampFineTrimDb(l.FineTrimDb)
+                        + delta[i];
 
                 double want = target - db[i];
                 if (Math.Abs(want) > MaxVolumeTrimDb)
@@ -2533,8 +2814,11 @@ namespace StereoSplitter
                 return;
             }
 
-            Append("平衡音量（同一次测量顺带得到，不额外发声）：比较各路扫频在麦克风处的幅度，只平衡相对差，"
-                + "不改变各路内容本身。");
+            Append(usedBandLoudness
+                ? "平衡音量（2.1 分频段粉红噪声测量）：主箱与低音箱分别按各自实际工作频段测得带内传递增益，"
+                  + "抵消带宽差异后平衡相对响度，不改变各路内容本身。"
+                : "平衡音量（同一次测量顺带得到，不额外发声）：比较各路扫频在麦克风处的幅度，只平衡相对差，"
+                  + "不改变各路内容本身。");
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
@@ -2595,12 +2879,14 @@ namespace StereoSplitter
                     continue;
                 }
                 if (!l.HasSuggestion) continue;
-                int diff = l.SuggestedMs - l.CurrentDelayMs;
-                if (diff != 0) changes++;
+                int diffT = l.SuggestedTenthMs - l.CurrentDelayTenthMs;
+                if (diffT != 0) changes++;
                 // 误差棒: 建议值继承本路实测的不确定度 (±极差/2)
-                Append(string.Format("{0}: 当前 {1} ms → 建议 {2} ms (±{3:0}, {4}{5})",
-                    l.Display, l.CurrentDelayMs, l.SuggestedMs, l.SpreadMs / 2,
-                    diff >= 0 ? "+" : "", diff));
+                string diffSign = diffT >= 0 ? "+" : "-";
+                Append(string.Format("{0}: 当前 {1} ms → 建议 {2} ms (±{3:0.0}, {4}{5})",
+                    l.Display, Model.DelayUnits.Format(l.CurrentDelayTenthMs),
+                    Model.DelayUnits.Format(l.SuggestedTenthMs), l.SpreadMs / 2,
+                    diffSign, Model.DelayUnits.Format(Math.Abs(diffT))));
                 if (l.QualityNote != null) Append("    注: " + l.QualityNote);
             }
             if (suggestSkipNote != null) Append(suggestSkipNote);
@@ -2613,17 +2899,20 @@ namespace StereoSplitter
 
         void ApplySuggestions()
         {
-            if (applyDelay == null) return;
+            if (applyDelay == null && applyDelayTenth == null) return;
             int n = 0;
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
                 if (!l.HasSuggestion) continue;
-                if (l.SuggestedMs == l.CurrentDelayMs) continue;
+                if (l.SuggestedTenthMs == l.CurrentDelayTenthMs) continue;
                 try
                 {
-                    applyDelay(l.DeviceId, l.SuggestedMs);
-                    l.CurrentDelayMs = l.SuggestedMs;
+                    if (applyDelayTenth != null)
+                        applyDelayTenth(l.DeviceId, l.SuggestedTenthMs);
+                    else
+                        applyDelay(l.DeviceId, l.SuggestedMs);
+                    l.CurrentDelayTenthMs = l.SuggestedTenthMs;
                     n++;
                 }
                 catch (Exception ex)
@@ -2638,6 +2927,19 @@ namespace StereoSplitter
             applied = any;
             for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
             Append(n == 0 ? "建议值与当前一致, 无需改动。" : "已写入 " + n + " 路的延迟值。");
+            // 批247 (P2-5): 若本轮得出明确的 2.1 低音极性结论，随「应用建议值」同步写入分频反相开关。
+            if (applySubInvert != null && polarityResult != null && polarityResult.Ok && polarityResult.Conclusive)
+            {
+                try
+                {
+                    applySubInvert(polarityResult.RecommendInvert);
+                    Append("已同步应用 2.1 低音极性建议：低音反相 = " + (polarityResult.RecommendInvert ? "180° (开)" : "0° (关)"));
+                }
+                catch (Exception ex)
+                {
+                    Append("[写入失败] 低音极性: " + ex.Message);
+                }
+            }
             RefreshState();
         }
 

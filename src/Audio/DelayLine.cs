@@ -71,6 +71,8 @@ namespace StereoSplitter
 
         /// <summary>当前目标字节数 (= 稳态时恒定的 FIFO 深度)。</summary>
         public int TargetBytes { get { lock (sync) return targetBytes; } }
+        /// <summary>批247 (P0-2): 当前滞留在延迟线内的真实字节数，供源帧序号端到端对齐计算。</summary>
+        public long BufferedBytes { get { lock (sync) return buffered; } }
 
         /// <summary>
         /// 运行中更换延迟目标 (字节, 必须按整帧对齐)。

@@ -50,6 +50,14 @@ namespace StereoSplitter
             driftMode = mode;
             fixedPpm = Math.Max(-5000, Math.Min(5000, GetInt("FixedRatioPpm", 600)));
 
+            crossover = new CrossoverSettings(
+                enabled: GetInt("CrossoverEnabled", 1) != 0,
+                cutoffHz: GetInt("CrossoverFreqHz", CrossoverSettings.DefaultCutoffHz),
+                mainHpf: GetInt("CrossoverMainHpf", 1) != 0,
+                subsonicHpf: GetInt("CrossoverSubsonic", 1) != 0,
+                invertSubPolarity: GetInt("CrossoverSubInvert", 0) != 0,
+                subGainDb: GetInt("CrossoverSubGainDb", CrossoverSettings.DefaultSubGainDb));
+
             int gain = Math.Max(0, Math.Min(300, GetInt("Gain", 100)));
             volGain.Value = gain;
             lblVolGain.Text = gain + "%";
@@ -188,6 +196,13 @@ namespace StereoSplitter
                 settings.Put("MuteCapture", chkMuteCapture.Checked ? "1" : "0");
                 settings.Put("DriftMode", driftMode.ToString());
                 settings.Put("FixedRatioPpm", fixedPpm.ToString());
+                CrossoverSettings xo = crossover ?? CrossoverSettings.Default;
+                settings.Put("CrossoverEnabled", xo.Enabled ? "1" : "0");
+                settings.Put("CrossoverFreqHz", xo.CutoffHz.ToString());
+                settings.Put("CrossoverMainHpf", xo.MainHpf ? "1" : "0");
+                settings.Put("CrossoverSubsonic", xo.SubsonicHpf ? "1" : "0");
+                settings.Put("CrossoverSubInvert", xo.InvertSubPolarity ? "1" : "0");
+                settings.Put("CrossoverSubGainDb", xo.SubGainDb.ToString());
                 return true;
             }
             catch (Exception ex)

@@ -53,6 +53,15 @@ namespace StereoSplitter
         const int SwitchAfterBase = 6000;   // 约 128 秒 (6000 * 21ms)
         const int ClampWarnBase = 500;      // 约 10.7 秒
         const double KpTransitionBase = 0.02;
+        // 批246/247 (P0-1 偏音根治): 共享组「公共基准 + 逐成员有界微调」。
+        // 实机日志证实两台 USB 音箱 (或蓝牙+USB) 同组时存在几十~数百 ppm 相对速率差，
+        // 仅靠单一共享 ratio 会让左右水位差在数分钟内漂移 9~60ms（产生严重偏音或锯齿波欠载）。
+        // 批244 升级 8-tap Kaiser Sinc 后 10kHz 波动仅 -0.002dB（彻底消除旧 Catmull-Rom 0.27dB 高频差），
+        // 因此可安全引入 ±500ppm (0.87音分，人耳不可闻) 零和 PI 差模微调，锁定起播稳态基线且消除长期相对漂移。
+        internal const double MaxDiffTrim = 0.0005;   // ±500 ppm / 成员（两路最大差模纠正 1000 ppm = 1.0 ms/s）
+        const double KpDiff = 0.015;
+        const double KiDiff = 0.00003;
+        const int BaselineLockUpdatesBase = 100;      // 约 2.1 秒稳态后锁定每路相对基线（保留异构驱动缓冲差）
 
         readonly object sync = new object();
         // 组级削峰用独立的锁: TrimGroup 持它期间会调用各成员的 GroupTrim (各自持自己的
@@ -90,6 +99,12 @@ namespace StereoSplitter
         int updates;
         double ratio = 1.0;
         volatile float ratioOut = 1f;
+        // 批246/247 (P0-1): 逐成员相对基线差模微调状态 (全部在 sync 内更新; ratioOutFor 供音频线程无锁读)
+        readonly double[] baseOffset = new double[MaxMembers];
+        readonly double[] memberInt = new double[MaxMembers];
+        readonly double[] memberTrim = new double[MaxMembers];
+        readonly float[] ratioOutFor = new float[MaxMembers];
+        bool baselineLocked;
 
         int clampStreak;
         double clampStartAvgTotal;
@@ -120,7 +135,11 @@ namespace StereoSplitter
             this.targetSamples = Math.Max(1, targetSamples);
             this.sampleRate = sampleRate;
             this.log = log;
-            for (int i = 0; i < MaxMembers; i++) Volatile.Write(ref active[i], 1);
+            for (int i = 0; i < MaxMembers; i++)
+            {
+                Volatile.Write(ref active[i], 1);
+                ratioOutFor[i] = 1f;
+            }
             // 批223: 呈现门等待上限 = min(200ms, 1.05 × 目标档位)。
             // 1.05 的来历: 先 ready 的那一路从 95% 恢复阈值起涨、等待期间不消费, 涨到
             // OverfillTrigRatio(2.0) 削峰线需要 (2.0 - 0.95) = 1.05 × 目标。在这个上限内
@@ -196,6 +215,10 @@ namespace StereoSplitter
                 err[memberId] = 0;
                 holding[memberId] = false;
                 holdReadyTick[memberId] = 0;   // 批223: 新 provider 不继承旧的就绪标记
+                memberInt[memberId] = 0;
+                memberTrim[memberId] = 0;
+                baseOffset[memberId] = 0;
+                ratioOutFor[memberId] = ratioOut;
             }
         }
 
@@ -214,6 +237,10 @@ namespace StereoSplitter
                 err[memberId] = 0;
                 clampStreak = 0;
                 holdReadyTick[memberId] = 0;   // 批223: 离线成员不得阻塞其它路放行
+                memberInt[memberId] = 0;
+                memberTrim[memberId] = 0;
+                baseOffset[memberId] = 0;
+                ratioOutFor[memberId] = ratioOut;
             }
         }
 
@@ -227,6 +254,10 @@ namespace StereoSplitter
                 holding[memberId] = false;
                 clampStreak = 0;
                 holdReadyTick[memberId] = 0;   // 批223: 重新起播要重新攒就绪
+                memberInt[memberId] = 0;
+                memberTrim[memberId] = 0;
+                baseOffset[memberId] = 0;
+                ratioOutFor[memberId] = ratioOut;
             }
         }
 
@@ -263,6 +294,74 @@ namespace StereoSplitter
                 ratio = r;
                 ratioOut = (float)r;
 
+                // 批246/247 (P0-1): 共享组逐成员差模微调 —— 锁定稳态相对基线，吸收组内设备间相对速率差，
+                // 且强制零和（各活跃成员 trim 均值恒为 0），不干扰公共 ratio 对组平均水位的调节。
+                if (n >= 2)
+                {
+                    bool anyHold = false;
+                    for (int i = 0; i < m; i++)
+                        if (Volatile.Read(ref active[i]) != 0 && holding[i]) { anyHold = true; break; }
+
+                    if (!baselineLocked && !anyHold && updates >= BaselineLockUpdatesBase * n && Math.Abs(avgErr) < 0.25)
+                    {
+                        baselineLocked = true;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0) continue;
+                            double off = err[i] - avgErr;
+                            if (off < -0.5) off = -0.5;
+                            else if (off > 0.5) off = 0.5;
+                            baseOffset[i] = off;
+                            memberInt[i] = 0;
+                            memberTrim[i] = 0;
+                        }
+                    }
+
+                    if (baselineLocked && !anyHold)
+                    {
+                        double sumTrim = 0;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0) continue;
+                            double diffErr = (err[i] - avgErr) - baseOffset[i];
+                            double nextInt = memberInt[i] + (KiDiff / n) * diffErr;
+                            if (nextInt < -MaxDiffTrim) nextInt = -MaxDiffTrim;
+                            else if (nextInt > MaxDiffTrim) nextInt = MaxDiffTrim;
+                            memberInt[i] = nextInt;
+                            double tr = KpDiff * diffErr + nextInt;
+                            if (tr < -MaxDiffTrim) tr = -MaxDiffTrim;
+                            else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
+                            memberTrim[i] = tr;
+                            sumTrim += tr;
+                        }
+                        double meanTrim = sumTrim / n;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0) { ratioOutFor[i] = ratioOut; continue; }
+                            double tr = memberTrim[i] - meanTrim;
+                            if (tr < -MaxDiffTrim) tr = -MaxDiffTrim;
+                            else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
+                            memberTrim[i] = tr;
+                            double rm = r + tr;
+                            if (rm < lo) rm = lo;
+                            else if (rm > hi) rm = hi;
+                            ratioOutFor[i] = (float)rm;
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < m; i++) ratioOutFor[i] = ratioOut;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < m; i++)
+                    {
+                        memberTrim[i] = 0;
+                        ratioOutFor[i] = ratioOut;
+                    }
+                }
+
                 // 触顶诊断 (只报负向): 触顶不一定是故障 -- 回补段会触顶且水位很低。
                 // 真正的失配是触顶持续 10 秒以上且水位未回升。正向触顶是在排水, 属自愈。
                 if (clamped && fastGain && avgErr < 0)
@@ -285,10 +384,35 @@ namespace StereoSplitter
 
         public float Ratio { get { return ratioOut; } }
 
+        /// <summary>批246/247 (P0-1): 指定成员的实际校正比例（公共基准 + 零和差模微调，独立组恒等于 <see cref="Ratio"/>）。</summary>
+        public float RatioFor(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return ratioOut;
+            return Volatile.Read(ref ratioOutFor[memberId]);
+        }
+
         public double RatioPpm
         {
             get { double r; lock (sync) r = ratio; return (r - 1.0) * 1e6; }
         }
+
+        /// <summary>批246/247 (P0-1): 指定成员的实际校正量 (ppm)，供状态行与诊断观测。</summary>
+        public double RatioPpmFor(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return RatioPpm;
+            double r;
+            lock (sync)
+            {
+                r = ratio + memberTrim[memberId];
+                double lo = 1.0 - MaxRatio, hi = 1.0 + MaxRatio;
+                if (r < lo) r = lo;
+                else if (r > hi) r = hi;
+            }
+            return (r - 1.0) * 1e6;
+        }
+
+        /// <summary>相对基线是否已锁定（自检/探针观测用）。</summary>
+        internal bool BaselineLocked { get { lock (sync) return baselineLocked; } }
 
         /// <summary>某成员 holding 状态变化时通知本组。</summary>
         public void NotifyHolding(int memberId, bool isHolding)
@@ -437,6 +561,63 @@ namespace StereoSplitter
         /// <paramref name="floorFrames"/> = 安全下限, 不把刚起播的这一路削到可能欠载。</para>
         /// <para>返回应丢弃的帧数 (0 = 不削)。</para>
         /// </summary>
+        /// <summary>
+        /// 批242: 起播一次性帧级齐步 —— 纯计算，不碰任何缓冲，便于自检。
+        /// <para>背景 (12-07 实测 §3.3): <c>AudioEngine</c> 顺序调用各路 <c>WasapiOut.Play()</c>，
+        /// 各端点首包拉取时机不同，会在启动瞬间固化 2~9ms 的静态水位差（该差值不在校准读数里，
+        /// 共享时钟组也无法靠公共 ratio 消除）。在起播稳定后对水位偏高的路做一次等量齐步削帧，
+        /// 可把起播随机错位压到 1ms 以内。</para>
+        /// <para>返回每路应丢弃的帧数 (0 = 不削)。只对超过 <paramref name="minTriggerFrames"/> 的偏高路削帧，
+        /// 且严格受 <paramref name="floorFrames"/> 安全下限保护。</para>
+        /// </summary>
+        public static int[] ComputeStartupAlignDrops(int[] bufferedFrames, int floorFrames, int minTriggerFrames)
+        {
+            if (bufferedFrames == null || bufferedFrames.Length == 0) return new int[0];
+            var drops = new int[bufferedFrames.Length];
+            int minFrames = int.MaxValue;
+            int valid = 0;
+            for (int i = 0; i < bufferedFrames.Length; i++)
+            {
+                if (bufferedFrames[i] > 0)
+                {
+                    valid++;
+                    if (bufferedFrames[i] < minFrames) minFrames = bufferedFrames[i];
+                }
+            }
+            if (valid < 2 || minFrames == int.MaxValue) return drops;
+
+            int trigger = minTriggerFrames < 1 ? 1 : minTriggerFrames;
+            for (int i = 0; i < bufferedFrames.Length; i++)
+            {
+                int mine = bufferedFrames[i];
+                if (mine <= 0) continue;
+                if (mine - minFrames < trigger) continue;
+                drops[i] = ComputeRebuildAlignDrop(mine, minFrames, floorFrames);
+            }
+            return drops;
+        }
+
+        /// <summary>
+        /// 批247 (P0-2): 基于延迟归一化源捕获帧序号的单路重建对齐计算。
+        /// <para><paramref name="mineNormHead"/> 落后于组内健康成员 <paramref name="othersMaxNormHead"/>
+        /// 时，返回应从刚重建路丢弃的帧数（严格受 <paramref name="floorFrames"/> 安全下限保护）。
+        /// 当延迟线均已攒满时等价于 <see cref="ComputeRebuildAlignDrop"/>，但延迟线未满或异构延迟时更精确。</para>
+        /// </summary>
+        public static int ComputeFrameSeqRebuildDrop(long mineNormHead, long othersMaxNormHead,
+            int mineBufferedFrames, int floorFrames)
+        {
+            if (mineBufferedFrames <= 0) return 0;
+            long lag = othersMaxNormHead - mineNormHead;
+            if (lag <= 0) return 0;
+            int drop = lag > int.MaxValue ? int.MaxValue : (int)lag;
+            if (floorFrames > 0 && mineBufferedFrames - drop < floorFrames)
+            {
+                drop = mineBufferedFrames - floorFrames;
+                if (drop <= 0) return 0;
+            }
+            return drop;
+        }
+
         public static int ComputeRebuildAlignDrop(int mineFrames, int othersMinFrames, int floorFrames)
         {
             // 没有可参考的成员 (其它路都停用/挂起) → 无从对齐, 宁可留着偏差也不能瞎削。

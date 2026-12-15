@@ -106,7 +106,16 @@ namespace StereoSplitter
                 CaseClipPeakFormat,
                 CaseClipMoveWiring,
                 CaseDpiRescale,
-                CaseLogHeaderCompact     // 批238: 放大1.5倍回原尺寸 (26/9F), 保留单次缩放修复
+                CaseLogHeaderCompact,    // 批238: 放大1.5倍回原尺寸 (26/9F), 保留单次缩放修复
+                CaseCrossoverFilter,     // 批241: 2.1 LR4 软分频 + 40Hz 次声波保护 + Sub 极性反转
+                CaseSyncAlignAndSubMsDelay, // 批242: 2.1 FL/FR 共享时钟组 + 起播帧齐步 + 0.1ms 亚毫秒延迟
+                CaseLowLatencyTuner,     // 批243: 低延迟捕获缓冲 + MMCSS Pro Audio + 蓝牙保底与节拍定标
+                CaseSincResamplerAndCalib21, // 批244: 8-tap Kaiser Sinc 重采样 + 2.1 分频段响度校准 + B3/C3/C5/L6-1
+                CaseSubBoostAndSkewAudit, // 批245: 低音增益补偿(+3/+6/+9dB) + 150Hz 分频 + 4 项偏音/对齐缺陷回归
+                CaseBalanceAndDiffTrim246, // 批246: 端点左右平衡巡检 + 粗步进数字残差细调 + 共享组差模微调消锯齿波
+                CaseFrameSeqAndPolarity247, // 批247: 源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5)
+                CaseBandNormAndPartialFallback248, // 批248: 2.1 低音测试信号滤波后重归一化 + 单路 SNR 不足部分降级
+                CaseVolumeSliderRelativeDrag       // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
             };
 
             int aborted = 0;
@@ -1542,8 +1551,14 @@ namespace StereoSplitter
             int maxDiff500, endDiff500;
             long trims500, under500;
             SimulateSharedGroupDrift(500, 180, out maxDiff500, out endDiff500, out trims500, out under500);
-            Check("对照组: 人为 500ppm 速率差必须发散 (>20ms, 实测最大 " + maxDiff500 + "ms) —— 门槛有区分力",
-                maxDiff500 > 20);
+            Check("批246 差模微调吸收 500ppm 异构差 (≤10ms, 实测最大 " + maxDiff500 + "ms)",
+                maxDiff500 <= 10 && trims500 == 0 && under500 == 0);
+
+            int maxDiff1500, endDiff1500;
+            long trims1500, under1500;
+            SimulateSharedGroupDrift(1500, 180, out maxDiff1500, out endDiff1500, out trims1500, out under1500);
+            Check("对照组: 超出 ±500ppm 差模上限的 1500ppm 速率差必须发散 (>20ms, 实测最大 " + maxDiff1500 + "ms) —— 门槛有区分力",
+                maxDiff1500 > 20);
         }
 
         /// <summary>
@@ -4139,6 +4154,731 @@ namespace StereoSplitter
             {
                 Check("源码接线读取成功 (" + ex.GetType().Name + ")", false);
             }
+        }
+
+        /// <summary>
+        /// 批241: 2.1 / 多声道 LR4 分频器 + 40Hz 次声波高通保护 + 低音极性反转 + 路由角色编译。
+        /// </summary>
+        static void CaseCrossoverFilter()
+        {
+            Begin("2.1 LR4 分频器与低音管理");
+            const int sr = 48000;
+            var lr4NoSub = new CrossoverSettings(true, 100, true, false, false);
+            var lr4WithSub = new CrossoverSettings(true, 100, true, true, false);
+            var lr4Invert = new CrossoverSettings(true, 100, true, false, true);
+
+            // 辅助: 给单频正弦稳态激励 (前 0.5s 过瞬态, 后 0.5s 测 RMS), 返回 (lpfDb, hpfDb, sumDb)
+            Func<double, CrossoverSettings, double[]> measure = (freqHz, cfg) =>
+            {
+                var lpf = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, cfg);
+                var hpf = new ChannelCrossover(ChannelFilterRole.MainHpf, sr, cfg);
+                int warmup = sr / 2;
+                int eval = sr / 2;
+                double w = 2.0 * Math.PI * freqHz / sr;
+                double sqIn = 0, sqL = 0, sqH = 0, sqSum = 0;
+                for (int i = 0; i < warmup + eval; i++)
+                {
+                    float x = (float)Math.Sin(w * i);
+                    float yl = lpf.Process(x);
+                    float yh = hpf.Process(x);
+                    if (i >= warmup)
+                    {
+                        sqIn += x * x;
+                        sqL += yl * yl;
+                        sqH += yh * yh;
+                        double s = yl + yh;
+                        sqSum += s * s;
+                    }
+                }
+                double refRms = Math.Sqrt(sqIn / eval);
+                Func<double, double> toDb = sq =>
+                {
+                    double rms = Math.Sqrt(sq / eval) / refRms;
+                    return rms <= 1e-12 ? -240.0 : 20.0 * Math.Log10(rms);
+                };
+                return new[] { toDb(sqL), toDb(sqH), toDb(sqSum) };
+            };
+
+            // 1) LR4 在分频点 (100Hz): LPF≈-6.02dB, HPF≈-6.02dB, 同相叠加≈0dB
+            double[] atFc = measure(100.0, lr4NoSub);
+            Check("LR4 100Hz 分频点 LPF≈-6.02dB (" + atFc[0].ToString("0.00") + ")", Math.Abs(atFc[0] - (-6.02)) < 0.15);
+            Check("LR4 100Hz 分频点 HPF≈-6.02dB (" + atFc[1].ToString("0.00") + ")", Math.Abs(atFc[1] - (-6.02)) < 0.15);
+            Check("LR4 100Hz 同相叠加平坦≈0dB (" + atFc[2].ToString("0.00") + ")", Math.Abs(atFc[2]) < 0.10);
+
+            // 2) 全频段扫频: LR4 LPF + HPF 全通叠加波动 < 0.1dB (相位与群延迟全频一致)
+            double[] freqs = { 30, 50, 80, 100, 150, 400, 1000, 4000 };
+            double maxSumErr = 0;
+            for (int i = 0; i < freqs.Length; i++)
+            {
+                double[] r = measure(freqs[i], lr4NoSub);
+                double err = Math.Abs(r[2]);
+                if (err > maxSumErr) maxSumErr = err;
+            }
+            Check("LR4 全频段 LPF+HPF 合成平坦度 < 0.10dB (实测 " + maxSumErr.ToString("0.000") + "dB)", maxSumErr < 0.10);
+
+            // 3) 阻带衰减: 低音箱 1kHz 人声中频衰减 ≥ 75dB; 主声道 25Hz 衰减 ≥ 46dB
+            double[] at1k = measure(1000.0, lr4NoSub);
+            double[] at25 = measure(25.0, lr4NoSub);
+            Check("Sub LPF 1kHz 阻带衰减 ≥ 75dB (" + at1k[0].ToString("0.0") + "dB)", at1k[0] <= -75.0);
+            Check("Main HPF 25Hz 阻带衰减 ≥ 46dB (" + at25[1].ToString("0.0") + "dB)", at25[1] <= -46.0);
+
+            // 4) 40Hz 次声波保护: 15Hz 明显衰减, 80Hz 通带基本无损
+            double[] sub15 = measure(15.0, lr4WithSub);
+            double[] sub80On = measure(80.0, lr4WithSub);
+            double[] sub80Off = measure(80.0, lr4NoSub);
+            Check("40Hz 保护在 15Hz 衰减 ≥ 16dB (" + sub15[0].ToString("0.0") + "dB)", sub15[0] <= -16.0);
+            Check("40Hz 保护在 80Hz 额外损耗 < 0.8dB (" + (sub80Off[0] - sub80On[0]).ToString("0.00") + "dB)",
+                (sub80Off[0] - sub80On[0]) < 0.8);
+
+            // 5) 低音反相 (180°): 逐样本严格取反, 分频点相加深度抵消
+            var fPos = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, lr4NoSub);
+            var fNeg = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, lr4Invert);
+            double maxPolErr = 0;
+            for (int i = 0; i < 1000; i++)
+            {
+                float x = (float)Math.Sin(2.0 * Math.PI * 100.0 * i / sr);
+                double e = Math.Abs(fPos.Process(x) + fNeg.Process(x));
+                if (e > maxPolErr) maxPolErr = e;
+            }
+            double[] atFcInv = measure(100.0, lr4Invert);
+            Check("低音 180° 反相逐样本互为相反数", maxPolErr < 1e-6);
+            Check("低音反相后 100Hz 处与 HPF 深度抵消 (<-40dB, 实测 " + atFcInv[2].ToString("0.0") + "dB)", atFcInv[2] < -40.0);
+
+            // 6) 路由编译角色分配: 立体声全 Bypass / 2.1 按角色 / 无 LFE 绑定不误切 / 混用全频 Bypass
+            bool dc;
+            var mStereo = LaneRouting.Build(new[] { Lane("FL", "dA", 0, 100), Lane("FR", "dB", 0, 100) },
+                1, 2, null, null, out dc);
+            mStereo.Crossover = CrossoverSettings.Default;
+            var cStereo = mStereo.Compile(mStereo.SinkSpecs, 2);
+            Check("立体声规格全 Bypass",
+                cStereo.SinkFilterRoles[0][0] == ChannelFilterRole.Bypass
+                && cStereo.SinkFilterRoles[1][0] == ChannelFilterRole.Bypass);
+
+            var m21 = LaneRouting.Build(new[]
+            {
+                Lane("FL", "dA", 0, 100),
+                Lane("FR", "dB", 0, 100),
+                Lane("LFE", "dC", 0, 100)
+            }, 2, 2, null, null, out dc);
+            m21.Crossover = CrossoverSettings.Default;
+            var c21 = m21.Compile(m21.SinkSpecs, 2);
+            Check("2.1 启用分频: FL/FR=MainHpf, LFE=SubLpf",
+                c21.SinkFilterRoles[0][0] == ChannelFilterRole.MainHpf
+                && c21.SinkFilterRoles[1][0] == ChannelFilterRole.MainHpf
+                && c21.SinkFilterRoles[2][0] == ChannelFilterRole.SubLpf);
+
+            m21.Crossover = new CrossoverSettings(true, 100, false, true, false);
+            var c21NoHpf = m21.Compile(m21.SinkSpecs, 2);
+            Check("2.1 关闭主声道高通: FL/FR=Bypass, LFE=SubLpf",
+                c21NoHpf.SinkFilterRoles[0][0] == ChannelFilterRole.Bypass
+                && c21NoHpf.SinkFilterRoles[1][0] == ChannelFilterRole.Bypass
+                && c21NoHpf.SinkFilterRoles[2][0] == ChannelFilterRole.SubLpf);
+
+            m21.Crossover = CrossoverSettings.Disabled;
+            var c21Off = m21.Compile(m21.SinkSpecs, 2);
+            Check("2.1 关闭总分频: 全 Bypass",
+                c21Off.SinkFilterRoles[0][0] == ChannelFilterRole.Bypass
+                && c21Off.SinkFilterRoles[2][0] == ChannelFilterRole.Bypass);
+
+            var m21NoLfe = LaneRouting.Build(new[] { Lane("FL", "dA", 0, 100), Lane("FR", "dB", 0, 100) },
+                2, 2, null, null, out dc);
+            m21NoLfe.Crossover = CrossoverSettings.Default;
+            var c21NoLfe = m21NoLfe.Compile(m21NoLfe.SinkSpecs, 2);
+            Check("2.1 未绑低音箱时 FL/FR 不被误高通",
+                c21NoLfe.SinkFilterRoles[0][0] == ChannelFilterRole.Bypass
+                && c21NoLfe.SinkFilterRoles[1][0] == ChannelFilterRole.Bypass);
+
+            // 同物理声道混入 FL + LFE → 保持全频 Bypass
+            var mMix = new RoutingModel { Crossover = CrossoverSettings.Default };
+            mMix.Channels.Add(new LogicalChannel("FL", "左", ChannelKind.FL, new SourceTap(0, 1f)));
+            mMix.Channels.Add(new LogicalChannel("LFE", "低音", ChannelKind.LFE, new SourceTap(0, 0.35f)));
+            mMix.SinkSpecs.Add(new SinkSpec("s0", "[0]", "dA", 1, 0));
+            mMix.Bindings.Add(new ChannelBinding("FL", "s0", 0, 1f));
+            mMix.Bindings.Add(new ChannelBinding("LFE", "s0", 0, 1f));
+            var cMix = mMix.Compile(mMix.SinkSpecs, 2);
+            Check("同物理声道混入 FL+LFE 保持 Bypass", cMix.SinkFilterRoles[0][0] == ChannelFilterRole.Bypass);
+
+            // 7) SinkFilterBank: SameConfig 判等 + 交错 2ch 独立滤波互不串扰
+            var roles2 = new[] { ChannelFilterRole.MainHpf, ChannelFilterRole.SubLpf };
+            var bank = new SinkFilterBank(sr, roles2, lr4NoSub);
+            Check("SinkFilterBank 同配置 SameConfig=true (热更新保留状态)", bank.SameConfig(sr, roles2, lr4NoSub));
+            Check("SinkFilterBank 改频点 SameConfig=false", !bank.SameConfig(sr, roles2, new CrossoverSettings(true, 120, true, false, false)));
+            var buf = new float[sr * 2];
+            for (int f = 0; f < sr; f++)
+            {
+                float s1k = (float)Math.Sin(2.0 * Math.PI * 1000.0 * f / sr);
+                buf[f * 2] = s1k;
+                buf[f * 2 + 1] = s1k;
+            }
+            bank.ProcessInterleaved(buf, sr, 2);
+            double p0Sq = 0, p1Sq = 0;
+            for (int f = sr / 2; f < sr; f++) { p0Sq += buf[f * 2] * buf[f * 2]; p1Sq += buf[f * 2 + 1] * buf[f * 2 + 1]; }
+            double p0Rms = Math.Sqrt(p0Sq / (sr / 2)), p1Rms = Math.Sqrt(p1Sq / (sr / 2));
+            Check("交错 2ch 独立滤波: p0(HPF) 1kHz 直通、p1(LPF) 1kHz 被滤除",
+                p0Rms > 0.68 && p1Rms < 1e-3);
+        }
+
+        /// <summary>
+        /// 批242: 2.1 精细时钟分组 (FL/FR 共享 g0、纯 LFE 独立) + 起播帧齐步纯计算 +
+        /// 0.1ms 亚毫秒延迟精度 (字节换算 / 编解码 / 校准建议 / 批处理上限)。
+        /// </summary>
+        static void CaseSyncAlignAndSubMsDelay()
+        {
+            Begin("2.1 时钟分组 / 起播帧齐步 / 0.1ms 延迟精度");
+
+            // 1) 2.1 三台设备 (FL=dA, FR=dB, LFE=dC): FL/FR 共享 g0, 纯 LFE 独立 ""
+            bool dc;
+            var m21 = LaneRouting.Build(new[]
+            {
+                Lane("FL", "dA", 0, 100),
+                Lane("FR", "dB", 0, 100),
+                Lane("LFE", "dC", 0, 100)
+            }, 2, 2, null, null, out dc);
+            Check("2.1 三设备: FL/FR 共享 g0",
+                m21.SinkSpecs[0].ClockGroupId == "g0" && m21.SinkSpecs[1].ClockGroupId == "g0");
+            Check("2.1 三设备: 纯 LFE 独立成组", m21.SinkSpecs[2].ClockGroupId == "");
+
+            // 2.1 两台设备 (FL+FR=dA, LFE=dB): dA 独享 g0 (1 成员等价独立), dB 独立 ""
+            var m21Two = LaneRouting.Build(new[]
+            {
+                Lane("FL", "dA", 0, 100),
+                Lane("FR", "dA", 0, 100),
+                Lane("LFE", "dB", 0, 100)
+            }, 2, 2, null, null, out dc);
+            Check("2.1 两设备: LFE 独立成组", m21Two.SinkSpecs.Count == 2 && m21Two.SinkSpecs[1].ClockGroupId == "");
+
+            // 2) 起播一次性帧级齐步纯计算 (48kHz, 目标 4800 帧=100ms, 安全下限 2400 帧=50ms, 触发阈值 48 帧=1ms)
+            int[] d1 = ClockGroup.ComputeStartupAlignDrops(new[] { 4800, 5232, 4820 }, 2400, 48);
+            Check("起播齐步: 偏高 9ms 路被精确削掉 432 帧", d1[0] == 0 && d1[1] == 432);
+            Check("起播齐步: <1ms 微小抖动 (20 帧) 不动刀", d1[2] == 0);
+
+            int[] dFloor = ClockGroup.ComputeStartupAlignDrops(new[] { 1000, 3000 }, 2400, 48);
+            Check("起播齐步: 受安全下限保护只削到 floor (3000→2400, 丢 600)", dFloor[0] == 0 && dFloor[1] == 600);
+
+            int[] dSingle = ClockGroup.ComputeStartupAlignDrops(new[] { 4800, 0 }, 2400, 48);
+            Check("起播齐步: 不足 2 路活跃成员不削", dSingle[0] == 0 && dSingle[1] == 0);
+
+            // 3) 0.1ms 延迟字节换算 (48kHz, 2ch float32 => blockAlign=8)
+            var wf48 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+            Check("48kHz 0.1ms = 5 帧 (40 字节)", SinkRuntime.BytesOfTenthMs(wf48, 1) == 5 * 8);
+            Check("48kHz 1.0ms = 48 帧 (384 字节)", SinkRuntime.BytesOfTenthMs(wf48, 10) == 48 * 8);
+            Check("48kHz 12.5ms = 600 帧 (4800 字节)", SinkRuntime.BytesOfTenthMs(wf48, 125) == 600 * 8);
+            Check("48kHz 0.0ms = 0 字节", SinkRuntime.BytesOfTenthMs(wf48, 0) == 0);
+
+            // 4) 0.1ms 延迟单位格式化 & ini 往返 (兼容整数与小数)
+            Check("DelayUnits.Format 整数不带小数 / 小数保留 1 位",
+                Model.DelayUnits.Format(0) == "0"
+                && Model.DelayUnits.Format(1800) == "180"
+                && Model.DelayUnits.Format(123) == "12.3");
+            var st = new SettingsStore(Path.Combine(Path.GetTempPath(), "st-delay-242.ini"));
+            var cardsIn = new List<OutputCardModel>
+            {
+                new OutputCardModel { DeviceId = "dA", DelayTenthMs = 123, Volume = 100 },
+                new OutputCardModel { DeviceId = "dB", DelayMs = 45, Volume = 100 }
+            };
+            cardsIn[0].Slots.Add(new ChannelSlot { ChannelKey = "FL", Volume = 100 });
+            cardsIn[1].Slots.Add(new ChannelSlot { ChannelKey = "FR", Volume = 100 });
+            LaneSettingsCodec.Encode(st, cardsIn);
+            var cardsOut = new List<OutputCardModel>();
+            LaneSettingsCodec.Decode(st, cardsOut);
+            Check("ini 往返保留 12.3ms 与 45ms",
+                cardsOut.Count == 2 && cardsOut[0].DelayTenthMs == 123 && cardsOut[1].DelayTenthMs == 450);
+
+            // 5) 校准 0.1ms 建议与 DelayBatch 0.1ms 上限
+            Check("SuggestedDelayTenthMs(100.0, 112.34) == 123 (12.3ms)",
+                LatencyCalibrationForm.SuggestedDelayTenthMs(100.0, 112.34) == 123);
+            Check("SuggestedDelayTenthMs 上限钳制 20000 (2000.0ms)",
+                LatencyCalibrationForm.SuggestedDelayTenthMs(0.0, 2500.0) == 20000);
+            int gotTenth = -1;
+            var rTenth = new List<DelayBatch.Route>
+            {
+                new DelayBatch.Route
+                {
+                    Key = "s0",
+                    CurrentMs = 0,
+                    MaxTarget = DelayBatch.MaxTenthMs,
+                    Validate = delegate { return true; },
+                    Commit = delegate(int v) { gotTenth = v; return true; }
+                }
+            };
+            var resTenth = DelayBatch.Apply(rTenth, new Dictionary<string, int> { { "s0", 12345 } }, null);
+            Check("DelayBatch 按 0.1ms 上限正确提交 1234.5ms (12345)", resTenth.Ok && gotTenth == 12345);
+        }
+
+        /// <summary>
+        /// 批243: 低延迟环回缓冲定标 / 蓝牙自动保底 / 捕获节拍自适应下限 / 预拉取余量缩放 / MMCSS 安全调用。
+        /// </summary>
+        static void CaseLowLatencyTuner()
+        {
+            Begin("批243 低延迟捕获定标 / 蓝牙保底 / MMCSS 提权");
+
+            // 1) 五档软件延迟预估: 标准 160 / 低 120 (兼容不变), 极低 75 / 超低 50 / 极限 37
+            Check("标准/低 档保持 100/80ms (总预估 160/120ms)",
+                AudioEngine.DriftTargetMs(100, 50) == 100 && AudioEngine.EstimatedTotalMs(100, 50) == 160
+                && AudioEngine.DriftTargetMs(50, 30) == 80 && AudioEngine.EstimatedTotalMs(50, 30) == 120);
+            Check("极低/超低/极限 有线档降至 45/30/22ms (总预估 75/50/37ms)",
+                AudioEngine.DriftTargetMs(25, 20) == 45 && AudioEngine.EstimatedTotalMs(25, 20) == 75
+                && AudioEngine.DriftTargetMs(15, 10) == 30 && AudioEngine.EstimatedTotalMs(15, 10) == 50
+                && AudioEngine.DriftTargetMs(5, 5) == 22 && AudioEngine.EstimatedTotalMs(5, 5) == 37);
+
+            // 2) 环回捕获缓冲时长: 压缩至 16~40ms (替代 NAudio 固定 100ms)
+            Check("捕获缓冲按档位收紧 (40/30/20/20/16ms)",
+                LatencyTuner.CaptureBufferMs(100, 50) == 40
+                && LatencyTuner.CaptureBufferMs(50, 30) == 30
+                && LatencyTuner.CaptureBufferMs(25, 20) == 20
+                && LatencyTuner.CaptureBufferMs(15, 10) == 20
+                && LatencyTuner.CaptureBufferMs(5, 5) == 16);
+            Check("LowLatencyLoopbackCapture.ClampBufferMs 钳制 [16, 100]",
+                LowLatencyLoopbackCapture.ClampBufferMs(5) == 16
+                && LowLatencyLoopbackCapture.ClampBufferMs(200) == 100);
+
+            // 3) 蓝牙自动保底 ≥80ms, 且不拖累纯有线组合
+            Check("纯有线极限档保持 22ms", LatencyTuner.EffectiveDriftTargetMs(5, 5, false) == 22);
+            Check("含蓝牙极限档自动抬升至 80ms", LatencyTuner.EffectiveDriftTargetMs(5, 5, true) == 80);
+            Check("含蓝牙标准档保持 100ms 不降反升", LatencyTuner.EffectiveDriftTargetMs(100, 50, true) == 100);
+
+            // 4) 捕获节拍自适应安全下限 (如 HDMI 实测 35ms 交货间隙)
+            Check("实测 10ms 节拍不抬升超低 30ms 档",
+                LatencyTuner.EffectiveDriftTargetMs(15, 10, false, 10.0) == 30);
+            int hdmiFloor = LatencyTuner.EffectiveDriftTargetMs(15, 10, false, 35.0);
+            Check("实测 35ms 大块捕获自动抬升安全下限 (" + hdmiFloor + "ms ≥ 61ms)", hdmiFloor >= 61 && hdmiFloor <= 100);
+
+            // 5) 预拉取余量随档位缩放, 填充目标恒低于 2× 削峰线
+            int[] targets = { 100, 80, 45, 30, 22 };
+            bool guardSafe = true;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                int g = LatencyTuner.PrePullGuardMsFor(targets[i]);
+                if (targets[i] + g >= targets[i] * 2) guardSafe = false;
+            }
+            Check("五档起播填充目标恒低于 2× 削峰线", guardSafe
+                && LatencyTuner.PrePullGuardMsFor(100) == 40
+                && LatencyTuner.PrePullGuardMsFor(22) == 15);
+
+            // 6) CaptureCadenceTracker 节拍统计
+            var trk = new CaptureCadenceTracker();
+            long freq = System.Diagnostics.Stopwatch.Frequency;
+            long step10 = freq / 100;   // 10ms
+            bool done = false;
+            for (int i = 0; i <= CaptureCadenceTracker.WindowSize; i++)
+                done = trk.NoteTick(1000000L + i * step10);
+            double med, p95;
+            trk.Summarize(out med, out p95);
+            Check("CaptureCadenceTracker 20 次 10ms 间隔统计准确",
+                done && Math.Abs(med - 10.0) < 0.2 && Math.Abs(p95 - 10.0) < 0.2);
+
+            // 7) MMCSS 提权在当前线程安全可逆 (不抛异常)
+            IntPtr h = MmcssThreadBoost.TryBoostCurrentThread();
+            bool reverted = h == IntPtr.Zero || MmcssThreadBoost.TryRevert(h);
+            Check("MMCSS Pro Audio 提权/归还安全无异常", reverted);
+        }
+
+        // ---- 批244: 8-tap Kaiser Sinc 重采样 + 2.1 分频段粉红噪声响度校准 + B3/C3/C5/L6-1 ----
+        static void CaseSincResamplerAndCalib21()
+        {
+            Begin("批244 8-tap Kaiser Sinc 重采样 / 2.1 分频段响度校准 / B3+C3+C5+L6-1");
+
+            // 1) SincResampler 数学特性: t=0 精确直通, DC 增益 1.0, 10kHz@48kHz 半采样最差衰减 < 0.05dB
+            float pass0 = SincResampler.Interpolate(-1f, 0.2f, 0.4f, 0.777f, 0.1f, -0.3f, 0.5f, -0.8f, 0.0);
+            float dcHalf = SincResampler.Interpolate(1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 0.5);
+            Check("SincResampler t=0 逐位直通且 DC=1.0",
+                pass0 == 0.777f && Math.Abs(dcHalf - 1.0f) < 1e-5f);
+
+            const int sr = 48000;
+            const double f10k = 10000.0;
+            double omega = 2.0 * Math.PI * f10k / sr;
+            double sumOutSq = 0.0, sumRefSq = 0.0, maxErr10k = 0.0;
+            // 240 样本 = 50 个精确 10kHz 周期 (@48kHz)，用 RMS 比消除采样栅格峰值截断误差
+            for (int n = 10; n < 250; n++)
+            {
+                float y = SincResampler.Interpolate(
+                    (float)Math.Sin(omega * (n - 3)), (float)Math.Sin(omega * (n - 2)),
+                    (float)Math.Sin(omega * (n - 1)), (float)Math.Sin(omega * n),
+                    (float)Math.Sin(omega * (n + 1)), (float)Math.Sin(omega * (n + 2)),
+                    (float)Math.Sin(omega * (n + 3)), (float)Math.Sin(omega * (n + 4)),
+                    0.5);
+                double exact = Math.Sin(omega * (n + 0.5));
+                sumOutSq += (double)y * y;
+                sumRefSq += exact * exact;
+                double err = Math.Abs(y - exact);
+                if (err > maxErr10k) maxErr10k = err;
+            }
+            double droop10kDb = 20.0 * Math.Log10(Math.Sqrt(sumOutSq / sumRefSq));
+            Check("10kHz@48kHz 半采样最差通带波动 < ±0.02dB (实测 " + droop10kDb.ToString("0.000") + "dB，最大波形误差 " + maxErr10k.ToString("0.0000") + "，旧 Catmull-Rom -0.27dB)",
+                Math.Abs(droop10kDb) < 0.02 && maxErr10k < 0.005);
+
+            // 2) 2.1 分频段粉红噪声响度: 主箱 (100~2000Hz) 与低音箱 (40~100Hz) 灵敏度一致时实测差 < 0.2dB
+            CrossoverSettings xo = CrossoverSettings.Default;
+            double refMain, refSub;
+            float[] sigMain = BandLoudnessProbe.BuildBandTestSignal(sr, BandLoudnessProbe.SignalSeconds,
+                ChannelFilterRole.MainHpf, xo, out refMain);
+            float[] sigSub = BandLoudnessProbe.BuildBandTestSignal(sr, BandLoudnessProbe.SignalSeconds,
+                ChannelFilterRole.SubLpf, xo, out refSub);
+            var quiet = new float[(int)(sr * BandLoudnessProbe.NoiseFloorSeconds)];
+            for (int i = 0; i < quiet.Length; i++) quiet[i] = (i % 2 == 0 ? 1e-5f : -1e-5f);
+
+            // 模拟同灵敏度声学路径 (G = 0.50 → -6.02 dB)
+            var micMain = new float[sigMain.Length];
+            var micSub = new float[sigSub.Length];
+            var micSubBoost = new float[sigSub.Length];
+            for (int i = 0; i < sigMain.Length; i++) micMain[i] = sigMain[i] * 0.50f;
+            for (int i = 0; i < sigSub.Length; i++)
+            {
+                micSub[i] = sigSub[i] * 0.50f;
+                micSubBoost[i] = sigSub[i] * 1.00f;   // +6.02 dB
+            }
+            BandLoudnessResult rMain = BandLoudnessProbe.AnalyzeBandRecording(quiet, micMain, sr, ChannelFilterRole.MainHpf, xo, refMain);
+            BandLoudnessResult rSub = BandLoudnessProbe.AnalyzeBandRecording(quiet, micSub, sr, ChannelFilterRole.SubLpf, xo, refSub);
+            BandLoudnessResult rSubBoost = BandLoudnessProbe.AnalyzeBandRecording(quiet, micSubBoost, sr, ChannelFilterRole.SubLpf, xo, refSub);
+            Check("2.1 分频段响度抵消带宽差: 同灵敏度主/低音读数一致 (" +
+                rMain.LevelDb.ToString("0.00") + " vs " + rSub.LevelDb.ToString("0.00") + " dB)",
+                rMain.Ok && rSub.Ok && Math.Abs(rMain.LevelDb - rSub.LevelDb) < 0.25);
+            Check("2.1 低音箱 +6dB 增益增量准确 (" + (rSubBoost.LevelDb - rSub.LevelDb).ToString("0.00") + " dB)",
+                rSubBoost.Ok && Math.Abs((rSubBoost.LevelDb - rSub.LevelDb) - 6.02) < 0.25);
+
+            // 3) 低 SNR 拒判 + 录音硬削顶标记
+            var loudNoise = BandLoudnessProbe.BuildPinkNoise(sr, BandLoudnessProbe.NoiseFloorSeconds, 999);
+            var weakSig = new float[sigSub.Length];
+            for (int i = 0; i < weakSig.Length; i++) weakSig[i] = sigSub[i] * 0.01f;
+            BandLoudnessResult rLowSnr = BandLoudnessProbe.AnalyzeBandRecording(loudNoise, weakSig, sr, ChannelFilterRole.SubLpf, xo, refSub);
+            var clipSig = (float[])micMain.Clone();
+            clipSig[clipSig.Length / 2] = 0.995f;
+            BandLoudnessResult rClip = BandLoudnessProbe.AnalyzeBandRecording(quiet, clipSig, sr, ChannelFilterRole.MainHpf, xo, refMain);
+            Check("2.1 分频段响度门禁: 低 SNR 拒判且硬削顶标 Clipped",
+                !rLowSnr.Ok && rClip.Clipped);
+
+            // 4) B3: 原始录音峰值硬削顶判定 (即使匹配滤波幅度被削低到 0.70 < 0.90 仍能判出削顶)
+            double cDb, cSpread;
+            bool cClip;
+            MicLatencyProbe.SummarizeChirpDb(
+                new double[] { 0.70, 0.71, 0.70 },
+                0, 3, out cDb, out cSpread, out cClip,
+                new bool[] { false, true, false });
+            float wp = MicLatencyProbe.WindowPeak(new float[] { 0.1f, 0.2f, -0.995f, 0.1f }, 1.2, 2);
+            Check("B3 原始录音窗硬削顶检测不被低匹配幅度掩盖",
+                cClip && wp >= MicLatencyProbe.RecordingClipPeak);
+
+            // 5) C3: 已静音路被 LaneEligibleForVolume 拒入响度平衡基准
+            var mutedLane = new CalibLane
+            {
+                DeviceId = "sub", Muted = true, MeasuredMs = 40, MeasuredDb = -20,
+                Confidence = 0.9, SpreadMs = 1.0, SpreadDb = 0.5, CurrentVolumePercent = 80,
+                FilterRole = ChannelFilterRole.SubLpf, BandLevelDb = -18
+            };
+            string skipWhy;
+            bool eligible = LatencyCalibrationForm.LaneEligibleForVolume(mutedLane, out skipWhy);
+            Check("C3 已静音路不参与响度平衡基准 (" + (skipWhy ?? "") + ")", !eligible && skipWhy == "已静音");
+
+            // 6) C5: CarryMeasurements 保留响度实测与 2.1 分频段读数供刷新后重算
+            var oldList = new List<CalibLane>
+            {
+                new CalibLane { DeviceId = "d1", MeasuredMs = 12, MeasuredDb = -14.5, SpreadDb = 0.8, Clipped = true, BandLevelDb = -12.3 }
+            };
+            var freshList = new List<CalibLane>
+            {
+                new CalibLane { DeviceId = "d1", CurrentVolumePercent = 60 }
+            };
+            LatencyCalibrationForm.CarryMeasurements(freshList, oldList);
+            Check("C5 刷新搬运保留 MeasuredDb/SpreadDb/Clipped/BandLevelDb",
+                freshList[0].MeasuredDb == -14.5 && freshList[0].SpreadDb == 0.8
+                && freshList[0].Clipped && freshList[0].BandLevelDb == -12.3);
+        }
+
+        // ---- 批245: 2.1 低音增益补偿 + 150Hz 分频预设 + 偏音/声道对齐缺陷回归 ----
+        static void CaseSubBoostAndSkewAudit()
+        {
+            Begin("批245 低音增益补偿(+3/+6/+9dB) / 150Hz 分频 / 偏音与声道对齐回归");
+
+            // 1) SubGainDb 增益精确性 & 150Hz 分频预设
+            const int sr = 48000;
+            var xo0 = new CrossoverSettings(true, 150, true, false, false, 0);
+            var xo6 = new CrossoverSettings(true, 150, true, false, false, 6);
+            Func<CrossoverSettings, double, double> subRmsAt = (cfg, hz) =>
+            {
+                var flt = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, cfg);
+                double om = 2.0 * Math.PI * hz / sr;
+                int warm = sr / 2, ev = sr / 2;
+                double s = 0;
+                for (int i = 0; i < warm + ev; i++)
+                {
+                    float y = flt.Process((float)Math.Sin(om * i));
+                    if (i >= warm) s += (double)y * y;
+                }
+                return Math.Sqrt(s / ev);
+            };
+            double g0 = subRmsAt(xo0, 50.0);
+            double g6 = subRmsAt(xo6, 50.0);
+            double boostDb = 20.0 * Math.Log10(g6 / g0);
+            double fc150 = 20.0 * Math.Log10(subRmsAt(xo0, 150.0) / Math.Sqrt(0.5));
+            Check("默认低音增益补偿 = +3dB 且预设含 150Hz",
+                CrossoverSettings.Default.SubGainDb == 3
+                && Array.IndexOf(CrossoverSettings.PresetCutoffs, 150) >= 0
+                && !xo0.SameAs(xo6));
+            Check("SubGainDb +6dB 精确抬升 +6.00 dB (实测 " + boostDb.ToString("0.00") + " dB)",
+                Math.Abs(boostDb - 6.0) < 0.05);
+            Check("150Hz LR4 分频点 LPF = -6.02 dB (实测 " + fc150.ToString("0.00") + " dB)",
+                Math.Abs(fc150 + 6.02) < 0.15);
+
+            // 2) PcmRingBuffer.Discard 在 3ch (12B/帧) 跨越 >8192B 丢弃后严格保持帧/声道对齐
+            var wf3 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 3);
+            var ring3 = new PcmRingBuffer(wf3, 1000);
+            const int totalFrames = 1200; // 1200 * 12 = 14400B > 8192B
+            var raw3 = new float[totalFrames * 3];
+            for (int f = 0; f < totalFrames; f++)
+            {
+                raw3[f * 3 + 0] = 0.1f; // ch0 标记
+                raw3[f * 3 + 1] = 0.5f; // ch1 标记
+                raw3[f * 3 + 2] = 0.9f; // ch2 标记
+            }
+            var bytes3 = new byte[raw3.Length * 4];
+            Buffer.BlockCopy(raw3, 0, bytes3, 0, bytes3.Length);
+            ring3.AddSamples(bytes3, 0, bytes3.Length);
+            // 故意传入非 12 字节倍数的请求 (10000B)，必须按 12B 向下取整且保持声道不错位
+            int disc = ring3.Discard(10000);
+            var remainBytes = new byte[12 * 4];
+            int got = ring3.Read(remainBytes, 0, remainBytes.Length);
+            var remainF = new float[12];
+            Buffer.BlockCopy(remainBytes, 0, remainF, 0, remainBytes.Length);
+            Check("3ch(12B/帧) 跨 8192B Discard 后严格保持整帧与声道顺序 (ch0/ch1/ch2 未串位)",
+                disc % 12 == 0 && got == 48
+                && Math.Abs(remainF[0] - 0.1f) < 1e-6f
+                && Math.Abs(remainF[1] - 0.5f) < 1e-6f
+                && Math.Abs(remainF[2] - 0.9f) < 1e-6f);
+
+            // 3) DriftCorrectingProvider 在 count < 5 边界安全渲染，不读陈旧残余或抛异常
+            var wf2 = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+            var tinyRing = new PcmRingBuffer(wf2, 200);
+            var twoFrames = new float[] { 0.25f, -0.25f, 0.25f, -0.25f };
+            var twoBytes = new byte[twoFrames.Length * 4];
+            Buffer.BlockCopy(twoFrames, 0, twoBytes, 0, twoBytes.Length);
+            tinyRing.AddSamples(twoBytes, 0, twoBytes.Length);
+            var provTiny = new DriftCorrectingProvider(tinyRing, 2400, 2, 0, 0, null, "T", 0, null);
+            var outTiny = new float[16];
+            provTiny.Read(outTiny, 0, outTiny.Length);
+            bool finite = true;
+            for (int i = 0; i < outTiny.Length; i++)
+                if (float.IsNaN(outTiny[i]) || float.IsInfinity(outTiny[i])) finite = false;
+            Check("DriftCorrectingProvider count<5 临界帧安全输出无 NaN/越界", finite);
+        }
+
+        // ---- 批246: 端点左右平衡巡检 (P1-4) + 粗步进数字残差细调 (P1-3) + 共享组差模微调 (P0-1) ----
+        static void CaseBalanceAndDiffTrim246()
+        {
+            Begin("批246 端点左右平衡巡检 / 粗步进数字残差细调 / 共享组零和差模微调");
+
+            // 1) P1-4: 端点内部声道平衡巡检
+            double diffOk, diffBad;
+            string detOk, detBad;
+            bool skewOk = Devices.EndpointVolumeBinding.EvaluateChannelBalance(new[] { -10.0f, -10.3f }, out diffOk, out detOk);
+            bool skewBad = Devices.EndpointVolumeBinding.EvaluateChannelBalance(new[] { -6.0f, -12.0f }, out diffBad, out detBad);
+            Check("P1-4 均衡端点 (差 0.3dB) 不误报，偏置端点 (差 6.0dB) 准确检出",
+                !skewOk && skewBad && Math.Abs(diffBad - 6.0) < 1e-4 && detBad != null && detBad.Contains("6.0"));
+
+            // 2) P1-3: 粗步进端点残差数字细调 (严格 ≤ 0dB) + 持久化 + SinkSpec.Volume 映射 + 二次校准口径
+            double trOver = LatencyCalibrationForm.ComputeResidualTrimDb(-9.5, -10.8);
+            double trSmall = LatencyCalibrationForm.ComputeResidualTrimDb(-10.6, -10.8);
+            double trUnder = LatencyCalibrationForm.ComputeResidualTrimDb(-11.5, -10.8);
+            Check("P1-3 粗步进残差计算: 超出 +1.3dB → -1.30dB，容差内/偏低均归 0 (永不数字提升)",
+                Math.Abs(trOver - (-1.30)) < 1e-6 && trSmall == 0.0 && trUnder == 0.0);
+
+            bool dc;
+            var mTrim = LaneRouting.Build(new[]
+            {
+                new OutputLane { ChannelKey = "FL", DeviceId = "devA", Volume = 100, FineTrimDb = -1.30 }
+            }, 1, 2, null, null, out dc);
+            double expectedLin = Math.Pow(10.0, -1.30 / 20.0);
+            Check("P1-3 FineTrimDb=-1.30dB 准确映射至 SinkSpec.Volume (" + mTrim.SinkSpecs[0].Volume.ToString("0.000") + ")",
+                Math.Abs(mTrim.SinkSpecs[0].Volume - expectedLin) < 1e-3);
+            Check("P1-3 EffectiveDb 计入端点 FineTrimDb 防二次校准震荡",
+                Math.Abs(LatencyCalibrationForm.EffectiveDb(-9.5, 50, true, -1.30) - (-10.8)) < 1e-6);
+
+            // 3) P0-1: 共享组 200ppm 异构设备差 300s 仿真 (验证消除锯齿波且保留异构静态基线差)
+            const int sr = 48000;
+            const int target = 4800; // 100ms
+            var grp = new ClockGroup(target, sr, null);
+            grp.MemberCount = 2;
+            // 模拟两路设备起播自带 +5ms/-5ms 异构驱动缓冲静态基线差，且运行期存在 200ppm 相对时钟差
+            double buf0 = target + 240.0; // 105ms
+            double buf1 = target - 240.0; // 95ms
+            double sm0 = buf0, sm1 = buf1;
+            const double stepFrames = 1024.0;
+            double maxDriftAfterLockMs = 0.0;
+            bool sawLocked = false;
+            for (int tick = 0; tick < 14000; tick++) // 约 300 秒
+            {
+                // 捕获供给 1024 帧；两路实际硬件消费速率相差 200ppm (+100ppm vs -100ppm)
+                double r0 = grp.RatioFor(0);
+                double r1 = grp.RatioFor(1);
+                buf0 += stepFrames - stepFrames * r0 * 1.0001;
+                buf1 += stepFrames - stepFrames * r1 * 0.9999;
+                sm0 += 0.01 * (buf0 - sm0);
+                sm1 += 0.01 * (buf1 - sm1);
+                grp.Update(0, sm0);
+                grp.Update(1, sm1);
+                if (grp.BaselineLocked)
+                {
+                    sawLocked = true;
+                    // 相对初始基线差 (10ms) 的偏离量
+                    double driftMs = Math.Abs(((buf0 - buf1) - 480.0) * 1000.0 / sr);
+                    if (tick > 2000 && driftMs > maxDriftAfterLockMs) maxDriftAfterLockMs = driftMs;
+                }
+            }
+            double sumTrimPpm = (grp.RatioPpmFor(0) - grp.RatioPpm) + (grp.RatioPpmFor(1) - grp.RatioPpm);
+            Check("P0-1 共享组基线锁定且 200ppm 异构差 300s 稳态相对漂移 < 2.5ms (实测 " +
+                maxDriftAfterLockMs.ToString("0.00") + "ms，旧共享组发散 60ms)",
+                sawLocked && maxDriftAfterLockMs < 2.5);
+            Check("P0-1 差模微调严格零和 (和=" + sumTrimPpm.ToString("0.000") + "ppm) 且受 ±500ppm 限幅",
+                Math.Abs(sumTrimPpm) < 0.1
+                && Math.Abs(grp.RatioPpmFor(0) - grp.RatioPpm) <= 500.1
+                && Math.Abs(grp.RatioPpmFor(1) - grp.RatioPpm) <= 500.1);
+        }
+
+        // ---- 批247: 捕获源帧序号端到端对齐 (P0-2) + 2.1 分频区相位自动判定 (P2-5) ----
+        static void CaseFrameSeqAndPolarity247()
+        {
+            Begin("批247 源捕获帧序号端到端对齐 (P0-2) / 2.1 分频区 0° vs 180° 相位自动判定 (P2-5)");
+
+            // 1) P0-2: 延迟线部分攒满时的源帧序号精确重建对齐
+            // 设 capNow = 100000 帧 (@48kHz):
+            // 路 A (健康路, targetDelay=0, delayBuf=0, provBuf=4800=100ms) → normHead = 95200
+            // 路 B (刚重建, targetDelay=9600=200ms, delayBuf=8640=180ms 未攒满, provBuf=6720=140ms)
+            // → normHead = (100000 - 8640 - 6720) + 9600 = 94240 → 真实落后 = 960 帧 (20ms，而非裸缓冲差 40ms!)
+            long normA = (100000L - 0L - 4800L) + 0L;
+            long normB = (100000L - 8640L - 6720L) + 9600L;
+            int dropPartial = ClockGroup.ComputeFrameSeqRebuildDrop(normB, normA, 6720, 2400);
+            int dropFloored = ClockGroup.ComputeFrameSeqRebuildDrop(90000L, 95200L, 3000, 2400);
+            int dropAhead = ClockGroup.ComputeFrameSeqRebuildDrop(96000L, 95200L, 6720, 2400);
+            Check("P0-2 延迟线未攒满时按源帧序号精确只削真实落后 960 帧 (20ms)",
+                dropPartial == 960);
+            Check("P0-2 遵守安全下限不削穿 floor (3000→2400 只削 600) 且超前不削",
+                dropFloored == 600 && dropAhead == 0);
+
+            // DelayLine.BufferedBytes 精确记账
+            var dl = new DelayLine(1000, delegate (byte[] b, int o, int l) { });
+            dl.Write(new byte[400], 400);
+            Check("P0-2 DelayLine.BufferedBytes 精确返回滞留字节数 (400B)", dl.BufferedBytes == 400);
+
+            // 2) P2-5: 2.1 分频区 0° vs 180° 相位自动判定 (120Hz LR4)
+            const int sr = 48000;
+            var xo = new CrossoverSettings(true, 120, true, true, false, 0);
+            float[] mainSig, subSig;
+            BandLoudnessProbe.BuildPolarityTestSignals(sr, BandLoudnessProbe.PolaritySegmentSeconds, xo,
+                out mainSig, out subSig);
+            int len = mainSig.Length;
+            var sumInPhase = new float[len];
+            var sumOutPhase = new float[len];
+            for (int i = 0; i < len; i++)
+            {
+                sumInPhase[i] = mainSig[i] + subSig[i];
+                sumOutPhase[i] = mainSig[i] - subSig[i];
+            }
+            // 场景 A: 物理同相 (0° 时叠加更响) → 建议不反相 (RecommendInvert=false)
+            PolarityProbeResult resNorm = BandLoudnessProbe.EvaluatePolarityPair(sumInPhase, sumOutPhase, sr, xo);
+            // 场景 B: 物理反相 (180° 时叠加更响) → 建议开启反相 (RecommendInvert=true)
+            PolarityProbeResult resInv = BandLoudnessProbe.EvaluatePolarityPair(sumOutPhase, sumInPhase, sr, xo);
+            // 场景 C: 两档一致 → 不下结论 (Conclusive=false)
+            PolarityProbeResult resTie = BandLoudnessProbe.EvaluatePolarityPair(sumInPhase, sumInPhase, sr, xo);
+
+            Check("P2-5 物理同相场景明确推荐 0° 正常极性 (差 " + resNorm.DiffDb.ToString("+0.0;-0.0") + " dB)",
+                resNorm.Ok && resNorm.Conclusive && !resNorm.RecommendInvert && resNorm.DiffDb < -4.0);
+            Check("P2-5 物理反相场景明确推荐 180° 反相 (差 " + resInv.DiffDb.ToString("+0.0;-0.0") + " dB)",
+                resInv.Ok && resInv.Conclusive && resInv.RecommendInvert && resInv.DiffDb > 4.0);
+            Check("P2-5 两档接近时 Conclusive=false 不盲目翻转极性",
+                resTie.Ok && !resTie.Conclusive);
+        }
+
+        // ---- 批248: 2.1 低音带内测试信号滤波后重归一化 + 单路 SNR 不足不拖垮主声道分频平衡 ----
+        static void CaseBandNormAndPartialFallback248()
+        {
+            Begin("批248 低音测试信号滤波后重归一化 (+8dB SNR) / 单路 SNR 不足部分降级");
+
+            const int sr = 48000;
+            var xo = new CrossoverSettings(true, 150, true, true, false, 9);
+            double subRef, mainRef;
+            float[] subSig = BandLoudnessProbe.BuildBandTestSignal(sr, 1.0, ChannelFilterRole.SubLpf, xo, out subRef);
+            float[] mainSig = BandLoudnessProbe.BuildBandTestSignal(sr, 1.0, ChannelFilterRole.MainHpf, xo, out mainRef);
+
+            // 1) SubLpf 40~150Hz 稳态 RMS 抬升至 ≥ 0.22 (旧预归一仅 ~0.09) 且峰值 ≤ BandPlayPeakCap (0.90) 不削顶
+            int lo = subSig.Length / 5, hi = subSig.Length - lo;
+            double sumSq = 0.0;
+            float peak = 0f;
+            for (int i = 0; i < subSig.Length; i++)
+            {
+                float a = Math.Abs(subSig[i]);
+                if (a > peak) peak = a;
+                if (i >= lo && i < hi) sumSq += (double)subSig[i] * subSig[i];
+            }
+            double subRms = Math.Sqrt(sumSq / (hi - lo));
+            Check("低音 40~150Hz 滤波后重归一化 RMS ≥ 0.22 且峰压 ≤ 0.905 无削顶 (RMS=" +
+                subRms.ToString("0.000") + ", Peak=" + peak.ToString("0.000") + ")",
+                subRms >= 0.22 && peak <= 0.905f);
+
+            // 2) 同灵敏度主箱 vs 低音箱在重归一化后双滤波仍保持 0.00 dB 零偏置
+            var quietNoise = new float[sr / 4];
+            for (int i = 0; i < quietNoise.Length; i++) quietNoise[i] = (i % 2 == 0 ? 1e-4f : -1e-4f);
+            var subRec = new float[subSig.Length];
+            var mainRec = new float[mainSig.Length];
+            for (int i = 0; i < subSig.Length; i++) { subRec[i] = subSig[i] * 0.5f; mainRec[i] = mainSig[i] * 0.5f; }
+            BandLoudnessResult rSub = BandLoudnessProbe.AnalyzeBandRecording(quietNoise, subRec, sr, ChannelFilterRole.SubLpf, xo, subRef);
+            BandLoudnessResult rMain = BandLoudnessProbe.AnalyzeBandRecording(quietNoise, mainRec, sr, ChannelFilterRole.MainHpf, xo, mainRef);
+            double biasDb = Math.Abs(rMain.LevelDb - rSub.LevelDb);
+            Check("重归一化后同灵敏度主/低音读数仍严格对齐 (偏置 " + biasDb.ToString("0.000") + " dB < 0.25 dB)",
+                rSub.Ok && rMain.Ok && biasDb < 0.25);
+
+            // 3) 部分路降级: L/R 主声道分频响度有效、低音端 SNR 不足 (BandLevelDb=NaN) 时，
+            // ShouldUseBandLoudness 仍返回 true（保留主箱 L/R 粉红噪声校准，不拖垮回宽带扫频）；
+            // 当有效分频响度不足 2 路时才退回 false。
+            Func<string, ChannelFilterRole, double, CalibLane> mkLane = (id, role, bandDb) => new CalibLane
+            {
+                DeviceId = id,
+                MeasuredMs = 20,
+                MeasuredDb = -15.0,
+                Confidence = 0.95,
+                SpreadMs = 0.5,
+                SpreadDb = 0.3,
+                CurrentVolumePercent = 50,
+                FilterRole = role,
+                BandLevelDb = bandDb
+            };
+            var partial21 = new List<CalibLane>
+            {
+                mkLane("fl", ChannelFilterRole.MainHpf, -18.0),
+                mkLane("fr", ChannelFilterRole.MainHpf, -17.0),
+                mkLane("sub", ChannelFilterRole.SubLpf, double.NaN)
+            };
+            var onlyOneValid = new List<CalibLane>
+            {
+                mkLane("fl", ChannelFilterRole.MainHpf, -18.0),
+                mkLane("fr", ChannelFilterRole.MainHpf, double.NaN),
+                mkLane("sub", ChannelFilterRole.SubLpf, double.NaN)
+            };
+            Check("2.1 低音单路 SNR 不足时保留 L/R 分频响度平衡 (ShouldUseBandLoudness=true)",
+                LatencyCalibrationForm.ShouldUseBandLoudness(partial21));
+            Check("有效分频响度不足 2 路时回退宽带扫频 (ShouldUseBandLoudness=false)",
+                !LatencyCalibrationForm.ShouldUseBandLoudness(onlyOneValid));
+        }
+
+        /// <summary>批249: 音量/增益条在非滑块处按住拖动按位移相对移动 (不跳值)。</summary>
+        static void CaseVolumeSliderRelativeDrag()
+        {
+            Begin("批249 滑条非滑块处拖动 = 按位移相对移动 / 单击仍按格步进");
+
+            // 所有音量/增益条都是 VolumeSlider, 共用这一换算: 按位移以按下时的值为基准等比例映射
+            Check("主音量 0..100 右拖 +10px (跨度 100px) → 50→60",
+                VolumeSlider.RelativeDragTarget(50, 10, 100, 0, 100) == 60);
+            Check("主音量左拖 -10px → 50→40",
+                VolumeSlider.RelativeDragTarget(50, -10, 100, 0, 100) == 40);
+            Check("不跳值: 位移 0 保持按下时的值 (与光标绝对位置无关)",
+                VolumeSlider.RelativeDragTarget(37, 0, 200, 0, 100) == 37);
+            Check("增益 0..300 右拖 +30px (跨度 300px) → 100→130",
+                VolumeSlider.RelativeDragTarget(100, 30, 300, 0, 300) == 130);
+            Check("拖出左端夹到最小值 / 拖出右端夹到最大值",
+                VolumeSlider.RelativeDragTarget(50, -999, 100, 0, 100) == 0 &&
+                VolumeSlider.RelativeDragTarget(50, 999, 100, 0, 100) == 100);
+            Check("超界后回拖按起点重算不滞后 (起点 50 位移 +10 → 60)",
+                VolumeSlider.RelativeDragTarget(50, 10, 100, 0, 100) == 60);
+            Check("跨度 <= 0 (控件尚未排版) 不除零, 保持原值",
+                VolumeSlider.RelativeDragTarget(50, 10, 0, 0, 100) == 50);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

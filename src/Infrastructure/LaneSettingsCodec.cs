@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using StereoSplitter.Infrastructure;
 using StereoSplitter.Model;
 
@@ -56,8 +57,9 @@ namespace StereoSplitter.Infrastructure
                     var m = new OutputCardModel
                     {
                         DeviceId = settings.GetStr(pk + "DeviceId") ?? "",
-                        DelayMs = Math.Max(0, Math.Min(2000, settings.GetInt(pk + "DelayMs", 0))),
+                        DelayTenthMs = ParseDelayTenthMs(settings.GetStr(pk + "DelayMs")),
                         Volume = Math.Max(0, Math.Min(100, settings.GetInt(pk + "Volume", 100))),
+                        FineTrimDb = ParseFineTrimDb(settings.GetStr(pk + "FineTrimDb")),
                         Mute = settings.GetInt(pk + "Mute", 0) != 0
                     };
                     string channel = StrOrDefault(settings.GetStr(pk + "Channel"), "FL");
@@ -100,7 +102,7 @@ namespace StereoSplitter.Infrastructure
                 var l = new OutputCardModel
                 {
                     DeviceId = settings.GetStr("DeviceLeft") ?? "",
-                    DelayMs = Math.Max(0, Math.Min(2000, settings.GetInt("DelayLeft", 0))),
+                    DelayTenthMs = ParseDelayTenthMs(settings.GetStr("DelayLeft")),
                     Volume = Math.Max(0, Math.Min(100, settings.GetInt("VolumeLeft", 100))),
                     Mute = settings.GetInt("MuteLeft", 0) != 0
                 };
@@ -110,7 +112,7 @@ namespace StereoSplitter.Infrastructure
                 var r = new OutputCardModel
                 {
                     DeviceId = settings.GetStr("DeviceRight") ?? "",
-                    DelayMs = Math.Max(0, Math.Min(2000, settings.GetInt("DelayRight", 0))),
+                    DelayTenthMs = ParseDelayTenthMs(settings.GetStr("DelayRight")),
                     Volume = Math.Max(0, Math.Min(100, settings.GetInt("VolumeRight", 100))),
                     Mute = settings.GetInt("MuteRight", 0) != 0
                 };
@@ -139,8 +141,10 @@ namespace StereoSplitter.Infrastructure
                 settings.Put(pk + "Channel",
                     m.Multi ? LaneRouting.MultiKey : (m.Slots.Count > 0 ? m.Slots[0].ChannelKey : "FL"));
                 settings.Put(pk + "DeviceId", m.DeviceId ?? "");
-                settings.Put(pk + "DelayMs", m.DelayMs.ToString());
+                settings.Put(pk + "DelayMs", DelayUnits.Format(m.DelayTenthMs));
                 settings.Put(pk + "Volume", m.Volume.ToString());
+                if (m.FineTrimDb < -0.001)
+                    settings.Put(pk + "FineTrimDb", ClampFineTrimDb(m.FineTrimDb).ToString("0.00", CultureInfo.InvariantCulture));
                 settings.Put(pk + "Mute", m.Mute ? "1" : "0");
                 settings.Put(pk + "Multi", m.Multi ? "1" : "0");
                 settings.Put(pk + "RowCountOverride", m.Multi ? m.RowCountOverride.ToString() : "0");
@@ -153,6 +157,31 @@ namespace StereoSplitter.Infrastructure
                     settings.Put(ck + "Volume", m.Slots[s].Volume.ToString());
                 }
             }
+        }
+
+        static int ParseDelayTenthMs(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return 0;
+            double v;
+            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v))
+                return 0;
+            return DelayUnits.FromMsExact(v);
+        }
+
+        internal static double ClampFineTrimDb(double db)
+        {
+            if (double.IsNaN(db) || double.IsInfinity(db) || db >= 0.0) return 0.0;
+            if (db < -6.0) return -6.0;
+            return db;
+        }
+
+        static double ParseFineTrimDb(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return 0.0;
+            double v;
+            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v))
+                return 0.0;
+            return ClampFineTrimDb(v);
         }
 
         static string StrOrDefault(string s, string def)

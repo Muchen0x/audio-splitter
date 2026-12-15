@@ -47,7 +47,9 @@ namespace StereoSplitter
         readonly byte[] tmp;              // 读字节暂存 (RingSize 帧)
         readonly float[] tmpF;            // 读浮点暂存
         readonly float[] ring;            // channels × RingSize, 按通道分段存
-        readonly float[] prev;            // 每通道上一帧 (Cubic 的 p0)
+        readonly float[] hist0;           // 每通道 x[-1] (8-tap Sinc 左侧历史)
+        readonly float[] hist1;           // 每通道 x[-2]
+        readonly float[] hist2;           // 每通道 x[-3]
         int head;
         volatile int count;               // 小环中的帧数
         double phase;                     // 帧小数相位, 每帧推进一次
@@ -105,6 +107,8 @@ namespace StereoSplitter
         int lateReads, slowReads;
         double maxGapMs, maxDurMs;
         int lastTimingWarnTick;
+        // 批243: 记录已申请过 MMCSS Pro Audio 提权的渲染线程 ID (每条新输出线程只申请一次)
+        int mmcssBoostedThreadId;
 
         public DriftCorrectingProvider(PcmRingBuffer src, int targetSamples, int channels, int mode, int fixedPpm,
             Action<string> log, string tag, int memberId, ClockGroup group)
@@ -121,7 +125,9 @@ namespace StereoSplitter
             tmp = new byte[RingSize * 4 * ch];
             tmpF = new float[RingSize * ch];
             ring = new float[RingSize * ch];
-            prev = new float[ch];
+            hist0 = new float[ch];
+            hist1 = new float[ch];
+            hist2 = new float[ch];
             lastOut = new float[ch];
             this.smoothedTotal = this.targetSamples;
             this.smoothedMs = targetSamples * 1000 / Math.Max(1, src.WaveFormat.SampleRate);
@@ -219,7 +225,7 @@ namespace StereoSplitter
         {
             get
             {
-                if (group != null && mode == 1) return group.RatioPpm;
+                if (group != null && mode == 1) return group.RatioPpmFor(memberId);
                 return ((double)ratio - 1.0) * 1e6;
             }
         }
@@ -304,6 +310,12 @@ namespace StereoSplitter
 
         public int Read(float[] samples, int offset, int countRequested)
         {
+            int tid = Thread.CurrentThread.ManagedThreadId;
+            if (mmcssBoostedThreadId != tid)
+            {
+                mmcssBoostedThreadId = tid;
+                MmcssThreadBoost.TryBoostCurrentThread();
+            }
             long t0 = Stopwatch.GetTimestamp();
             // 活性计数: 只要被调用就说明输出线程还活着。看门狗跨线程读它, 与同文件的
             // underrunSamples 保持同一套 Interlocked 语义 (R-20: 原来是裸 long 读, 无内存屏障)
@@ -348,9 +360,9 @@ namespace StereoSplitter
                 float gm = g * m * linkGain;
                 int baseIdx = offset + f * ch;
 
-                if (count < 3 || holding)
+                if (count < 5 || holding)
                 {
-                    if (StepStarved())
+                    if (StepStarved() || count <= 0)
                     {
                         System.Threading.Interlocked.Increment(ref underrunSamples);
                         // 软收尾: 把最后一次输出按 3ms 指数衰减到 0, 代替从任意电平硬切
@@ -368,9 +380,14 @@ namespace StereoSplitter
                     }
                 }
 
-                int i1 = head;
-                int i2 = i1 + 1; if (i2 >= RingSize) i2 -= RingSize;
-                int i3 = i1 + 2; if (i3 >= RingSize) i3 -= RingSize;
+                // 批245 (偏音审查): 若 Fill 后仍 count<5 (进入 holding 前的临界 1 帧)，夹紧右侧抽头
+                // 下标到有效帧尾，避免 8-tap Sinc 读到 60 帧前的陈旧环形残余。
+                int avail = count;
+                int i0 = head;
+                int i1 = i0 + (avail > 1 ? 1 : 0); if (i1 >= RingSize) i1 -= RingSize;
+                int i2 = i0 + (avail > 2 ? 2 : avail - 1); if (i2 >= RingSize) i2 -= RingSize;
+                int i3 = i0 + (avail > 3 ? 3 : avail - 1); if (i3 >= RingSize) i3 -= RingSize;
+                int i4 = i0 + (avail > 4 ? 4 : avail - 1); if (i4 >= RingSize) i4 -= RingSize;
                 // 批198: 淡化窗权重按帧算一次、全通道共用 (与相位同理, 通道间不得错开)。
                 // 尾巴槽深恰为 seamK → 待覆写槽就是"seamK 帧前"那一帧, 与 SinkRuntime 的
                 // tail[have-k+f] 配对同约定。尾巴未满 (起播头 3ms) 不交叉, 直接放行。
@@ -385,7 +402,10 @@ namespace StereoSplitter
                 for (int c = 0; c < ch; c++)
                 {
                     int cb = c * RingSize;
-                    float raw = Cubic(prev[c], ring[cb + i1], ring[cb + i2], ring[cb + i3], (float)phase);
+                    float raw = SincResampler.Interpolate(
+                        hist2[c], hist1[c], hist0[c], ring[cb + i0],
+                        ring[cb + i1], ring[cb + i2], ring[cb + i3], ring[cb + i4],
+                        phase);
                     if (seamNow)
                         raw = seamTail[seamOldSlot * ch + c] * (1f - seamW) + raw * seamW;
                     seamTail[seamTw * ch + c] = raw;
@@ -415,7 +435,12 @@ namespace StereoSplitter
                     // -1 → 下次 Fill 的 wantFrames 变 RingSize+1, 越界写坏 tmp/tmpF, 或
                     // idx=head-1 撞 ring[-1] 写坏相邻通道。相位归零等下一轮 Fill 补齐。
                     if (count <= 0) { phase = 0.0; break; }
-                    for (int c = 0; c < ch; c++) prev[c] = ring[c * RingSize + head];
+                    for (int c = 0; c < ch; c++)
+                    {
+                        hist2[c] = hist1[c];
+                        hist1[c] = hist0[c];
+                        hist0[c] = ring[c * RingSize + head];
+                    }
                     head++;
                     if (head >= RingSize) head = 0;
                     count--;
@@ -443,8 +468,8 @@ namespace StereoSplitter
         /// 否则输出端会贴着 0 水位啃零头, 听感是长时间断音。</summary>
         bool StepStarved()
         {
-            // count<3 只表示"这一环该续数据了", 与"源没有数据"无关。
-            if (count < 3) Fill();
+            // count<5 只表示"这一环该续数据了", 与"源没有数据"无关。
+            if (count < 5) Fill();
             int total = FramesBuffered;
 
             if (holding)
@@ -561,12 +586,12 @@ namespace StereoSplitter
 
             if (mode != 1) return;
 
-            // 校正决策委托给组: err 取组内平均, ratio / fastGain / kpNow 全部共享,
-            // 组内插值方向始终一致 -> 消除稳态偏音。
+            // 校正决策委托给组: 公共 ratio 控组平均水位，叠加有界 ±500ppm 零和差模微调
+            // 消除同组异构设备间的相对漂移（8-tap Sinc 保证 10kHz 波动 < 0.002dB，无高频偏音）。
             if (group != null)
             {
                 group.Update(memberId, st);
-                ratio = group.Ratio;
+                ratio = group.RatioFor(memberId);
             }
         }
 
@@ -673,15 +698,23 @@ namespace StereoSplitter
         /// <para>批197 (P2-1): 返回**实际**丢弃帧数 —— 请求量可能因输出线程并行消费而缩水,
         /// 调用方 (CompensateTrim) 据此做等量化补偿, 不再假设丢弃一定足额。</para>
         /// </summary>
-        internal int GroupTrim(int frames)
+        /// <summary>
+        /// 由 ClockGroup.TrimGroup / CompensateTrim / 起播与单路重建对齐调用，只碰自己的缓冲。
+        /// <paramref name="countAsTrim"/> = true（默认，堆积削峰）时累加 <see cref="TrimCount"/> 供看门狗判据③；
+        /// false（起播齐步 / 重建对齐）只做接缝淡化与平滑水位对齐，不污染过载看门狗。
+        /// </summary>
+        internal int GroupTrim(int frames, bool countAsTrim = true)
         {
             if (frames <= 0) return 0;
             int dropped = src.Discard(frames * 4 * channels) / (4 * channels);
             if (dropped <= 0) return 0;
             MarkSeam();
 
-            System.Threading.Interlocked.Increment(ref trims);
-            lastTrimTick = Environment.TickCount;
+            if (countAsTrim)
+            {
+                System.Threading.Interlocked.Increment(ref trims);
+                lastTrimTick = Environment.TickCount;
+            }
             int sr = src.WaveFormat.SampleRate;
             lock (smoothSync)
             {
@@ -705,14 +738,6 @@ namespace StereoSplitter
         {
             if (log == null) return;
             try { log(tag == null ? msg : "[" + tag + "] " + msg); } catch { }
-        }
-
-        static float Cubic(float p0, float p1, float p2, float p3, float t)
-        {
-            float a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
-            float b = p0 - 2.5f * p1 + 2f * p2 - 0.5f * p3;
-            float c = -0.5f * p0 + 0.5f * p2;
-            return ((a * t + b) * t + c) * t + p1;
         }
     }
 }

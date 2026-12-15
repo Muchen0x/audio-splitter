@@ -92,7 +92,25 @@ namespace StereoSplitter
         public string Label;
         public string DeviceId;
         public int OutChannels = 1;    // 该路实际使用几个物理声道 (1 ~ 端点声道数)
-        public int DelayMs;
+        int delayTenthMs;
+        /// <summary>延迟（单位 0.1 ms，范围 0..20000）。</summary>
+        public int DelayTenthMs
+        {
+            get { return delayTenthMs; }
+            set { delayTenthMs = Model.DelayUnits.ClampTenthMs(value); }
+        }
+        /// <summary>延迟（整毫秒兼容属性）。</summary>
+        public int DelayMs
+        {
+            get { return (int)Math.Round(delayTenthMs / 10.0); }
+            set { delayTenthMs = Model.DelayUnits.ClampTenthMs(value * 10); }
+        }
+        /// <summary>延迟（精确毫秒，0.1 ms 步进）。</summary>
+        public double DelayMsExact
+        {
+            get { return delayTenthMs / 10.0; }
+            set { delayTenthMs = Model.DelayUnits.FromMsExact(value); }
+        }
         /// <summary>该路音量 (0~2, 1 = 原始电平)。乘进编译矩阵的每一格,
         /// 不动 Windows 端点音量 —— 端点音量是共享的, 多路同设备时彼此会打架。</summary>
         public float Volume = 1f;
@@ -111,7 +129,8 @@ namespace StereoSplitter
 
         public SinkSpec Clone()
         {
-            var s = new SinkSpec(Key, Label, DeviceId, OutChannels, DelayMs);
+            var s = new SinkSpec(Key, Label, DeviceId, OutChannels, 0);
+            s.DelayTenthMs = DelayTenthMs;
             s.Volume = Volume;
             s.ClockGroupId = ClockGroupId;
             s.Enabled = Enabled;
@@ -129,12 +148,13 @@ namespace StereoSplitter
         public float EffectiveVolume { get { return ClampVolume(Volume); } }
     }
 
-    /// <summary>编译产物: 每路一张 [outCh, srcCh] 矩阵, 运行时只读。</summary>
+    /// <summary>编译产物: 每路一张 [outCh, srcCh] 矩阵 + 逐物理声道分频角色, 运行时只读。</summary>
     sealed class CompiledRouting
     {
         public string[] SinkKeys;
         public int[] SinkOutCh;
         public float[][,] SinkMatrix;
+        public ChannelFilterRole[][] SinkFilterRoles;
 
         public int IndexOf(string sinkKey)
         {
@@ -149,6 +169,7 @@ namespace StereoSplitter
     {
         public WorkMode Mode = WorkMode.SplitLr;
         public ChannelLayout Layout = ChannelLayout.Stereo;
+        public CrossoverSettings Crossover = CrossoverSettings.Default;
         public List<LogicalChannel> Channels = new List<LogicalChannel>();
         public List<ChannelBinding> Bindings = new List<ChannelBinding>();
 
@@ -157,7 +178,12 @@ namespace StereoSplitter
         /// <summary>深拷贝 (配置 → 运行期快照; 运行中改模型不影响已编译的矩阵)。</summary>
         public RoutingModel Clone()
         {
-            var m = new RoutingModel { Mode = Mode, Layout = Layout };
+            var m = new RoutingModel
+            {
+                Mode = Mode,
+                Layout = Layout,
+                Crossover = Crossover ?? CrossoverSettings.Default
+            };
             for (int i = 0; i < Channels.Count; i++) m.Channels.Add(Channels[i].Clone());
             for (int i = 0; i < Bindings.Count; i++)
             {
@@ -694,6 +720,29 @@ namespace StereoSplitter
             r.SinkKeys = new string[n];
             r.SinkOutCh = new int[n];
             r.SinkMatrix = new float[n][,];
+            r.SinkFilterRoles = new ChannelFilterRole[n][];
+
+            CrossoverSettings xo = Crossover ?? CrossoverSettings.Disabled;
+            // 仅当分频开启且至少有一台启用设备真正绑定了非静音 LFE 时才激活分频：
+            // 避免 2.1 规格下用户未绑低音箱时把 FL/FR 的低频白白高通切掉。
+            bool hasBoundLfe = false;
+            if (xo.Enabled)
+            {
+                for (int s = 0; s < n && !hasBoundLfe; s++)
+                {
+                    if (!sinks[s].Enabled || sinks[s].EffectiveVolume <= 0f) continue;
+                    int oc = Math.Max(1, sinks[s].OutChannels);
+                    for (int b = 0; b < Bindings.Count; b++)
+                    {
+                        var bind = Bindings[b];
+                        if (bind.SinkKey != sinks[s].Key || bind.Phys < 0 || bind.Phys >= oc) continue;
+                        var ch = FindChannel(bind.ChannelKey);
+                        if (ch == null || ch.Mute || ch.Kind != ChannelKind.LFE) continue;
+                        if (Math.Abs(bind.Gain * ch.Gain) > 1e-6f) { hasBoundLfe = true; break; }
+                    }
+                }
+            }
+
             for (int s = 0; s < n; s++)
             {
                 r.SinkKeys[s] = sinks[s].Key;
@@ -701,7 +750,13 @@ namespace StereoSplitter
                 r.SinkOutCh[s] = oc;
                 var m = new float[oc, Math.Max(1, srcCh)];
                 r.SinkMatrix[s] = m;
+                var roles = new ChannelFilterRole[oc];
+                r.SinkFilterRoles[s] = roles;
                 float vol = sinks[s].EffectiveVolume;
+
+                var hasLfe = new bool[oc];
+                var hasMain = new bool[oc];
+                var hasOther = new bool[oc];
 
                 for (int b = 0; b < Bindings.Count; b++)
                 {
@@ -711,6 +766,12 @@ namespace StereoSplitter
                     var ch = FindChannel(bind.ChannelKey);
                     if (ch == null || ch.Mute) continue;
                     float g = bind.Gain * ch.Gain * vol;
+                    if (Math.Abs(g) > 1e-6f)
+                    {
+                        if (ch.Kind == ChannelKind.LFE) hasLfe[bind.Phys] = true;
+                        else if (ch.Kind == ChannelKind.FL || ch.Kind == ChannelKind.FR) hasMain[bind.Phys] = true;
+                        else hasOther[bind.Phys] = true;
+                    }
                     for (int t = 0; t < ch.Taps.Count; t++)
                     {
                         var tap = ch.Taps[t];
@@ -729,10 +790,48 @@ namespace StereoSplitter
                         m[bind.Phys, src] += g * tap.Gain;
                     }
                 }
+
+                if (hasBoundLfe)
+                {
+                    for (int p = 0; p < oc; p++)
+                    {
+                        if (hasLfe[p] && !hasMain[p] && !hasOther[p])
+                            roles[p] = ChannelFilterRole.SubLpf;
+                        else if (!hasLfe[p] && hasMain[p] && !hasOther[p] && xo.MainHpf)
+                            roles[p] = ChannelFilterRole.MainHpf;
+                        else
+                            roles[p] = ChannelFilterRole.Bypass;
+                    }
+                }
             }
             // 记录每声道绑了几条 (UI 状态点用)
             RefreshBindingCounts();
             return r;
+        }
+
+        /// <summary>日志用: 描述某一路上实际生效的分频角色 (无生效项时返回空串)。</summary>
+        public static string DescribeFilters(ChannelFilterRole[] roles, CrossoverSettings cfg)
+        {
+            if (roles == null || cfg == null || !cfg.Enabled) return "";
+            var sb = new StringBuilder();
+            for (int p = 0; p < roles.Length; p++)
+            {
+                if (roles[p] == ChannelFilterRole.Bypass) continue;
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append("p").Append(p).Append(':');
+                if (roles[p] == ChannelFilterRole.SubLpf)
+                {
+                    sb.Append("LR4低通@").Append(cfg.CutoffHz).Append("Hz");
+                    if (cfg.SubsonicHpf && cfg.CutoffHz > CrossoverSettings.SubsonicCutoffHz + 5.0)
+                        sb.Append("+40Hz保护");
+                    if (cfg.InvertSubPolarity) sb.Append("+反相");
+                }
+                else if (roles[p] == ChannelFilterRole.MainHpf)
+                {
+                    sb.Append("LR4高通@").Append(cfg.CutoffHz).Append("Hz");
+                }
+            }
+            return sb.ToString();
         }
 
         void RefreshBindingCounts()

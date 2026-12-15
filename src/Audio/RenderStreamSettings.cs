@@ -76,6 +76,26 @@ namespace StereoSplitter
             return new WasapiOut(device, AudioClientShareMode.Shared, UseEventCallback, LatencyMs);
         }
 
+        /// <summary>
+        /// 批243: 只读探测端点的 WASAPI 硬件周期（默认周期 / 最小周期，单位 ms）。
+        /// 用于启动日志观测各设备原生周期能力，不修改端点状态，失败返回 false。
+        /// </summary>
+        public static bool ProbeDevicePeriodsMs(MMDevice device, out double defaultMs, out double minMs)
+        {
+            defaultMs = 0.0;
+            minMs = 0.0;
+            if (device == null) return false;
+            try
+            {
+                AudioClient ac = device.AudioClient;
+                if (ac == null) return false;
+                defaultMs = ac.DefaultDevicePeriod / 10000.0;
+                minMs = ac.MinimumDevicePeriod / 10000.0;
+                return defaultMs > 0.0;
+            }
+            catch { return false; }
+        }
+
         /// <summary>与另一份配置的播放条件是否完全一致 (延迟/采样率/声道/回调)。</summary>
         public bool SameStreamShape(RenderStreamSettings other)
         {

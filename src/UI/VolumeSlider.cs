@@ -11,8 +11,10 @@ namespace StereoSplitter
     /// +10px 处, 控件底部十几像素纯属占位 —— 卡片里就成了"下面一大块空白"。
     /// 这里自己画: 已滑过的左段填蓝色, 右侧浅灰, 滑块白底蓝边, 轨道垂直居中。
     ///
-    /// 行为对齐原 TrackBar:
-    ///   - 点滑块拖 = 连续跟随; 点轨道 = ±LargeChange 一次 (与"点击每次 5%"一致)
+    /// 行为对齐原 TrackBar, 并扩展非滑块处的拖动:
+    ///   - 点滑块拖 = 连续跟随光标
+    ///   - 鼠标不在滑块上 (轨道/空白处) 按住拖动 = 按水平位移相对移动, 不跳变
+    ///   - 鼠标不在滑块上单击 (未拖动) = ±LargeChange 一次 (与"点击每次 5%"一致)
     ///   - 方向键 ±SmallChange, PageUp/PageDown ±LargeChange, Home/End 到两端
     ///   - ValueChanged 任何变化都发; Scroll 只在用户操作时发 (程序赋值不发, 免得回写循环)
     /// </summary>
@@ -25,6 +27,13 @@ namespace StereoSplitter
         int largeChange = 5;
         bool dragging;
         bool hoverThumb;
+        bool relativeDrag;      // 非滑块处按下: 拖动按位移相对移动, 未拖动松开才步进
+        int dragStartX;         // 相对拖动基准: 按下时的 X 与值
+        int dragStartValue;
+        bool dragMoved;         // 相对拖动已超过点击容差 (抬起不再按单击步进)
+
+        /// <summary>非滑块处按下后, 水平移动超过此像素数才算拖动 (否则抬起按单击处理)。</summary>
+        internal const int RelativeDragSlop = 3;
 
         static readonly Color TrackBack = Color.FromArgb(216, 219, 224);
         static readonly Color Accent = Color.FromArgb(0, 120, 215);
@@ -203,6 +212,22 @@ namespace StereoSplitter
             return minimum + (int)Math.Round(ratio * (maximum - minimum));
         }
 
+        /// <summary>
+        /// 非滑块处按下拖动时的目标值: 以按下时的值为基准, 按鼠标水平位移等比例换算。
+        /// 不做绝对跳值 (光标位置不代表值), 且始终以起点为基准换算, 夹到端点后往回拖不滞后。
+        /// </summary>
+        internal static int RelativeDragTarget(int startValue, int deltaX, int spanX,
+            int minValue, int maxValue)
+        {
+            if (spanX <= 0 || maxValue <= minValue)
+                return Math.Max(minValue, Math.Min(maxValue, startValue));
+            double target = startValue + deltaX * (double)(maxValue - minValue) / spanX;
+            int v = (int)Math.Round(target);
+            if (v < minValue) v = minValue;
+            if (v > maxValue) v = maxValue;
+            return v;
+        }
+
         void SetValue(int v, bool fromUser)
         {
             if (v < minimum) v = minimum;
@@ -275,12 +300,18 @@ namespace StereoSplitter
             if (thumb.Contains(e.Location))
             {
                 dragging = true;
+                relativeDrag = false;
+                dragMoved = false;
             }
             else
             {
-                // 点轨道: 与 TrackBar 一样按 LargeChange 走一格, 不是直接跳过去
-                int step = e.X > cx ? largeChange : -largeChange;
-                SetValue(value + step, true);
+                // 鼠标不在滑块上 (轨道/空白处): 不立刻跳值也不立刻步进。
+                // 按住拖动 = 相对移动 (见 OnMouseMove); 没拖动就松开 = 单击走一格 (见 OnMouseUp)。
+                dragging = true;
+                relativeDrag = true;
+                dragStartX = e.X;
+                dragStartValue = value;
+                dragMoved = false;
             }
             Capture = true;
         }
@@ -292,8 +323,26 @@ namespace StereoSplitter
 
             if (dragging)
             {
-                if ((e.Button & MouseButtons.Left) == 0) { dragging = false; Capture = false; }
-                else { SetValue(XToValue(e.X), true); return; }
+                if ((e.Button & MouseButtons.Left) == 0)
+                {
+                    dragging = false;
+                    relativeDrag = false;
+                    Capture = false;
+                }
+                else if (relativeDrag)
+                {
+                    int dx = e.X - dragStartX;
+                    if (!dragMoved && Math.Abs(dx) < RelativeDragSlop) return;
+                    dragMoved = true;
+                    SetValue(RelativeDragTarget(dragStartValue, dx, TrackRight - TrackLeft,
+                        minimum, maximum), true);
+                    return;
+                }
+                else
+                {
+                    SetValue(XToValue(e.X), true);
+                    return;
+                }
             }
 
             int cx = ValueToX(value);
@@ -308,8 +357,18 @@ namespace StereoSplitter
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            base.OnMouseUp(e);
+            // 非滑块处按下且没拖动 = 单击轨道: 与 TrackBar 一样按 LargeChange 走一格。
+            // 放在 base.OnMouseUp 之前: 订阅 MouseUp 的调用方 (卡片写回模型) 才能读到新值。
+            bool clickStep = relativeDrag && !dragMoved && Enabled;
             dragging = false;
+            relativeDrag = false;
+            if (clickStep)
+            {
+                int cx = ValueToX(value);
+                int step = dragStartX > cx ? largeChange : -largeChange;
+                SetValue(value + step, true);
+            }
+            base.OnMouseUp(e);
             Capture = false;
             if (mouseFocus)
             {

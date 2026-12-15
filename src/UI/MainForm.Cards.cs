@@ -1069,11 +1069,44 @@ namespace StereoSplitter
         void RefreshSettingsTip()
         {
             if (btnSettings == null || tipTop == null) return;
+            CrossoverSettings xo = crossover ?? CrossoverSettings.Default;
             tipTop.SetToolTip(btnSettings,
                 "更多\n" +
                 "缓冲档位: " + LatencyProfileShort() + "\n" +
+                "低音分频: " + xo.ShortText() + "\n" +
                 "自动时钟校正: " + (driftMode == 0 ? "关" : "开") + "\n" +
                 "关闭时收进托盘: " + (chkMinimizeToTray.Checked ? "开" : "关"));
+        }
+
+        SettingsFlyout.CrossoverCallbacks CrossoverConfigCallbacks()
+        {
+            return new SettingsFlyout.CrossoverCallbacks
+            {
+                Current = () => crossover ?? CrossoverSettings.Default,
+                CanEdit = () => state != AppState.Starting && state != AppState.Stopping,
+                Apply = ApplyCrossoverSettings
+            };
+        }
+
+        void ApplyCrossoverSettings(CrossoverSettings next)
+        {
+            if (next == null) return;
+            CrossoverSettings cur = crossover ?? CrossoverSettings.Default;
+            if (cur.SameAs(next)) return;
+            crossover = next;
+            SaveSettings();
+            RefreshSettingsTip();
+            if (settingsFlyout != null && !settingsFlyout.IsDisposed)
+                settingsFlyout.RefreshCrossoverValue();
+            if (running)
+            {
+                ApplyRoutingHot("低音分频", true);
+                Log("[设置] 低音分频已热生效: " + next.Describe());
+            }
+            else
+            {
+                Log("[设置] 低音分频: " + next.Describe());
+            }
         }
 
         /// <summary>
@@ -1100,7 +1133,7 @@ namespace StereoSplitter
             loadingSettings = true;          // 搬入阶段: 不落盘、不产生副作用
             try
             {
-                f = new SettingsFlyout(SettingsControls(), SpecConfigCallbacks());
+                f = new SettingsFlyout(SettingsControls(), SpecConfigCallbacks(), CrossoverConfigCallbacks());
                 settingsFlyout = f;
             }
             finally
@@ -1227,7 +1260,17 @@ namespace StereoSplitter
                 delegate { return (state == AppState.Running && engine != null) ? runCaptureId : null; },
                 delegate { return (state == AppState.Running && engine != null) ? engine.CaptureRate : 0; },
                 ApplyCalibratedVolume,
-                EnterCalibVolumeContext);
+                EnterCalibVolumeContext,
+                ApplyCalibratedDelayTenth,
+                delegate { return crossover ?? CrossoverSettings.Default; },
+                WriteLogFileOnly,
+                delegate(bool invert)
+                {
+                    CrossoverSettings cur = crossover ?? CrossoverSettings.Default;
+                    if (!cur.Enabled || cur.InvertSubPolarity == invert) return;
+                    ApplyCrossoverSettings(new CrossoverSettings(
+                        cur.Enabled, cur.CutoffHz, cur.MainHpf, cur.SubsonicHpf, invert, cur.SubGainDb));
+                });
             calibForm.FormClosed += delegate { calibForm = null; };
             // 批128: 不传 owner —— owned 窗口永远压在 MainForm 之上, 用户要能把它切到后面。
             // 校准窗自己 ShowInTaskbar=true, 被主窗口盖住后可从任务栏切回。
@@ -1259,7 +1302,7 @@ namespace StereoSplitter
                 {
                     DeviceId = id,
                     Display = CalibLaneDisplayName(id),
-                    CurrentDelayMs = (int)cards[i].nudDelay.Value,
+                    CurrentDelayTenthMs = DelayUnits.FromMsExact((double)cards[i].nudDelay.Value),
                     // 批206 (审查 P1-5): 校准必须按真实分流给这台设备的输出声道数播放,
                     // 否则链路差异 (声道数不同 → 端点分配的缓冲不同) 会被算进延迟读数。
                     OutChannels = CalibOutChannels(id),
@@ -1269,10 +1312,48 @@ namespace StereoSplitter
                     CurrentVolumePercent = Math.Max(0, Math.Min(100, cards[i].volTrack.Value)),
                     VolumeIsEndpoint = epAvail,
                     VolumeCurrentDb = curDb,
-                    VolumeMaxDb = maxDb
+                    VolumeMaxDb = maxDb,
+                    FineTrimDb = cards[i].Model.FineTrimDb,
+                    // 批244 (审查 C3 + 2.1 分频响度): 带出静音状态与分频角色
+                    Muted = CalibLaneMuted(id),
+                    FilterRole = CalibLaneFilterRole(id)
                 });
             }
             return list;
+        }
+
+        /// <summary>批244 (审查 C3): 某台输出设备绑定的所有卡片是否全部处于静音状态。</summary>
+        bool CalibLaneMuted(string deviceId)
+        {
+            bool found = false;
+            for (int j = 0; j < cards.Count; j++)
+            {
+                if (!string.Equals(SafeDeviceId(cards[j].SelectedDeviceIndex), deviceId, StringComparison.Ordinal)) continue;
+                found = true;
+                if (!cards[j].btnMute.Muted) return false;
+            }
+            return found;
+        }
+
+        /// <summary>批244: 按绑定声道判定某台输出设备在 2.1 低音管理中的分频角色。</summary>
+        ChannelFilterRole CalibLaneFilterRole(string deviceId)
+        {
+            bool hasSub = false, hasMain = false;
+            for (int j = 0; j < cards.Count && j < models.Count; j++)
+            {
+                if (!string.Equals(SafeDeviceId(cards[j].SelectedDeviceIndex), deviceId, StringComparison.Ordinal)) continue;
+                OutputCardModel m = models[j];
+                if (m == null || m.Slots == null) continue;
+                for (int s = 0; s < m.Slots.Count; s++)
+                {
+                    string key = m.Slots[s] != null ? m.Slots[s].ChannelKey : "";
+                    if (key == "LFE") hasSub = true;
+                    else if (key == "FL" || key == "FR") hasMain = true;
+                }
+            }
+            if (hasSub && !hasMain) return ChannelFilterRole.SubLpf;
+            if (hasMain && !hasSub) return ChannelFilterRole.MainHpf;
+            return ChannelFilterRole.Bypass;
         }
 
         /// <summary>
@@ -1303,13 +1384,21 @@ namespace StereoSplitter
         /// </summary>
         void ApplyCalibratedDelay(string deviceId, int delayMs)
         {
+            ApplyCalibratedDelayTenth(deviceId, delayMs * 10);
+        }
+
+        /// <summary>批242: 以 0.1 ms 精度把校准延迟写回卡片并触发热更新与落盘。</summary>
+        void ApplyCalibratedDelayTenth(string deviceId, int delayTenthMs)
+        {
+            int clamped = DelayUnits.ClampTenthMs(delayTenthMs);
+            decimal target = (decimal)(clamped / 10.0);
             for (int i = 0; i < cards.Count; i++)
             {
                 OutputCardControl c = cards[i];
                 if (SafeDeviceId(c.SelectedDeviceIndex) != deviceId) continue;
-                if ((int)c.nudDelay.Value != delayMs) c.nudDelay.Value = delayMs;
+                if (c.nudDelay.Value != target) c.nudDelay.Value = target;
             }
-            Log("[校准] " + DevNameFor(deviceId) + " 延迟 → " + delayMs + " ms");
+            Log("[校准] " + DevNameFor(deviceId) + " 延迟 → " + DelayUnits.Format(clamped) + " ms");
         }
 
         /// <summary>
@@ -1347,6 +1436,15 @@ namespace StereoSplitter
                 Log("[校准] 找不到 " + DevNameFor(deviceId) + " 的卡片，音量未写入。");
                 return -1;
             }
+            // 批244 (审查 C3): 已静音的设备不自动解除静音，也不悄悄覆盖其滑条。
+            bool allMuted = true;
+            for (int k = 0; k < idx.Count; k++)
+                if (!cards[idx[k]].btnMute.Muted) { allMuted = false; break; }
+            if (allMuted)
+            {
+                Log("[校准] " + DevNameFor(deviceId) + " 当前已静音，跳过音量写入（不自动解除静音）。");
+                return -1;
+            }
 
             // ---- 混音增益: 百分比就是精确解, 写完读回卡片值核对 ----
             if (!endpointCarrier)
@@ -1355,6 +1453,7 @@ namespace StereoSplitter
                 {
                     if (cards[idx[k]].volTrack.Value != want) cards[idx[k]].volTrack.Value = want;
                     cards[idx[k]].Model.Volume = want;
+                    cards[idx[k]].Model.FineTrimDb = 0.0;
                 }
                 int back = cards[idx[0]].volTrack.Value;
                 if (back != want)
@@ -1385,6 +1484,10 @@ namespace StereoSplitter
                 b = new EndpointVolumeBinding(d, "校准", Log);   // 所有权转移, 下面不再管 d
                 d = null;
                 if (!b.IsValid) { Log("[校准] " + DevNameFor(deviceId) + " 端点音量接口不可用，音量未写入。"); return -1; }
+                // 批246 (P1-4): 校准写入前顺带巡检端点内部左右平衡，防 Windows 隐藏平衡偏移干扰校准效果。
+                double balDiff;
+                string balSummary;
+                b.CheckChannelBalance(out balDiff, out balSummary);
 
                 float orig = b.ReadVolume();
                 double d0;
@@ -1431,8 +1534,30 @@ namespace StereoSplitter
                         cand = next;
                     }
                     final = best;
+                    // 批246 (P1-3): 若粗步进端点最优格落在目标电平下方 >0.25dB，尝试向上探测最小"略高于目标"的一格，
+                    // 再用纯浮点数字残差衰减 (FineTrimDb ∈ [-6, 0]) 精确吸收多余 dB，把蓝牙 AVRCP 粗步进残差压到 ±0.1dB。
+                    if (final >= 0 && final < 100 && !double.IsNaN(achieved) && achieved < targetLevelDb - 0.25)
+                    {
+                        int probeLimit = Math.Min(100, final + 8);
+                        for (int up = final + 1; up <= probeLimit; up++)
+                        {
+                            if (!b.WriteVolume(up / 100f)) break;
+                            lastWritten = up;
+                            double gotUp;
+                            if (!b.ReadLevelDb(out gotUp)) break;
+                            if (gotUp >= targetLevelDb)
+                            {
+                                if (gotUp - targetLevelDb <= 6.0)
+                                {
+                                    final = up;
+                                    achieved = gotUp;
+                                }
+                                break;
+                            }
+                        }
+                    }
                     // 循环可能停在"比最优候选更差"的那一格上 (上一轮更接近目标, 之后又试了一格)。
-                    // 端点此刻停在 lastWritten, 不一定就是 best —— 必须把端点落回 best 并重读,
+                    // 端点此刻停在 lastWritten, 不一定就是 best —— 必须把端点落回 final 并重读,
                     // 否则运行态下卡片写 final、端点却停在别的百分比上 (卡片值 == final 时卡片那条
                     // 路径根本不触发, 差值就永久留在端点里)。
                     if (final >= 0 && lastWritten != final)
@@ -1479,11 +1604,21 @@ namespace StereoSplitter
                 return -1;
             }
 
+            double fineTrimDb = LatencyCalibrationForm.ComputeResidualTrimDb(achieved, targetLevelDb);
+            double prevTrim = cards[idx[0]].Model.FineTrimDb;
             // 卡片百分比走与用户拖滑条同一条路径 (端点写入/热更新 + 存盘)。
+            // 注意: volTrack.Value 赋值会同步触发 OnCardVolumeScrolled (其内手动清零 FineTrimDb)，
+            // 所以必须在写完 volTrack.Value 之后再落入本次校准算出的 fineTrimDb。
             for (int k = 0; k < idx.Count; k++)
             {
                 if (cards[idx[k]].volTrack.Value != final) cards[idx[k]].volTrack.Value = final;
                 cards[idx[k]].Model.Volume = final;
+                cards[idx[k]].Model.FineTrimDb = fineTrimDb;
+            }
+            if (Math.Abs(fineTrimDb - prevTrim) > 1e-4)
+            {
+                if (running) ApplyRoutingHot("校准数字细调", true);
+                SaveSettings();
             }
             int readBack = cards[idx[0]].volTrack.Value;
             if (readBack != final)
@@ -1492,14 +1627,17 @@ namespace StereoSplitter
                 return -1;
             }
 
-            double resid = double.IsNaN(achieved) ? double.NaN : achieved - targetLevelDb;
+            double resid = double.IsNaN(achieved) ? double.NaN : (achieved + fineTrimDb) - targetLevelDb;
+            string trimText = fineTrimDb < -0.001
+                ? string.Format(" + 数字细调 {0:0.00} dB", fineTrimDb)
+                : "";
             string tail = double.IsNaN(resid) ? ""
                 : (Math.Abs(resid) <= LatencyCalibrationForm.VolumeMatchToleranceDb
-                    ? string.Format("（实测 {0:0.0} dB）", achieved)
+                    ? string.Format("（实测 {0:0.0} dB{1}）", achieved, trimText)
                     : (final >= 100 || final <= 0
                         // 顶到 0%/100% 不是"音量格太粗", 是这一路已经到头了 (目标电平够不着)。
                         ? string.Format("；已顶到音量 {0}%，仍差 {1:+0.0;-0.0} dB，请手动处理", final, resid)
-                        : string.Format("；该设备音量格较粗，仍差 {0:+0.0;-0.0} dB，请手动微调", resid)));
+                        : string.Format("；该设备音量格较粗{0}，仍差 {1:+0.0;-0.0} dB，请手动微调", trimText, resid)));
             Log("[校准] " + DevNameFor(deviceId) + " 音量 → " + final + "%（端点闭环" + tail + "）" +
                 (idx.Count > 1 ? "，同设备 " + idx.Count + " 张卡片一并写入" : ""));
             return final;
@@ -1723,8 +1861,8 @@ namespace StereoSplitter
                 int want = int.MaxValue;
                 for (int c = 0; c < cards.Count; c++)
                     if (string.Equals(cards[c].Model.DeviceId, run[i].DeviceId, StringComparison.Ordinal))
-                        want = Math.Min(want, Math.Max(0, cards[c].Model.DelayMs));
-                if (want != int.MaxValue && want != run[i].DelayMs) return true;
+                        want = Math.Min(want, Math.Max(0, cards[c].Model.DelayTenthMs));
+                if (want != int.MaxValue && want != run[i].DelayTenthMs) return true;
             }
             return false;
         }
@@ -1742,6 +1880,13 @@ namespace StereoSplitter
         void OnCardVolumeScrolled(OutputCardControl card, bool isSlot)
         {
             if (volSyncing) return;
+            // 批246 (P1-3): 用户手动拖动主音量滑条时自动清零校准期留下的数字残差细调，避免隐蔽衰减残留。
+            bool clearedTrim = false;
+            if (!isSlot && card.Model.FineTrimDb < -0.001)
+            {
+                card.Model.FineTrimDb = 0.0;
+                clearedTrim = true;
+            }
             // 主滑条 = 设备端点音量; 行滑条 = 混音增益 (端点音量是设备级单值, 分不了声道)
             var b = (bindings != null) ? bindings.SinkOf(card.Model.DeviceId) : null;
             bool wroteEndpoint = false;
@@ -1761,7 +1906,7 @@ namespace StereoSplitter
                 }
             }
             // 拖动中的热更新: 只改增益, 不记日志 (一次拖动几十次事件, 记了就是刷屏)
-            if (!wroteEndpoint && running) ApplyRoutingHot("音量", true);
+            if ((!wroteEndpoint || clearedTrim) && running) ApplyRoutingHot("音量", true);
             SaveSettings();
         }
 

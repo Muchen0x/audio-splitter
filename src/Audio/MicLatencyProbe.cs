@@ -127,6 +127,12 @@ namespace StereoSplitter
         /// </summary>
         internal const double ClippedAmplitude = 0.90;
         /// <summary>
+        /// 批244 (审查 B3): 录音样本真实硬削顶判定阈值 (≥ 0.99 ≈ -0.09 dBFS)。
+        /// <para>仅有 <see cref="ClippedAmplitude"/> (按匹配滤波模板相对幅度判) 在重度削顶时会漏判 ——
+        /// 波形被削平后匹配滤波幅度反而被压低到 0.90 以下。因此额外检查录音窗内原始样本峰值。</para>
+        /// </summary>
+        internal const float RecordingClipPeak = 0.99f;
+        /// <summary>
         /// 扫频之前的静音: 让 WASAPI 缓冲先排满, 保证 Play() 到出声的路径是稳态。
         /// <para>100ms 而不是更长: 前面已有 <see cref="WarmupSegments"/> 段预热, 端点早就是稳态了, 前导在这里只剩
         /// "给扫频让出一点位置"的作用, 缩短它直接换成可测延迟量程。</para>
@@ -445,16 +451,281 @@ namespace StereoSplitter
                 if (dev == null) throw new InvalidOperationException("输出设备已不在 (被拔出或禁用)");
 
                 List<double> latencies, confidences, psrs, amps;
+                List<bool> recClips;
                 List<string> errors;
                 string renderUsed, renderNote;
                 PlayRun(dev, takes, outChannels, renderSampleRate, out latencies, out confidences, out psrs,
-                    out amps, out errors, out renderUsed, out renderNote);
-                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, errors, takes);
+                    out amps, out recClips, out errors, out renderUsed, out renderNote);
+                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, recClips, errors, takes);
                 m.RenderUsed = renderUsed ?? "";
                 m.RenderNote = renderNote;
                 return m;
             }
             finally { if (dev != null) { try { dev.Dispose(); } catch { } } }
+        }
+
+        /// <summary>
+        /// 批244: 2.1 分频段粉红噪声响度测量 —— 在该输出设备的实际工作频段（主箱 100~2000Hz / 低音箱 40~100Hz）
+        /// 播放带限粉红噪声并从麦克风录音测得带内传递增益（dB），解决普通全频箱当低音时宽带扫频响度与低频实际量感脱节的问题。
+        /// </summary>
+        public BandLoudnessResult MeasureBandLevel(string renderDeviceId, ChannelFilterRole role,
+            CrossoverSettings crossover, double estimatedLatencyMs, int outChannels = 0,
+            int renderSampleRate = 0)
+        {
+            if (capture == null) return new BandLoudnessResult { Note = "采集尚未启动" };
+            if (captureFailed) return new BandLoudnessResult { Note = "麦克风采集中断" };
+            if (string.IsNullOrEmpty(renderDeviceId)) return new BandLoudnessResult { Note = "未绑定输出设备" };
+            if (Canceled) throw new OperationCanceledException();
+
+            MMDevice dev = null;
+            try
+            {
+                try { dev = enumerator.GetDevice(renderDeviceId); }
+                catch (Exception ex) { return new BandLoudnessResult { Note = "打不开输出设备: " + ex.Message }; }
+                if (dev == null) return new BandLoudnessResult { Note = "输出设备已不在" };
+
+                WaveFormat fmt = dev.AudioClient.MixFormat;
+                SampleKind kind = KindOf(fmt);
+                if (kind == SampleKind.Unsupported)
+                    return new BandLoudnessResult { Note = "输出设备格式不支持" };
+
+                int wantChannels = outChannels > 0 ? outChannels : fmt.Channels;
+                string rateNote;
+                int renderRate = ResolveRenderRate(renderSampleRate, fmt.SampleRate, out rateNote);
+                RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, renderRate, wantChannels);
+
+                double latSec = (double.IsNaN(estimatedLatencyMs) || estimatedLatencyMs < 0)
+                    ? 0.0
+                    : Math.Min(1.2, estimatedLatencyMs / 1000.0);
+                const double settleSec = 0.15;
+                double leadSec = settleSec + BandLoudnessProbe.NoiseFloorSeconds + 0.10;
+                double tailSec = Math.Max(0.45, latSec + 0.35);
+
+                double refRms;
+                float[] mono = BandLoudnessProbe.BuildBandTestSignal(
+                    settings.SampleRate, BandLoudnessProbe.SignalSeconds, role, crossover, out refRms);
+                byte[] payload = BuildMonoPayload(settings.SampleRate, settings.Channels, SampleKind.Float32,
+                    leadSec, mono, tailSec);
+
+                double t0;
+                int waitMs = (int)Math.Round((leadSec + BandLoudnessProbe.SignalSeconds + tailSec) * 1000.0) + 150;
+                using (var player = settings.CreatePlayer(dev))
+                {
+                    try
+                    {
+                        player.Init(new PayloadProvider(settings.ToWaveFormat(), payload));
+                    }
+                    catch
+                    {
+                        mono = BandLoudnessProbe.BuildBandTestSignal(
+                            fmt.SampleRate, BandLoudnessProbe.SignalSeconds, role, crossover, out refRms);
+                        payload = BuildMonoPayload(fmt.SampleRate, fmt.Channels, kind, leadSec, mono, tailSec);
+                        player.Init(new PayloadProvider(fmt, payload));
+                    }
+                    t0 = clock.Elapsed.TotalSeconds;
+                    player.Play();
+                    for (int waited = 0; waited < waitMs; waited += 50)
+                    {
+                        if (Canceled || stopping) break;
+                        Thread.Sleep(Math.Min(50, waitMs - waited));
+                    }
+                    try { player.Stop(); } catch { }
+                }
+
+                if (Canceled || stopping) throw new OperationCanceledException();
+
+                double dummyOrigin;
+                int dummyS0;
+                float[] noiseClip = ExtractRecordedWindow(
+                    t0 + settleSec, t0 + settleSec + BandLoudnessProbe.NoiseFloorSeconds,
+                    out dummyOrigin, out dummyS0);
+                float[] signalClip = ExtractRecordedWindow(
+                    t0 + leadSec + latSec, t0 + leadSec + latSec + BandLoudnessProbe.SignalSeconds,
+                    out dummyOrigin, out dummyS0);
+
+                return BandLoudnessProbe.AnalyzeBandRecording(
+                    noiseClip, signalClip, rate, role, crossover, refRms);
+            }
+            finally { if (dev != null) { try { dev.Dispose(); } catch { } } }
+        }
+
+        /// <summary>
+        /// 批247 (P2-5): 2.1 分频区相位自动判定 —— 按各路已测延迟补偿同步播放两段分频过渡带粉红噪声
+        ///（A 段低音 0°、B 段低音 180° 反相），比较麦克风处叠加响度并推荐低频更饱满的一档。
+        /// 所有播放器严格经 <see cref="RenderStreamSettings.CreatePlayer"/> 构造。
+        /// </summary>
+        public PolarityProbeResult MeasureSubPolarity(IList<CalibLane> mainLanes, CalibLane subLane,
+            CrossoverSettings crossover, int renderSampleRate = 0)
+        {
+            if (capture == null || captureFailed)
+                return new PolarityProbeResult { Note = "麦克风采集不可用" };
+            if (mainLanes == null || mainLanes.Count == 0 || subLane == null || string.IsNullOrEmpty(subLane.DeviceId))
+                return new PolarityProbeResult { Note = "缺少主声道或低音通道" };
+            if (Canceled || stopping) throw new OperationCanceledException();
+
+            var all = new List<CalibLane>(mainLanes.Count + 1);
+            var isSub = new List<bool>(mainLanes.Count + 1);
+            double maxMeasuredMs = 0.0;
+            for (int i = 0; i < mainLanes.Count; i++)
+            {
+                if (mainLanes[i] == null || string.IsNullOrEmpty(mainLanes[i].DeviceId)) continue;
+                all.Add(mainLanes[i]);
+                isSub.Add(false);
+                if (!double.IsNaN(mainLanes[i].MeasuredMs) && mainLanes[i].MeasuredMs > maxMeasuredMs)
+                    maxMeasuredMs = mainLanes[i].MeasuredMs;
+            }
+            if (all.Count == 0) return new PolarityProbeResult { Note = "无有效主声道" };
+            all.Add(subLane);
+            isSub.Add(true);
+            if (!double.IsNaN(subLane.MeasuredMs) && subLane.MeasuredMs > maxMeasuredMs)
+                maxMeasuredMs = subLane.MeasuredMs;
+
+            var devs = new List<MMDevice>(all.Count);
+            var players = new List<WasapiOut>(all.Count);
+            try
+            {
+                const double baseLeadSec = 0.25;
+                const double gapSec = 0.35;
+                double segSec = BandLoudnessProbe.PolaritySegmentSeconds;
+                double maxLatSec = Math.Min(1.2, Math.Max(0.0, maxMeasuredMs / 1000.0));
+                double tailSec = Math.Max(0.45, maxLatSec + 0.35);
+
+                for (int i = 0; i < all.Count; i++)
+                {
+                    CalibLane lane = all[i];
+                    MMDevice dev = enumerator.GetDevice(lane.DeviceId);
+                    if (dev == null) return new PolarityProbeResult { Note = "输出设备不可用: " + lane.Display };
+                    devs.Add(dev);
+
+                    WaveFormat fmt = dev.AudioClient.MixFormat;
+                    SampleKind kind = KindOf(fmt);
+                    if (kind == SampleKind.Unsupported)
+                        return new PolarityProbeResult { Note = "输出设备格式不支持: " + lane.Display };
+
+                    int wantCh = lane.OutChannels > 0 ? lane.OutChannels : fmt.Channels;
+                    string rateNote;
+                    int renderRate = ResolveRenderRate(renderSampleRate, fmt.SampleRate, out rateNote);
+                    RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, renderRate, wantCh);
+
+                    double laneDelaySec = lane.HasSuggestion
+                        ? lane.SuggestedTenthMs / 10000.0
+                        : Math.Max(0.0, (maxMeasuredMs - (double.IsNaN(lane.MeasuredMs) ? maxMeasuredMs : lane.MeasuredMs)) / 1000.0);
+                    double leadA = baseLeadSec + laneDelaySec;
+
+                    float[] mainSig, subSig;
+                    BandLoudnessProbe.BuildPolarityTestSignals(settings.SampleRate, segSec, crossover, out mainSig, out subSig);
+                    float[] segA = isSub[i] ? subSig : mainSig;
+                    float[] segB = isSub[i] ? NegateCopy(subSig) : mainSig;
+                    byte[] payload = BuildDualSegmentPayload(settings.SampleRate, settings.Channels, SampleKind.Float32,
+                        leadA, segA, gapSec, segB, tailSec);
+
+                    WasapiOut player = settings.CreatePlayer(dev);
+                    players.Add(player);
+                    try
+                    {
+                        player.Init(new PayloadProvider(settings.ToWaveFormat(), payload));
+                    }
+                    catch
+                    {
+                        BandLoudnessProbe.BuildPolarityTestSignals(fmt.SampleRate, segSec, crossover, out mainSig, out subSig);
+                        segA = isSub[i] ? subSig : mainSig;
+                        segB = isSub[i] ? NegateCopy(subSig) : mainSig;
+                        payload = BuildDualSegmentPayload(fmt.SampleRate, fmt.Channels, kind,
+                            leadA, segA, gapSec, segB, tailSec);
+                        player.Init(new PayloadProvider(fmt, payload));
+                    }
+                }
+
+                // 屏障并行起播所有参与路，确保 0°/180° 两段中主箱与低音箱按各自补偿延迟同刻到达麦克风
+                int n = players.Count;
+                var ready = new CountdownEvent(n);
+                var go = new ManualResetEventSlim(false);
+                var threads = new Thread[n];
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = i;
+                    var t = new Thread(delegate ()
+                    {
+                        try
+                        {
+                            ready.Signal();
+                            go.Wait();
+                            players[idx].Play();
+                        }
+                        catch { }
+                    }) { IsBackground = true, Name = "PolarityPlay-" + idx };
+                    threads[i] = t;
+                    t.Start();
+                }
+                ready.Wait(1000);
+                double t0 = clock.Elapsed.TotalSeconds;
+                go.Set();
+                for (int i = 0; i < n; i++) threads[i].Join(2000);
+                ready.Dispose();
+                go.Dispose();
+
+                double totalSec = baseLeadSec + maxLatSec + segSec + gapSec + segSec + tailSec;
+                int waitMs = (int)Math.Round(totalSec * 1000.0) + 150;
+                for (int waited = 0; waited < waitMs; waited += 50)
+                {
+                    if (Canceled || stopping) break;
+                    Thread.Sleep(Math.Min(50, waitMs - waited));
+                }
+                for (int i = 0; i < players.Count; i++) { try { players[i].Stop(); } catch { } }
+                if (Canceled || stopping) throw new OperationCanceledException();
+
+                double dummyOrigin;
+                int dummyS0;
+                double arrA = t0 + baseLeadSec + maxLatSec;
+                double arrB = arrA + segSec + gapSec;
+                float[] recNormal = ExtractRecordedWindow(arrA, arrA + segSec, out dummyOrigin, out dummyS0);
+                float[] recInverted = ExtractRecordedWindow(arrB, arrB + segSec, out dummyOrigin, out dummyS0);
+                return BandLoudnessProbe.EvaluatePolarityPair(recNormal, recInverted, rate, crossover);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                return new PolarityProbeResult { Note = "相位同步测量失败: " + ex.Message };
+            }
+            finally
+            {
+                for (int i = 0; i < players.Count; i++) { try { players[i].Dispose(); } catch { } }
+                for (int i = 0; i < devs.Count; i++) { try { devs[i].Dispose(); } catch { } }
+            }
+        }
+
+        static float[] NegateCopy(float[] src)
+        {
+            var dst = new float[src.Length];
+            for (int i = 0; i < src.Length; i++) dst[i] = -src[i];
+            return dst;
+        }
+
+        static byte[] BuildDualSegmentPayload(int playRate, int ch, SampleKind kind,
+            double leadA, float[] segA, double gapSec, float[] segB, double tailSec)
+        {
+            int bytesPer = kind == SampleKind.Pcm16 ? 2 : (kind == SampleKind.Pcm24 ? 3 : 4);
+            int fLead = Math.Max(0, (int)Math.Round(leadA * playRate));
+            int fGap = Math.Max(0, (int)Math.Round(gapSec * playRate));
+            int fTail = Math.Max(0, (int)Math.Round(tailSec * playRate));
+            int lenA = segA != null ? segA.Length : 0;
+            int lenB = segB != null ? segB.Length : 0;
+            long totalFrames = (long)fLead + lenA + fGap + lenB + fTail;
+            var buf = new byte[totalFrames * ch * bytesPer];
+            for (int i = 0; i < lenA; i++)
+            {
+                float v = segA[i];
+                int at = (fLead + i) * ch;
+                for (int c = 0; c < ch; c++) WriteSample(buf, (at + c) * bytesPer, kind, v);
+            }
+            int startB = fLead + lenA + fGap;
+            for (int i = 0; i < lenB; i++)
+            {
+                float v = segB[i];
+                int at = (startB + i) * ch;
+                for (int c = 0; c < ch; c++) WriteSample(buf, (at + c) * bytesPer, kind, v);
+            }
+            return buf;
         }
 
         /// <summary>
@@ -464,7 +735,7 @@ namespace StereoSplitter
         /// 由上层拒判 —— 这正是批210 实测到的蓝牙冷启动假读数 (560~650ms vs 热链路 300ms) 的兜底。</para>
         /// </summary>
         static LaneMeasurement FinishMeasurement(List<double> latencies, List<double> confidences,
-            List<double> psrs, List<double> amps, List<string> errors, int takes)
+            List<double> psrs, List<double> amps, List<bool> recClips, List<string> errors, int takes)
         {
             var result = new LaneMeasurement { Takes = takes, LatencyMs = double.NaN, Confidence = 0 };
             for (int i = 0; i < latencies.Count; i++)
@@ -495,10 +766,11 @@ namespace StereoSplitter
             result.SpreadMs = verdict.SpreadMs;
             result.Takes = result.Samples.Count;
             // 批233: 响度与延迟必须同源 —— 同一个采用窗口, 否则守卫丢掉前几段时两边基准不一致。
+            // 批244 (审查 B3): 同时传入各段原始录音窗硬削顶标志。
             double chirpDb, chirpSpread;
             bool chirpClipped;
             SummarizeChirpDb(amps, verdict.Start, verdict.Count,
-                out chirpDb, out chirpSpread, out chirpClipped);
+                out chirpDb, out chirpSpread, out chirpClipped, recClips);
             result.ChirpDb = chirpDb;
             result.SpreadDb = chirpSpread;
             result.Clipped = chirpClipped;
@@ -514,6 +786,15 @@ namespace StereoSplitter
         internal static void SummarizeChirpDb(IList<double> amps, int from, int count,
             out double chirpDb, out double spreadDb, out bool clipped)
         {
+            SummarizeChirpDb(amps, from, count, out chirpDb, out spreadDb, out clipped, null);
+        }
+
+        /// <summary>
+        /// 批244 (审查 B3): 同上，但额外检查采用窗口内各段原始录音峰值是否触发硬削顶 (<see cref="RecordingClipPeak"/>)。
+        /// </summary>
+        internal static void SummarizeChirpDb(IList<double> amps, int from, int count,
+            out double chirpDb, out double spreadDb, out bool clipped, IList<bool> recClips)
+        {
             chirpDb = double.NaN;
             spreadDb = 0;
             clipped = false;
@@ -524,12 +805,14 @@ namespace StereoSplitter
 
             var db = new List<double>(Math.Max(1, hi - lo));
             double peak = 0;
+            bool anyRecClip = false;
             for (int i = lo; i < hi; i++)
             {
                 double a = amps[i];
                 if (double.IsNaN(a) || double.IsInfinity(a) || a <= 1e-7) continue;
                 db.Add(20.0 * Math.Log10(a));
                 if (a > peak) peak = a;
+                if (recClips != null && i < recClips.Count && recClips[i]) anyRecClip = true;
             }
             if (db.Count == 0) return;
 
@@ -538,7 +821,22 @@ namespace StereoSplitter
                 ? db[db.Count / 2]
                 : 0.5 * (db[db.Count / 2 - 1] + db[db.Count / 2]);
             spreadDb = db[db.Count - 1] - db[0];
-            clipped = peak >= ClippedAmplitude;
+            clipped = peak >= ClippedAmplitude || anyRecClip;
+        }
+
+        /// <summary>批244 (审查 B3): 计算命中扫频时间窗内的原始录音最大绝对值。</summary>
+        internal static float WindowPeak(float[] seg, double offset, int length)
+        {
+            if (seg == null || seg.Length == 0 || length <= 0) return 0f;
+            int start = Math.Max(0, (int)Math.Floor(offset));
+            int end = Math.Min(seg.Length, (int)Math.Ceiling(offset) + length);
+            float peak = 0f;
+            for (int i = start; i < end; i++)
+            {
+                float a = Math.Abs(seg[i]);
+                if (a > peak) peak = a;
+            }
+            return peak;
         }
 
         /// <summary>
@@ -561,13 +859,14 @@ namespace StereoSplitter
         /// </summary>
         void PlayRun(MMDevice dev, int takes, int outChannels, int renderSampleRate,
             out List<double> latencies, out List<double> confidences,
-            out List<double> psrs, out List<double> amps,
+            out List<double> psrs, out List<double> amps, out List<bool> recClips,
             out List<string> errors, out string renderUsed, out string renderNote)
         {
             latencies = new List<double>();
             confidences = new List<double>();
             psrs = new List<double>();
             amps = new List<double>();
+            recClips = new List<bool>();
             errors = new List<string>();
             renderUsed = "";
             renderNote = null;
@@ -640,12 +939,14 @@ namespace StereoSplitter
                 try
                 {
                     double ms, conf, psr, amp;
-                    Analyze(segT0, out ms, out conf, out psr, out amp);
+                    bool recClipped;
+                    Analyze(segT0, out ms, out conf, out psr, out amp, out recClipped);
                     latencies.Add(ms);
                     confidences.Add(conf);
                     psrs.Add(psr);
-                    // 幅度只在成功的那一段才有值: 失败段不往 amps 里塞, 三个列表恒等长。
+                    // 幅度与硬削顶标志只在成功的那一段才有值: 失败段不塞入, 列表恒等长。
                     amps.Add(amp);
+                    recClips.Add(recClipped);
                 }
                 catch (Exception ex)
                 {
@@ -655,37 +956,20 @@ namespace StereoSplitter
             }
         }
 
-        /// <summary>在已录到的样本里定位本段扫频的起点。<paramref name="segT0"/> = 该段在时间轴上的起点。</summary>
-        void Analyze(double segT0, out double latencyMs, out double confidence, out double psr,
-            out double amplitude)
+        /// <summary>从连续采集缓冲中按单原点时基提取 <c>[winStart, winEnd)</c> 对应的录音样本。</summary>
+        float[] ExtractRecordedWindow(double winStart, double winEnd, out double origin, out int s0)
         {
-            psr = 0;
-            amplitude = 0;
-            LastPsr = 0;
-            // 分析窗卡死在本段内: 往前留 50ms 兜住时基误差, 往后留到段末前 50ms —— 再往后就可能
-            // 抓到**下一段**的扫频 (流内分段是首尾相接的), 那会把结果算成"延迟 = 段长"。
-            const double preRoll = 0.05;
-            double segStart = segT0 - preRoll;
-            double segEnd = segT0 + SegmentSeconds - 0.05;
-            int n = (int)Math.Round((segEnd - segStart) * rate);
+            origin = 0;
+            s0 = 0;
+            int n = (int)Math.Round((winEnd - winStart) * rate);
+            if (n <= 0) return null;
 
-            if (n <= 0) { latencyMs = double.NaN; confidence = 0; return; }
-
-            // —— 时基: 采集流是连续的, 所以"采样序号 → 时刻"是一条直线, 只需要一个原点。
-            // 原点用**块的中位数**估计 (每块都能反推出一个原点: 到达时刻 − 该块末采样序号/采样率)。
-            // 为什么不用"逐块时间戳": DataAvailable 的到达时刻有几十毫秒抖动 (上限就是一个缓冲长度),
-            // 逐块用它会让每次测量的基准都晃一下, 实测同一台设备的环路延迟在 35~44ms 之间跳。
-            // 单原点则把这点抖动抹平, 剩下的固定偏差对两路完全相同, 相减时抵消。
-            //
-            // 只取**离本段最近**的若干块: 麦克风时钟与系统时钟有 ppm 级偏差, 一次校准要连着跑十几秒,
-            // 用整场会话的中位数会让前后的段各带一点点偏移。就近取则每段都自洽。
-            double origin;
-            int[] absIdx = null;
-            float[][] datas = null;
+            int[] absIdx;
+            float[][] datas;
             lock (gate)
             {
-                if (blocks.Count == 0) { latencyMs = double.NaN; confidence = 0; psr = 0; return; }
-                double lo = segStart - 0.25, hi = segEnd + 0.25;
+                if (blocks.Count == 0) return null;
+                double lo = winStart - 0.25, hi = winEnd + 0.25;
                 var near = new List<double>();
                 for (int b = 0; b < blocks.Count; b++)
                 {
@@ -695,7 +979,6 @@ namespace StereoSplitter
                 }
                 if (near.Count < 3)
                 {
-                    // 段附近没有足够的块 (例如段落在采集启动之前): 退回全部块, 至少能给出结果
                     near.Clear();
                     for (int b = 0; b < blocks.Count; b++)
                         near.Add(blockStart[b] - (double)blockIndex[b] / rate);
@@ -706,7 +989,7 @@ namespace StereoSplitter
                 absIdx = blockIndex.ToArray();
             }
 
-            int s0 = (int)Math.Round((segStart - origin) * rate);
+            s0 = (int)Math.Round((winStart - origin) * rate);
             var seg = new float[n];
             for (int b = 0; b < datas.Length; b++)
             {
@@ -718,6 +1001,28 @@ namespace StereoSplitter
                 int dst = abs + from - s0;
                 for (int i = from; i < to; i++) seg[dst + (i - from)] = datas[b][i];
             }
+            return seg;
+        }
+
+        /// <summary>在已录到的样本里定位本段扫频的起点。<paramref name="segT0"/> = 该段在时间轴上的起点。</summary>
+        void Analyze(double segT0, out double latencyMs, out double confidence, out double psr,
+            out double amplitude, out bool recClipped)
+        {
+            psr = 0;
+            amplitude = 0;
+            recClipped = false;
+            LastPsr = 0;
+            // 分析窗卡死在本段内: 往前留 50ms 兜住时基误差, 往后留到段末前 50ms —— 再往后就可能
+            // 抓到**下一段**的扫频 (流内分段是首尾相接的), 那会把结果算成"延迟 = 段长"。
+            const double preRoll = 0.05;
+            double segStart = segT0 - preRoll;
+            double segEnd = segT0 + SegmentSeconds - 0.05;
+
+            double origin;
+            int s0;
+            float[] seg = ExtractRecordedWindow(segStart, segEnd, out origin, out s0);
+            if (seg == null) { latencyMs = double.NaN; confidence = 0; psr = 0; return; }
+            int n = seg.Length;
 
             float[] tmpl = BuildChirp(rate, ChirpSeconds);
 
@@ -765,6 +1070,8 @@ namespace StereoSplitter
             latencyMs = (arrival - segT0 - LeadInSeconds) * 1000.0;
             // 批233: 扫频自身的幅度 (相对模板)。只在成功路径上赋值 —— 失败段不该参与响度统计。
             amplitude = hit.Amplitude;
+            // 批244 (审查 B3): 检查命中扫频时间窗内的原始录音峰值，防止重度硬削顶把幅度压低造成漏判。
+            recClipped = WindowPeak(seg, hit.Offset, tmpl.Length) >= RecordingClipPeak;
 
             // 超量程: 说明"扫频"其实是被本段窗口边缘截到的下一段 (或者端点延迟异常大)。
             // 报错而不是给一个假值 —— 一个偏了整整一段的数字会让补偿方向都错。
@@ -886,6 +1193,26 @@ namespace StereoSplitter
                     for (int c = 0; c < ch; c++)
                         WriteSample(buf, (at + c) * bytesPer, kind, v);
                 }
+            }
+            return buf;
+        }
+
+        /// <summary>批244: 将单声道带限粉红噪声按前导静音 + 信号 + 尾部静音封装为多声道 PCM/Float32 缓冲。</summary>
+        static byte[] BuildMonoPayload(int playRate, int ch, SampleKind kind,
+            double leadSec, float[] mono, double tailSec)
+        {
+            int bytesPer = kind == SampleKind.Pcm16 ? 2 : (kind == SampleKind.Pcm24 ? 3 : 4);
+            int leadFrames = Math.Max(0, (int)Math.Round(leadSec * playRate));
+            int tailFrames = Math.Max(0, (int)Math.Round(tailSec * playRate));
+            int sigFrames = mono != null ? mono.Length : 0;
+            long totalFrames = (long)leadFrames + sigFrames + tailFrames;
+            var buf = new byte[totalFrames * ch * bytesPer];
+            for (int i = 0; i < sigFrames; i++)
+            {
+                float v = mono[i];
+                int at = (leadFrames + i) * ch;
+                for (int c = 0; c < ch; c++)
+                    WriteSample(buf, (at + c) * bytesPer, kind, v);
             }
             return buf;
         }

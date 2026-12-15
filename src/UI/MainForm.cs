@@ -191,6 +191,7 @@ namespace StereoSplitter
         float pendingGain = 1.0f;
         int driftMode = 1;      // 1=自适应 0=关闭 2=固定比例
         int fixedPpm = 600;
+        CrossoverSettings crossover = CrossoverSettings.Default;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -805,7 +806,7 @@ namespace StereoSplitter
                 "水位监控的刷新间隔（秒，1~99；0 = 关闭监控）。\n" +
                 "水位看日志里的「调节 L/R」：2.1 秒低通后的平滑水位，告警和校正环盯的都是它；\n" +
                 "「瞬时」按音频块粒度锯齿跳动（健康时 22–36ms），不拿来判好坏。\n" +
-                "目标 Nms 由「延迟」档位决定（标准 100 / 低延迟 80 / 极低 65 / 超低·极限 60ms），\n" +
+                "目标 Nms 由「延迟」档位决定（标准 100 / 低延迟 80 / 极低 45 / 超低 30 / 极限 22ms，含蓝牙自动保底 80ms），\n" +
                 "用「调节 ÷ 目标」对照标尺：\n" +
                 "· 健康：60%–140% 目标，且欠载 = 0 → 无告警，不用管\n" +
                 "· 偏低：< 30% 目标 → [警告] 缓冲水位偏低…日志末尾带改善建议：非标准档先调高到「标准 100ms」，" +
@@ -2300,9 +2301,12 @@ namespace StereoSplitter
                 cards[ci].SetVolumeLock(busy);              // 主音量(端点) / 静音 / 行音量
             }
 
-            // 「配置」行镜像停止态 (与 cmbLatency 同规则); 弹层开着时同步刷一下
+            // 「配置」行镜像停止态 (与 cmbLatency 同规则); 「低音分频」仅在启动/停止过渡态置灰
             if (settingsFlyout != null && !settingsFlyout.IsDisposed)
+            {
                 settingsFlyout.RefreshConfigEnabled();
+                settingsFlyout.RefreshCrossoverEnabled();
+            }
         }
 
         // 水位 timer 启停与间隔统一入口 (SetAppState / 间隔变更时调用)

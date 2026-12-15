@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using NAudio.Wave;
 using NAudio.CoreAudioApi;
@@ -9,7 +10,7 @@ using StereoSplitter.Infrastructure;
 namespace StereoSplitter
 {
     /// <summary>
-    /// 音频引擎 (P1 起为 N 路): 一路 loopback 捕获 → 每路一条 延迟线/缓冲/校正/WasapiOut。
+    /// 音频引擎 (P1 起为 N 路): 一路低延迟 loopback 捕获 → 每路一条 延迟线/缓冲/校正/WasapiOut。
     ///
     /// 公开接口保持与两路时代完全一致 (Start 旧签名、Left*/Right* 属性、BufferStatus 文本),
     /// 这样 UI 不用跟着改 —— P1 的验收标准就是"旧 ini 启动, 两路听感与日志与 HEAD 一致"。
@@ -17,8 +18,10 @@ namespace StereoSplitter
     /// </summary>
     class AudioEngine : IDisposable
     {
-        WasapiLoopbackCapture loopback;
+        LowLatencyLoopbackCapture loopback;
         MMDevice captureDev;
+        readonly CaptureCadenceTracker cadenceTracker = new CaptureCadenceTracker();
+        int captureMmcssThreadId;
         // 设备 ID: MMDevice 在 Start 所在线程(后台)自建, 不跨线程传递 (NAudio #214)
         readonly int driftMode, fixedPpm;
         Action<string> log;
@@ -59,17 +62,12 @@ namespace StereoSplitter
         // 捕获端固定开销估算 (WASAPI loopback 自身缓冲), 只用于界面选项与启动日志里的"总预估"
         internal const int CaptureLatencyEstimateMs = 10;
 
-        // 时钟环稳态目标 (ms): 档位越小目标越低, 上限 100ms。
-        // 余量按"捕获端交货间隙一次消耗 ~35ms (USB/HDMI 大块粒度实测) + 输出周期"校准,
-        // 各档稳态剩余余量 ≥10ms, 避免瞬时水位探底穿零产生欠载:
-        //   标准 100/低延迟 80/极低 65/超低 60/极限 60 → 剩余 15/15/10/15/20ms。
+        // 时钟环稳态目标 (ms): 批243 引入低延迟环回捕获 (16~40ms 缓冲, 轮询 ~8~20ms) + MMCSS Pro Audio 后,
+        // 有线/USB 在极低/超低/极限档可安全压至 45/30/22ms (总软件预估 75/50/37ms);
+        // 标准(100)/低(80)保持原值; 含蓝牙输出时启动期自动保底 80ms (见 LatencyTuner.EffectiveDriftTargetMs)。
         public static int DriftTargetMs(int preMs, int outMs)
         {
-            int margin = (preMs >= 100 || outMs >= 50) ? 25 :
-                         (preMs >= 50 || outMs >= 30) ? 30 :
-                         (preMs >= 25 || outMs >= 20) ? 40 :
-                         (preMs >= 10 || outMs >= 10) ? 45 : 55;
-            return Math.Min(100, Math.Max(preMs, outMs) + margin);
+            return LatencyTuner.DriftTargetMs(preMs, outMs);
         }
 
         // 界面/日志用的"总预估延迟" = 捕获 + 内部缓冲目标 + 输出缓冲, 不含 USB/DAC/声波
@@ -133,13 +131,18 @@ namespace StereoSplitter
         // 用 LifecycleGate 而不是裸 lock: 取消标志要在取锁前就对在途重建可见, 且"关闭+释放"
         // 必须是一次原子认领, 否则关窗 / GiveUp / FormClosing 三条路径并发时会重复释放端点。
         readonly LifecycleGate lifecycle = new LifecycleGate();
+        // 批245 (偏音审查): 捕获分发循环与起播 TrimToFill 共用此锁，杜绝捕获回调插在
+        // sinks[0].TrimToFill() 与 sinks[1].TrimToFill() 之间造成 10~20ms 随机声像偏移。
+        readonly object dispatchSync = new object();
+        // 批247 (P0-2): 累计已分发到各路的捕获源帧序号（在 dispatchSync 内单调递增），
+        // 供单路重建与同组对齐按精确源帧位置计算偏差。
+        long captureFramesTotal;
 
-        // 起播余量: 覆盖输出端起播时对缓冲的预拉取 + 捕获端起播供应延迟。
-        // 80 -> 20 (2026-11-18): 余量过大时校正环要用顶格放水 1~3 分钟才进稳态。
-        // 20 -> 40 (同日实测): 20ms 时起播第 1 秒瞬时水位探到 9ms 并穿零一次 (欠载 460 样本,
-        // 实测起播瞬间供缺口约 69ms); 40ms 完整覆盖该缺口, 放水段仅 ~8 秒。
-        // 头几秒的剩余抖动由 holding 闸门 + 3ms 淡入淡出兜底。
-        const int PrePullGuardMs = 40;
+        /// <summary>批247 (P0-2): 已分发的捕获源总帧数。</summary>
+        public long CaptureFramesTotal { get { return Interlocked.Read(ref captureFramesTotal); } }
+
+        // 起播预拉取余量由 LatencyTuner.PrePullGuardMsFor(driftTargetMs) 按档位等比缩放 (15~40ms),
+        // 100/80ms 档保持 40ms, 45/30/22ms 低延迟档收敛到 22/15/15ms 避免起播触发 2× 削峰线。
 
         /// <summary>设备全部写在 <see cref="RoutingModel"/> 里, 引擎本身不需要知道左右 ID。</summary>
         public AudioEngine(Action<string> log, int driftMode, int fixedPpm)
@@ -305,14 +308,15 @@ namespace StereoSplitter
             if (expectedCaptureId != null && CaptureId != null && CaptureId != expectedCaptureId)
                 log("[警告] 当前系统默认输出与预期捕获设备不一致 (预期 " + expectedCaptureId + ")，已按当前默认输出捕获");
 
-            loopback = new WasapiLoopbackCapture(captureDev);
+            int captureBufMs = LatencyTuner.CaptureBufferMs(prebufferMs, outLatencyMs);
+            loopback = new LowLatencyLoopbackCapture(captureDev, captureBufMs);
             var wf = loopback.WaveFormat;
             // UI 已在任何系统副作用之前预检; 这里再按真实回环客户端的格式校验一次，
             // 覆盖预检后用户改格式/换设备的竞态，也让自动重建走同一道格式门。
             var captureDecoder = CaptureFormat.Parse(wf);
             sampleRate = wf.SampleRate;
             captureChannels = wf.Channels;
-            log("[启动] 格式: " + captureDecoder.Description);
+            log("[启动] 格式: " + captureDecoder.Description + " (环回缓冲 " + loopback.RequestedBufferMs + "ms)");
 
             // 端点传输类型: 蓝牙 A2DP 自成一条链路, 偶发"咔哒"多出在链路层而不是缓冲层
             var transports = new string[devs.Count];
@@ -323,12 +327,24 @@ namespace StereoSplitter
                 transports[i] = t;
                 if (DeviceCatalog.IsBluetooth(t)) anyBt = true;
             }
-            log("[启动] 端点传输: " + JoinPerSink(specs, i => DeviceCatalog.TransportText(transports[i])));
+            log("[启动] 端点传输: " + JoinPerSink(specs, i =>
+            {
+                double defP, minP;
+                string txt = DeviceCatalog.TransportText(transports[i]);
+                if (RenderStreamSettings.ProbeDevicePeriodsMs(devs[i], out defP, out minP))
+                    txt += "(" + defP.ToString("0.#") + "/" + minP.ToString("0.#") + "ms)";
+                return txt;
+            }));
 
             // 跨采样率/位深交给系统 (NAudio 的 AUTOCONVERTPCM), 声道数不得大于端点声道数
-            int driftTargetMs = DriftTargetMs(prebufferMs, outLatencyMs);
+            int baseTargetMs = DriftTargetMs(prebufferMs, outLatencyMs);
+            int driftTargetMs = LatencyTuner.EffectiveDriftTargetMs(prebufferMs, outLatencyMs, anyBt);
+            if (anyBt && driftTargetMs > baseTargetMs)
+                log("[启动] 检测到蓝牙输出，时钟目标从 " + baseTargetMs + "ms 自动抬升至 " + driftTargetMs +
+                    "ms（防蓝牙欠载并保持各路校准基准一致）");
             int driftTargetSamples = (int)((long)wf.SampleRate * driftTargetMs / 1000);
-            int fillTargetMs = driftTargetMs + PrePullGuardMs;
+            int prePullMs = LatencyTuner.PrePullGuardMsFor(driftTargetMs);
+            int fillTargetMs = driftTargetMs + prePullMs;
             int fillTargetSamples = (int)((long)wf.SampleRate * fillTargetMs / 1000);
 
             // 时钟组: 同一 ClockGroupId 的路共享 ratio; 空 ID = 每路独立组
@@ -379,6 +395,7 @@ namespace StereoSplitter
                 HandOffDevice(devs[i]);
                 sinks.Add(sink);
                 sink.Matrix = compiled.SinkMatrix[i];
+                sink.SetFilterConfig(compiled.SinkFilterRoles[i], model.Crossover);
                 sink.SetGain(gain);
                 sink.SetMaster(master);
                 // 单路重建时管线会被整体换掉, 所以订阅挂在 SinkRuntime 上 (只订一次), 而不是挂在 WasapiOut 实例上
@@ -389,7 +406,12 @@ namespace StereoSplitter
             if (anyBt && outLatencyMs < 20)
                 log("[提示] 蓝牙端点使用 " + outLatencyMs + "ms 输出缓冲偏紧；若链路上偶发\"咔哒\"，把「延迟」档位调到 25ms/20ms 或更高");
             for (int i = 0; i < sinks.Count; i++)
+            {
                 log("[启动] 路由 " + specs[i].Label + " " + specs[i].OutChannels + "ch: " + RoutingModel.Describe(compiled.SinkMatrix[i]));
+                string fx = RoutingModel.DescribeFilters(compiled.SinkFilterRoles[i], model.Crossover);
+                if (fx.Length > 0)
+                    log("[启动] 分频 " + specs[i].Label + ": " + fx);
+            }
 
             loopback.RecordingStopped += delegate(object s, StoppedEventArgs e) { OnCaptureStopped(e); };
 
@@ -398,10 +420,37 @@ namespace StereoSplitter
             {
                 try
                 {
+                    // 批243: 捕获线程首次进入时申请 MMCSS Pro Audio 提权，降低桌面负载下的调度抖动
+                    int ctid = Thread.CurrentThread.ManagedThreadId;
+                    if (captureMmcssThreadId != ctid)
+                    {
+                        captureMmcssThreadId = ctid;
+                        IntPtr mmh = MmcssThreadBoost.TryBoostCurrentThread();
+                        log("[启动] 音频线程 MMCSS 提权(Pro Audio): " + (mmh != IntPtr.Zero ? "已启用" : "未启用(系统默认调度)"));
+                    }
                     // 同一条原始字节送进每路的延迟线; 延迟线之后各自按矩阵混音
                     // Feed 内部会跳过"正在单路重建"的那一路, 并保证不写进已拆掉的缓冲
-                    for (int i = 0; i < sinks.Count; i++) sinks[i].Feed(e.Buffer, e.BytesRecorded);
-                    if (e.BytesRecorded > 0) lastCaptureTick = Environment.TickCount;
+                    lock (dispatchSync)
+                    {
+                        for (int i = 0; i < sinks.Count; i++) sinks[i].Feed(e.Buffer, e.BytesRecorded);
+                        if (e.BytesRecorded > 0 && captureDecoder.BlockAlign > 0)
+                            Interlocked.Add(ref captureFramesTotal, e.BytesRecorded / captureDecoder.BlockAlign);
+                    }
+                    if (e.BytesRecorded > 0)
+                    {
+                        lastCaptureTick = Environment.TickCount;
+                        if (cadenceTracker.NoteTick(Stopwatch.GetTimestamp()))
+                        {
+                            double medMs, p95Ms;
+                            cadenceTracker.Summarize(out medMs, out p95Ms);
+                            int safeTarget = LatencyTuner.EffectiveDriftTargetMs(prebufferMs, outLatencyMs, anyBt, p95Ms);
+                            log("[诊断] 捕获节拍: 请求缓冲 " + captureBufMs + "ms，实测回调中位 " +
+                                medMs.ToString("0.0") + "ms / P95 " + p95Ms.ToString("0.0") + "ms" +
+                                (safeTarget > driftTargetMs
+                                    ? "（偏大，建议将缓冲档位调高到 ≥" + safeTarget + "ms 或调小虚拟声卡 Max Latency）"
+                                    : ""));
+                        }
+                    }
                     if (silentStartup && e.BytesRecorded > 0 && Interlocked.Exchange(ref firstDataLogged, 1) == 0)
                         log("[启动] 音频流已就绪 (捕获源开始有数据)");
                 }
@@ -439,9 +488,14 @@ namespace StereoSplitter
             }
 
             // 先取水位再修剪: 修剪会把快路压回目标值, 之后再判断就永远"达标"
+            // 批245 (偏音审查): 在 dispatchSync 内原子完成全部路的 TrimToFill，
+            // 保证所有输出在完全相同的捕获帧边界进入起播（0 帧偏差，精确保留各路延迟线差）。
             var got = new int[sinks.Count];
-            for (int i = 0; i < sinks.Count; i++) got[i] = sinks[i].BufferedBytes;
-            for (int i = 0; i < sinks.Count; i++) sinks[i].TrimToFill();
+            lock (dispatchSync)
+            {
+                for (int i = 0; i < sinks.Count; i++) got[i] = sinks[i].BufferedBytes;
+                for (int i = 0; i < sinks.Count; i++) sinks[i].TrimToFill();
+            }
 
             bool allFill = true, anyEmpty = false;
             for (int i = 0; i < sinks.Count; i++)
@@ -484,7 +538,7 @@ namespace StereoSplitter
                 log("[提示] 输出设备超过 " + ClockGroup.MaxMembers + " 台, 已按上限分成 " + groups.Count +
                     " 个时钟组；跨组之间不共享校正比例（单声道/立体声规格接这么多设备通常意味着该改用多声道规格）");
             if (maxDelay > 0)
-                log("[启动] 延迟补偿: " + JoinPairs(specs, i => specs[i].DelayMs + "ms"));
+                log("[启动] 延迟补偿: " + JoinPairs(specs, i => Model.DelayUnits.Format(specs[i].DelayTenthMs) + "ms"));
 
             // R-16: 每路环形缓冲固定 1000ms, 8ch/48k 浮点约 1.5MB/路。路数与声道数上去之后
             // 这是本进程最大的一笔常驻内存, 但以前只体现在任务管理器里 —— 打出来, 用户报
@@ -504,10 +558,93 @@ namespace StereoSplitter
 
             if (aborted != null && aborted()) throw new OperationCanceledException("启动已取消");
 
-            for (int i = 0; i < sinks.Count; i++) sinks[i].Start();
+            StartSinksSimultaneously();
+            if (outcome == StartOutcome.Ready && sinks.Count >= 2)
+                AlignStartupSinks(wf.SampleRate, driftTargetSamples, aborted);
             for (int i = 0; i < sinks.Count; i++)
                 log("[启动] 输出 " + specs[i].Label + "=" + DeviceCatalog.SafeName(sinks[i].Device));
             return outcome;
+        }
+
+        /// <summary>
+        /// 批245 (偏音审查): 屏障并行起播所有输出路，消除顺序调用 <c>WasapiOut.Play()</c> 时
+        /// 蓝牙/USB COM 耗时（8~20ms）阻塞后续声道起播导致的声像偏移。
+        /// </summary>
+        void StartSinksSimultaneously()
+        {
+            int n = sinks.Count;
+            if (n <= 0) return;
+            if (n == 1) { sinks[0].Start(); return; }
+
+            var ready = new CountdownEvent(n);
+            var go = new ManualResetEventSlim(false);
+            var errors = new Exception[n];
+            var threads = new Thread[n];
+            for (int i = 0; i < n; i++)
+            {
+                int idx = i;
+                var t = new Thread(delegate ()
+                {
+                    try
+                    {
+                        ready.Signal();
+                        go.Wait();
+                        sinks[idx].Start();
+                    }
+                    catch (Exception ex)
+                    {
+                        errors[idx] = ex;
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = "SinkStart-" + idx
+                };
+                threads[i] = t;
+                t.Start();
+            }
+            ready.Wait(1000);
+            go.Set();
+            for (int i = 0; i < n; i++) threads[i].Join(3000);
+            ready.Dispose();
+            go.Dispose();
+            for (int i = 0; i < n; i++)
+                if (errors[i] != null) throw errors[i];
+        }
+
+        /// <summary>
+        /// 批242/245: 起播后 60ms 观测各路缓冲水位差（只记录诊断，不再跨异构端点削帧）。
+        /// <para><b>批245 偏音审查修正</b>：异构设备（板载有线 / USB DAC / 蓝牙 A2DP）在 <c>Play()</c>
+        /// 瞬间各自拉走等于其驱动 <c>AudioClient.BufferSize</c> 的帧数（如 20ms vs 30ms vs 50ms）；
+        /// 这些帧仍在各自 WASAPI 硬件缓冲中等待同步出声，并非声学时间差（且校准已按同一
+        /// <c>RenderStreamSettings</c> 测得真实端到端延迟）。若强行按 <c>PcmRingBuffer</c> 残余水位
+        /// 削帧齐平，反而会人为注入等于 <c>ΔAudioClient.BufferSize</c>（10~30ms）的永久偏音！
+        /// 真正的起播同步已由 <c>dispatchSync</c> 原子修剪 + <see cref="StartSinksSimultaneously"/> 并行起播保证。</para>
+        /// </summary>
+        void AlignStartupSinks(int sr, int driftTargetSamples, Func<bool> aborted)
+        {
+            if (sr <= 0 || sinks.Count < 2) return;
+            for (int w = 0; w < 3; w++)
+            {
+                if (stopping || disposed || (aborted != null && aborted())) return;
+                Thread.Sleep(20);
+            }
+            if (stopping || disposed || (aborted != null && aborted())) return;
+
+            int minF = int.MaxValue, maxF = 0;
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < sinks.Count; i++)
+            {
+                var p = sinks[i].Provider;
+                int f = p != null ? p.BufferedFrames : 0;
+                if (f < minF) minF = f;
+                if (f > maxF) maxF = f;
+                if (i > 0) sb.Append(" / ");
+                sb.Append(specs[i].Label).Append('=').Append((f * 1000.0 / sr).ToString("0.0")).Append("ms");
+            }
+            if (maxF > minF)
+                log("[对齐] 并行起播后缓冲快照: " + sb.ToString() +
+                    " (差 " + ((maxF - minF) * 1000.0 / sr).ToString("0.0") + "ms，含各端点驱动缓冲差异，保持原校准基准未削帧)");
         }
 
         bool AllReachedFill()
@@ -625,7 +762,7 @@ namespace StereoSplitter
                 if (fresh == null) return false;                       // 新模型缺了某一路 → 整体拒绝
                 if (!string.Equals(fresh.DeviceId, run.DeviceId, StringComparison.Ordinal)) return false;
                 if (fresh.OutChannels != run.OutChannels) return false;
-                if (fresh.DelayMs != run.DelayMs) return false;
+                if (fresh.DelayTenthMs != run.DelayTenthMs) return false;
                 if (!fresh.Enabled) return false;
                 var copy = run.Clone();                                // 链路级参数保持运行值
                 copy.Volume = fresh.Volume;                            // 唯一允许热换的 spec 级量
@@ -637,15 +774,22 @@ namespace StereoSplitter
             // 全验证: 每一路都必须能在编译结果里找到且声道数匹配, 才允许提交任何矩阵。
             // 原实现逐路检查逐路替换, 前几路生效后发现不匹配仍可能返回 true, 留下半成品。
             var newMatrices = new float[sinks.Count][,];
+            var newRoles = new ChannelFilterRole[sinks.Count][];
             for (int i = 0; i < sinks.Count; i++)
             {
                 int idx = compiled.IndexOf(specs[i].Key);
                 if (idx < 0) return false;
                 if (compiled.SinkOutCh[idx] != sinks[i].OutCh) return false;
                 newMatrices[i] = compiled.SinkMatrix[idx];
+                newRoles[i] = compiled.SinkFilterRoles[idx];
             }
-            // 全部通过 → 一次性提交 (sinks[i].Matrix 是引用替换, 逐路之间也不撕裂)
-            for (int i = 0; i < sinks.Count; i++) sinks[i].Matrix = newMatrices[i];
+            // 全部通过 → 一次性提交 (sinks[i].Matrix 是引用替换, 逐路之间也不撕裂;
+            // 分频配置未变时 SinkRuntime 保留滤波器状态, 变化时做 3ms 余弦淡化无爆音热切)
+            for (int i = 0; i < sinks.Count; i++)
+            {
+                sinks[i].Matrix = newMatrices[i];
+                sinks[i].SetFilterConfig(newRoles[i], model.Crossover);
+            }
             return true;
         }
 
@@ -671,7 +815,7 @@ namespace StereoSplitter
             {
                 var s = model.SinkSpecs[i];
                 if (s == null || !s.Enabled || s.Key == null) continue;
-                wanted[s.Key] = s.DelayMs;
+                wanted[s.Key] = s.DelayTenthMs;
             }
 
             var routes = new List<DelayBatch.Route>(specs.Count);
@@ -682,14 +826,15 @@ namespace StereoSplitter
                 routes.Add(new DelayBatch.Route
                 {
                     Key = run.Key,
-                    CurrentMs = run.DelayMs,
-                    Validate = delegate(int ms) { return sinks[index].CanRetargetDelay(); },
-                    Commit = delegate(int ms)
+                    CurrentMs = run.DelayTenthMs,
+                    MaxTarget = DelayBatch.MaxTenthMs,
+                    Validate = delegate(int tenth) { return sinks[index].CanRetargetDelay(); },
+                    Commit = delegate(int tenth)
                     {
-                        if (!sinks[index].SetDelayMs(ms)) return false;
+                        if (!sinks[index].SetDelayTenthMs(tenth)) return false;
                         // 同步运行规格: 之后 SetRouting 的"延迟不可热换"校验、看门狗、日志口径
                         // 读到的都是这条链路当前的真实延迟 (而不是启动那一刻的旧值)。
-                        specs[index].DelayMs = ms;
+                        specs[index].DelayTenthMs = tenth;
                         return true;
                     },
                 });
@@ -1002,36 +1147,47 @@ namespace StereoSplitter
             var mine = rt.Provider;
             if (mine == null) return;
 
-            int othersMin = int.MaxValue;
-            for (int i = 0; i < sinks.Count; i++)
+            long mineNormHead = 0;
+            long othersMaxNormHead = long.MinValue;
+            int mineFrames = 0;
+            int othersCount = 0;
+            // 批247 (P0-2): 在 dispatchSync 内抓取同一捕获帧快照，按延迟归一化源帧序号对齐，
+            // 消除"延迟线未完全攒满"或"捕获回调交错"造成的静态对齐误差。
+            lock (dispatchSync)
             {
-                if (i == index) continue;
-                var o = sinks[i];
-                if (o == null || !ReferenceEquals(o.Group, g)) continue;
-                var op = o.Provider;
-                if (op == null) continue;                       // 停用/挂起的成员 (管线已拆) 不作参考
-                int f = op.BufferedFrames;
-                if (f > 0 && f < othersMin) othersMin = f;
+                long capNow = Interlocked.Read(ref captureFramesTotal);
+                mineFrames = mine.BufferedFrames;
+                mineNormHead = rt.NormalizedHeadFrame(capNow);
+                for (int i = 0; i < sinks.Count; i++)
+                {
+                    if (i == index) continue;
+                    var o = sinks[i];
+                    if (o == null || !ReferenceEquals(o.Group, g)) continue;
+                    var op = o.Provider;
+                    if (op == null || op.BufferedFrames <= 0) continue; // 停用/挂起/空缓冲不作参考
+                    long oHead = o.NormalizedHeadFrame(capNow);
+                    if (oHead > othersMaxNormHead) othersMaxNormHead = oHead;
+                    othersCount++;
+                }
             }
-            if (othersMin == int.MaxValue)
+            if (othersCount == 0 || othersMaxNormHead == long.MinValue)
             {
                 Say("[对齐] 单路重建后组内没有可参考的活跃成员, 跳过对齐 (该路按自身预缓冲运行)");
                 return;
             }
 
-            int mineFrames = mine.BufferedFrames;
             int floor = rt.DriftTargetFrames / 2;
-            int drop = ClockGroup.ComputeRebuildAlignDrop(mineFrames, othersMin, floor);
+            int drop = ClockGroup.ComputeFrameSeqRebuildDrop(mineNormHead, othersMaxNormHead, mineFrames, floor);
             if (drop <= 0)
             {
-                Say("[对齐] 单路重建后无需削帧 (本路 " + mineFrames + " 帧 ≤ 参考 " + othersMin + " 帧)");
+                Say("[对齐] 单路重建后源帧序号已对齐，无需削帧 (本路缓冲 " + mineFrames + " 帧)");
                 return;
             }
-            int dropped = mine.GroupTrim(drop);
-            Say("[对齐] 单路重建后组级对齐: 本路 " + mineFrames + " 帧 → 参考 " + othersMin +
-                " 帧, 丢弃 " + dropped + " 帧" +
+            int dropped = mine.GroupTrim(drop, false);
+            long lagFrames = othersMaxNormHead - mineNormHead;
+            Say("[对齐] 单路重建后源帧序号齐步: 落后组内参考 " + lagFrames + " 帧，丢弃 " + dropped + " 帧" +
                 (dropped < drop ? " (请求 " + drop + ", 实际不足额)" : "") +
-                (mineFrames - dropped < othersMin ? " (受安全下限保护, 仍有残留偏差)" : ""));
+                (dropped < lagFrames ? " (受安全下限保护, 仍有残留偏差)" : ""));
         }
 
         public void Stop()

@@ -44,7 +44,9 @@ namespace StereoSplitter.Infrastructure
             "Spec", "LatencyProfile", "DeviceDefault",
             "Gain", "VolumeMaster", "VolumeLeft", "VolumeRight",
             "MuteMaster", "MuteLeft", "MuteRight", "MuteCapture",
-            "DriftMode", "FixedRatioPpm", "WaterIntervalSec", "MinimizeToTray"
+            "DriftMode", "FixedRatioPpm", "WaterIntervalSec", "MinimizeToTray",
+            "CrossoverEnabled", "CrossoverFreqHz", "CrossoverMainHpf",
+            "CrossoverSubsonic", "CrossoverSubInvert", "CrossoverSubGainDb"
         };
 
         /// <summary>变长组前缀 (Out0.*/Out1.* …); 加载配置时要整组清掉再写, 否则少路数配置会留孤儿键。</summary>
@@ -118,7 +120,9 @@ namespace StereoSplitter.Infrastructure
             // 数值键必须可解析 (越界由 LoadSettings 夹取, 这里只拦非数字)
             string[] numeric = { "LatencyProfile", "WaterIntervalSec", "Gain", "FixedRatioPpm",
                                  "DriftMode", "MinimizeToTray", "VolumeMaster", "VolumeLeft", "VolumeRight",
-                                 "MuteMaster", "MuteLeft", "MuteRight", "MuteCapture" };
+                                 "MuteMaster", "MuteLeft", "MuteRight", "MuteCapture",
+                                 "CrossoverEnabled", "CrossoverFreqHz", "CrossoverMainHpf",
+                                 "CrossoverSubsonic", "CrossoverSubInvert", "CrossoverSubGainDb" };
             for (int i = 0; i < numeric.Length; i++)
             {
                 int dummy;

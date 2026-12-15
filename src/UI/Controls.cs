@@ -1235,8 +1235,12 @@ namespace StereoSplitter
                 caption.Location = new Point(PadX, (h - caption.PreferredHeight) / 2);
                 x = PadX + caption.PreferredWidth + GapCapInner;
             }
-            // 固定宽度: 按最大值量 (如延迟 0..2000 → 按 "2000" 量), 当前值是几位数都一样宽
-            int numberW = TextRenderer.MeasureText(Inner.Maximum.ToString("0"), Inner.Font).Width + NumPad;
+            // 固定宽度: 按最大值量 (如延迟 0..2000.0 → 按 "2000.0" 量), 当前值是几位数都一样宽
+            string maxSample = Inner.DecimalPlaces > 0
+                ? Inner.Maximum.ToString("0." + new string('0', Inner.DecimalPlaces),
+                    System.Globalization.CultureInfo.InvariantCulture)
+                : Inner.Maximum.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
+            int numberW = TextRenderer.MeasureText(maxSample, Inner.Font).Width + NumPad;
             // 数字框窗口比文字区宽出一条 SpinStrip: 基类布局会把编辑框压到「客户区-按钮宽」,
             // 与它抢 bounds 是打不赢的 (非托管侧直接摆回来, 实测拉锯到 StackOverflow) ——
             // 干脆把这条宽度算进窗口: 编辑框正好铺到文字右缘; 剩下那条 SpinStrip 是被藏掉的

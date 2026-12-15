@@ -125,19 +125,24 @@ namespace StereoSplitter
         }
         public int OutCh { get; private set; }
         public int FillBytes { get; private set; }
-        public int DelayMs { get; private set; }
+        /// <summary>本路延迟（单位 0.1 ms，范围 0..20000）。</summary>
+        public int DelayTenthMs { get; private set; }
+        public int DelayMs { get { return (int)Math.Round(DelayTenthMs / 10.0); } }
+        public double DelayMsExact { get { return DelayTenthMs / 10.0; } }
         /// <summary>本路所属时钟组 (独立组也是一个只含自己的组, 不会为 null)。</summary>
         public ClockGroup Group { get { return group; } }
         /// <summary>本路在组内的成员编号, 供组级停用/激活使用。</summary>
         public int MemberId { get { return memberId; } }
         /// <summary>时钟环稳态目标 (帧)。方案B 单路重建后的对齐补偿用它算安全下限。</summary>
         internal int DriftTargetFrames { get { return driftTargetSamples; } }
-        public bool Healthy { get; set; }
         public bool ReachedFill { get { return Buffer != null && Buffer.BufferedBytes >= FillBytes; } }
 
         // 混音复用缓冲: 只在捕获线程访问 (DelayLine.emit 同步调用), 无并发
         float[] srcF, mixed;
         byte[] outBytes;
+        // 2.1/多声道低音分频滤波器组 (批241): 仅在 feedSync 内读写 (Feed→Consume 与 SetFilterConfig 互斥)。
+        // 配置不变时复用同实例保留内部 z1/z2 状态，热改分频/反相时借 seamPending 做 3ms 余弦淡化消除爆音。
+        SinkFilterBank filterBank;
 
         // 运行中减延迟的接缝淡化: 减延迟 = 丢掉最旧的一小段, 声画在时间轴上往前跳一格。
         // 若直接放出, 接缝两侧是两段互不相关的波形, 电平差一步到位 → 一声"咔"。
@@ -163,7 +168,7 @@ namespace StereoSplitter
             this.srcCh = captureDecoder.Channels;
             this.srcFrame = captureDecoder.BlockAlign;
             this.OutCh = Math.Max(1, spec.OutChannels);
-            this.DelayMs = Math.Max(0, spec.DelayMs);
+            this.DelayTenthMs = spec.DelayTenthMs;
             this.driftTargetSamples = Math.Max(1, driftTargetSamples);
             this.fillTargetSamples = fillTargetSamples;
             this.outLatencyMs = outLatencyMs;
@@ -204,9 +209,9 @@ namespace StereoSplitter
                 output.PlaybackStopped += OnPlaybackStopped;
                 output.Init(p.Provider);
 
-                // 延迟线: 输入是交错多声道原始字节, 按 blockAlign(整帧) 算目标字节才天然对齐
+                // 延迟线: 输入是交错多声道原始字节, 按 blockAlign(整帧) 算目标字节才天然对齐 (批242: 0.1ms 亚毫秒刻度)
                 // 批203: 下游连续失败要能上报到引擎 (走现有单路恢复), 不能只在音频线程里静默丢块
-                p.Line = new DelayLine(BytesOf(captureFormat, DelayMs), Consume, OnLineFaulted, LogLineError);
+                p.Line = new DelayLine(BytesOfTenthMs(captureFormat, DelayTenthMs), Consume, OnLineFaulted, LogLineError);
                 return p;
             }
             catch
@@ -327,7 +332,7 @@ namespace StereoSplitter
             }
 
             paused = true;
-            lock (feedSync) { }             // 等在途 Feed 退出 (DelayLine.Write 之后才轮到我们)
+            lock (feedSync) { if (filterBank != null) filterBank.Reset(); }   // 等在途 Feed 退出并清滤波器状态
             var oldDevice = TeardownPipeline();   // 先断引用再 Stop/Dispose: 旧管的迟到事件会被识别
             // 拆掉的那一路可能正处于 holding: 不清掉的话组内其它路会一直被联动降 6dB
             if (group != null) { try { group.NotifyHolding(memberId, false); } catch { } }
@@ -508,6 +513,9 @@ namespace StereoSplitter
                 // 没有任何一环假定 |x|≤1 —— 未装配矩阵的直通分支本来就不 clamp, 一直如此。
             }
 
+            if (filterBank != null && filterBank.HasActiveFilter)
+                filterBank.ProcessInterleaved(mixed, frames, oc);
+
             ApplySeamFade(mixed, frames, oc);
             System.Buffer.BlockCopy(mixed, 0, outBytes, 0, need * 4);
             // 输出缓冲已满 → DiscardOnBufferOverflow 会整块静默丢弃 (听起来是断音), 限流记一条
@@ -668,34 +676,71 @@ namespace StereoSplitter
                 " 未超幅，是增益×主音量把峰值推过了满幅)，请调低主音量，或展开该设备卡片调低对应声道的音量条";
         }
 
-        /// <summary>延迟线的目标字节数 = 采样率 × 毫秒 / 1000 帧 × 整帧字节。</summary>
-        static int BytesOf(WaveFormat wf, int ms)
+        /// <summary>延迟线的目标字节数 (0.1 ms 刻度, 四舍五入到最近整帧字节)。48kHz 下 0.1ms ≈ 5 帧。</summary>
+        internal static int BytesOfTenthMs(WaveFormat wf, int tenthMs)
         {
-            if (ms <= 0) return 0;
+            if (wf == null || tenthMs <= 0) return 0;
             int blockAlign = Math.Max(1, wf.BlockAlign);
-            long bytes = (long)wf.SampleRate * ms / 1000 * blockAlign;
+            long frames = ((long)wf.SampleRate * tenthMs + 5000) / 10000;
+            long bytes = frames * blockAlign;
             return (int)Math.Min(int.MaxValue, bytes);
         }
 
+        /// <summary>延迟线的目标字节数 (整毫秒兼容入口)。</summary>
+        static int BytesOf(WaveFormat wf, int ms)
+        {
+            return BytesOfTenthMs(wf, ms * 10);
+        }
+
         public int BufferedBytes { get { return Buffer == null ? 0 : Buffer.BufferedBytes; } }
+
+        /// <summary>批247 (P0-2): 当前停留在延迟线内的源帧数。</summary>
+        public long DelayBufferedFrames
+        {
+            get
+            {
+                var line = Line;
+                return (line != null && srcFrame > 0) ? line.BufferedBytes / srcFrame : 0;
+            }
+        }
+
+        /// <summary>批247 (P0-2): 本路配置的延迟目标对应的源帧数。</summary>
+        public long TargetDelayFrames
+        {
+            get
+            {
+                return srcFrame > 0 ? BytesOfTenthMs(captureFormat, DelayTenthMs) / srcFrame : 0;
+            }
+        }
+
+        /// <summary>
+        /// 批247 (P0-2): 计算本路当前输出队头对应的「延迟归一化源捕获帧序号」：
+        /// <c>(captureFramesTotal - DelayBufferedFrames - Provider.BufferedFrames) + TargetDelayFrames</c>。
+        /// <para>同组各路在理想对齐状态下，该值严格相等 —— 即使某路刚重建完成、延迟线尚未完全攒满，
+        /// 仍能准确反映真实的相对时间轴偏移，避免仅比对 <c>PcmRingBuffer</c> 造成的静态错位。</para>
+        /// </summary>
+        public long NormalizedHeadFrame(long captureFramesTotal)
+        {
+            var p = Provider;
+            long provBuf = p != null ? p.BufferedFrames : 0;
+            return (captureFramesTotal - DelayBufferedFrames - provBuf) + TargetDelayFrames;
+        }
 
         /// <summary>修剪快路多攒的水位: 等待以慢路为终点时, 无延迟的快路会多攒数据,
         /// 抵消延迟线的时差。统一修剪到填充阈值后, 净声道差 = 延迟线的差。</summary>
         public void TrimToFill()
         {
             // 与重建/Dispose 互斥: 否则关窗与启动重叠时, Buffer 可能在循环中途被置 null。
+            // 批245 (偏音审查): 统一走 PcmRingBuffer.Discard（内含整帧 BlockAlign 对齐与线程锁），
+            // 避免 3ch/6ch 下 4096 字节分块造成半帧截断与声道错位。
             lifecycle.Run(delegate
             {
                 if (Buffer == null) return;
+                int align = Math.Max(1, OutFormat != null ? OutFormat.BlockAlign : 4 * OutCh);
                 int excess = Buffer.BufferedBytes - FillBytes;
+                excess -= excess % align;
                 if (excess <= 0) return;
-                var tmp = new byte[4096];
-                while (excess > 0)
-                {
-                    int got = Buffer.Read(tmp, 0, Math.Min(excess, tmp.Length));
-                    if (got <= 0) break;
-                    excess -= got;
-                }
+                Buffer.Discard(excess);
             });
         }
 
@@ -718,17 +763,11 @@ namespace StereoSplitter
                 delegate(DriftCorrectingProvider p) { p.Master = m; });
         }
 
-        /// <summary>
-        /// 运行中改本路延迟 (毫秒)。只动延迟线目标, 不碰端点/缓冲/矩阵 —— 因此不会断流、
-        /// 不需要重建链路。
-        /// <para>听到的效果: 加延迟 = 本路停顿一下再继续 (停顿时长≈增量), 减延迟 = 跳过
-        /// 一小段 (跳过时长≈减量)。两者都是"改时间轴"的固有代价, 与停→开始相比短得多。</para>
-        /// <para>返回 false = 管线正在重建/已拆 (调用方应提示需停→开始)。</para>
-        /// </summary>
-        public bool SetDelayMs(int ms)
+        /// <summary>运行中改本路延迟 (0.1 ms 刻度, 0..20000)。</summary>
+        public bool SetDelayTenthMs(int tenthMs)
         {
-            int target = Math.Max(0, Math.Min(2000, ms));
-            int want = BytesOf(captureFormat, target);
+            int target = Model.DelayUnits.ClampTenthMs(tenthMs);
+            int want = BytesOfTenthMs(captureFormat, target);
             // 与 Feed / Rebuild 互斥: Rebuild 会先 paused 再抢这把锁再拆管线,
             // 拿锁期间延迟线一定还是"当前这一代", 不会写进已废弃的对象。
             lock (feedSync)
@@ -738,14 +777,22 @@ namespace StereoSplitter
                 // 减小 → 下一块的开头是新内容, 接缝在下一个 Consume 处
                 if (want < line.TargetBytes) seamPending = true;
                 line.SetTarget(want);
-                DelayMs = target;
+                DelayTenthMs = target;
             }
             return true;
         }
 
         /// <summary>
+        /// 运行中改本路延迟 (整毫秒兼容入口, 委托至 <see cref="SetDelayTenthMs"/>)。
+        /// </summary>
+        public bool SetDelayMs(int ms)
+        {
+            return SetDelayTenthMs(ms * 10);
+        }
+
+        /// <summary>
         /// 批205: 预校验用的只读探针 —— 本路现在能不能改延迟 (不改任何状态)。
-        /// <para>与 <see cref="SetDelayMs"/> 同一套判据, 但不碰延迟线: 供
+        /// <para>与 <see cref="SetDelayTenthMs"/> 同一套判据, 但不碰延迟线: 供
         /// <see cref="DelayBatch"/> 在提交前对所有路做全量校验, 避免"前几路已改、
         /// 后面才发现某路不可改"的半套状态。</para>
         /// </summary>
@@ -757,8 +804,10 @@ namespace StereoSplitter
             }
         }
 
-        /// <summary>本路当前运行中的延迟 (毫秒), 供延迟批处理读取旧值以便回滚。</summary>
+        /// <summary>本路当前运行中的延迟 (整毫秒兼容属性)。</summary>
         public int CurrentDelayMs { get { return DelayMs; } }
+        /// <summary>本路当前运行中的延迟 (0.1 ms 刻度)。</summary>
+        public int CurrentDelayTenthMs { get { return DelayTenthMs; } }
 
         public void SetDriftMode(int mode, int ppm)
         {
@@ -770,6 +819,24 @@ namespace StereoSplitter
             providerSlot.RecordAndApply(
                 delegate { drift = snapshot; },
                 delegate(DriftCorrectingProvider p) { p.SetMode(mode, ppm); });
+        }
+
+        /// <summary>
+        /// 更新本路的逐物理声道分频滤波器配置（启动及运行态热更新共用）。
+        /// <para>若采样率、各声道角色与分频参数均未变化，则保留现有滤波器实例及其状态（零瞬态、零爆音）；
+        /// 确实发生变化且已有活动滤波状态时置 <c>seamPending=true</c>，由 3ms 余弦交叉掩盖切换瞬间。</para>
+        /// </summary>
+        public void SetFilterConfig(ChannelFilterRole[] roles, CrossoverSettings settings)
+        {
+            lock (feedSync)
+            {
+                if (filterBank != null && filterBank.SameConfig(captureFormat.SampleRate, roles, settings))
+                    return;
+                var next = new SinkFilterBank(captureFormat.SampleRate, roles, settings);
+                if (filterBank != null && (filterBank.HasActiveFilter || next.HasActiveFilter))
+                    seamPending = true;
+                filterBank = next;
+            }
         }
 
         public void Start() { if (Output != null) Output.Play(); }
