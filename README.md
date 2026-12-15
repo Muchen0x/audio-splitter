@@ -135,7 +135,7 @@ SplitterGUI.cmd --setdefault "设备名片段"        :: 切换系统默认输�
 
 ## 构建
 
-需要 .NET SDK 8.0（编译 net48 目标；`global.json` 锁定 `8.0.100` 并 `rollForward: latestFeature`，
+需要 .NET SDK 10.0（LTS，编译 net48 目标；`global.json` 锁定 `10.0.100` 并 `rollForward: latestFeature`，
 依赖版本由入库的 `packages.lock.json` 锁定，CI 用 `dotnet restore --locked-mode`）：
 
 ```bat
@@ -174,7 +174,7 @@ test-screenshots/ 探针截图的唯一落点：从任何目录启动探针都�
 guide/            随仓库分发的发布材料（发布前手工门禁）
 CHANGELOG.md      更新日志 (版本号以 csproj 的 <Version> 为单一来源)
 app.ico           程序图标 (生成脚本在本地的 docs/artifacts/make_icon.py)
-global.json       SDK 版本锁定 (8.0.100, rollForward=latestFeature)
+global.json       SDK 版本锁定 (10.0.100, rollForward=latestFeature)
 packages.lock.json  依赖锁定 (CI 用 restore --locked-mode)
 .github/workflows/build.yml  构建 + 自检 + 确定性探针；仅标签 job 有写权限
 SplitterGUI.cmd   启动脚本：增量构建后运行 bin/Release/net48/音频分流.exe
