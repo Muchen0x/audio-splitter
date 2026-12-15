@@ -136,7 +136,9 @@ SplitterGUI.cmd --setdefault "设备名片段"        :: 切换系统默认输�
 ## 构建
 
 需要 .NET SDK 10.0（LTS，编译 net48 目标；`global.json` 锁定 `10.0.100` 并 `rollForward: latestFeature`，
-依赖版本由入库的 `packages.lock.json` 锁定，CI 用 `dotnet restore --locked-mode`）：
+依赖版本由入库的 `packages.lock.json` 锁定，CI 用 `dotnet restore --locked-mode`）。本机已装系统 SDK；
+无 .NET 10 的电脑可用根目录的 `dotnet-sdk-10.0.405-win-x64.zip` 解压到 `.dotnet/` 启用便携工具链
+（见 `guide/本地构建工具链.md`）：
 
 ```bat
 SplitterGUI.cmd  :: 增量构建 + 启动 (平时双击这个)

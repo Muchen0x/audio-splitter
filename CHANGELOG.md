@@ -30,7 +30,10 @@
 - **构建工具链升级到 .NET 10 LTS**：`global.json` 从 `8.0.100` 改为 `10.0.100`（仍用 `latestFeature`），
   CI 的 `dotnet-version` 从 `8.0.x` 改为 `10.0.x`，项目内 `.dotnet` 更新为 SDK `10.0.405`。
   .NET 10 SDK 把 net48 隐式 RID 从 `win7-x86` 改为 `win-x86`，两份 `packages.lock.json` 已同步更新；
-  锁定还原、Release 构建（0 警告 0 错误）、脚本工程构建与 `--selftest` 68 项全部通过
+  锁定还原、Release 构建（0 警告 0 错误）、脚本工程构建与 `--selftest` 68 项全部通过。
+  本机已安装系统 SDK 10.0.405 后，项目内解压的 `.dotnet/` 已移除，改在根目录保留官方压缩包
+  `dotnet-sdk-10.0.405-win-x64.zip`（290 MB，不入库）；平时走系统 SDK，无 .NET 10 的电脑解压到
+  `.dotnet/` 即可由 `build.cmd` 自动启用
 
 ### 修复
 
