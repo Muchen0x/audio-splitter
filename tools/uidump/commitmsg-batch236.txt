@@ -1,0 +1,27 @@
+批236: 校准表的「音量」列移到「建议」右边（状态列改为末列）
+
+用户要求: 表格里音量那列放到建议的右边。
+
+列序 (设计px 基准宽):
+  输出设备(吃剩余) | 当前延迟 84 | 实测 84 | 建议 84 | 音量 108 | 状态 120
+批233 把音量追加在状态之后, 是为了保住 SubItems[4]=状态 这个既成契约（calib 探针与批165 文案
+都直接读第 5 个 subitem）。本次契约本身变了, 所以顺手把列下标提成常量, 避免下次再靠"第几列"
+的记忆去改代码:
+  ColDevice=0 / ColDelay=1 / ColMeasured=2 / ColSuggest=3 / ColVolume=4 / ColState=5
+
+改动
+- BuildUi: 列头顺序调整 (音量在建议右邻, 状态末列); LayoutListCols 的 pref 同步为
+  { 0, 84, 84, 84, 108, 120 }。
+- FillLanes: SubItems 的填充顺序与列头一致 (含「分流总延迟」行: 音量格占位 "-")。
+- UpdateRow / MarkAggregateRows / UpdateChainRow / 两处「测量中…」/「未收到音」/
+  FinishAbortedRows: 全部改走 ColState / ColVolume 常量。
+- 探针: CALIB-CHAINROW 读状态改 SubItems[5]; 新增 CALIB-COLORDER 钉死
+  "Columns[3]=建议 / [4]=音量 / [5]=状态" 且链行的音量格是占位 "-";
+  calibbal229 的列序断言改为"音量在建议右邻 + 状态末列 + 下标走常量"。
+
+验证
+- 主工程 0 警告 0 错误; --selftest 67 项全部通过。
+- calib: COLORDER / CHAINROW / LIST / SHRINKCOLS / NOSIGNAL 全 OK, 本轮无任何 FAIL。
+  截图 test-screenshots/calib-layout-b165.png 肉眼确认表头为
+  「输出设备｜当前延迟｜实测｜建议｜音量｜状态」, 链行音量 "-"、状态 "r=0.93"。
+- calibbal229 TOTAL verdict=OK。

@@ -1,0 +1,37 @@
+批207: 资源释放、异常关停、配置事务与日志回退 (审查P2-9~P2-13)
+
+P2-9 释放枚举得到的 COM 设备对象:
+- AudioEngine.FindMissingSink 把 coll[i] 取出的每个 MMDevice 登记到 opened 列表,
+  在 finally 里逐个 Dispose; 中途 return 或抛异常都不再漏放。
+- 与 ProbeEndpoints / MicLatencyProbe.ListDevices 同一约定 (MMDeviceCollection 不释放成员)。
+
+P2-10 构建失败禁止启动旧实例:
+- SplitterGUI.cmd 构建失败后不再按"同名进程存在"推断占用并激活旧实例,
+  改为输出失败提示 + 占用提示 + 非零退出码; CLI 模式不再 pause 阻塞自动化。
+- tasklist/find 改用 System32 绝对路径, 免得被 PATH 里的同名工具劫持。
+
+P2-11 UI 未处理异常进入受控关停:
+- 新增 src/Infrastructure/ControlledShutdown.cs: 幂等认领 + 步骤隔离 + 超时预算。
+- 新增 src/UI/MainForm.Shutdown.cs: 阻止新启动与热更新 -> 停捕获输出并还原端点音量
+  -> 还原本程序拥有所有权的默认输出 -> 刷新会话日志; 不重建 UI、不写配置。
+- Program.cs 在 CrashReporter.Report 之后调用 ShutdownAfterCrash, 先起看门狗线程
+  再执行关停, 退出码 5; AppDomain 后台线程异常仍只写报告 (不跨线程碰 UI)。
+
+P2-12 配置加载采用快照事务:
+- SpecProfileStore 新增 TryBuildCandidate (只读构建候选) 与 ValidateCandidate
+  (拦非数字/缺规格/超上限这类"加载必然丢东西"的情况, 越界值仍交给 LoadSettings 夹取)。
+- LoadSpecProfile 改为 候选校验 -> 候选写盘 (独立临时 SettingsStore, 不碰主内存镜像)
+  -> 写盘成功后才提交到运行模型与 UI; 写盘失败时磁盘与 UI 都保持旧值。
+- 保存/覆盖/删除配置与主设置写盘共用 WritesBlocked 前置检查。
+
+P2-13 关窗日志与目录回退补强:
+- MainForm.Log 在 BeginInvoke 失败时补写会话日志 (WriteLogFileOnly), 不再丢行。
+- AppPaths 增加临时会话目录兜底与 ReadOnly 只读降级 (三个位置全不可写时不再反复写)。
+- SessionLog 增加单文件 8MB 上限 (续写分卷) 与目录 64MB 容量上限 (从最旧开始删,
+  活动文件永不删); maintenance.log 超过 2MB 轮转并保留 3 代。
+
+验证: 主程序与 uidump Release 均 0 警告 0 错误; 53 组自检全过 (新增受控关停协调器、
+日志容量与轮转、配置加载快照事务三组); release207 及前六批专项探针全过;
+31 个窗口场景分三段均退出 0, 失败断言 (adddlg/calib/specprofile) 与既有基线逐字一致;
+内嵌 NAudio.Core/NAudio.Wasapi 与日志目录检查通过。真实旧实例占用场景因沙箱禁止
+启动 GUI 未能实测, 占用检测管道本身已单独验证 (存在=0 / 不存在=1)。

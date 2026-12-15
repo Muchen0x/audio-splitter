@@ -1,0 +1,18 @@
+批219: 发声实测长跑 —— grouplive213 捕获端预热流可切多频扫频
+
+t=2100s 阶跃归因需要一段"有真实音频负载"的长跑：原静音预热流只让环回有会话、
+没有实际波形，无法暴露输出线程取数/蓝牙链路在有信号时的时序问题。本批给
+grouplive213 加第 10 参 tone（1/tone=扫频，缺省=静音，历史长跑可比性不变）。
+
+- 新增 src/Infrastructure/ToneSweep.cs: 纯函数扫频源，440Hz/1000Hz 每 2s 交替，
+  幅度 0.08（约 -22dB），段首尾 10ms 淡入淡出，换频点 sin(0)=0 无咔哒
+- Dump.cs 新增 ToneSweepProvider219（只做 float32 字节搬运），CAPWARM 按 tone 参数
+  切换静音/扫频；BEGIN 行加 toneWarm 标记，日志写明"环回捕获真实波形 → 各输出实际发声"
+- 自检新增 CaseToneSweep（59→60 项）：频率交替/幅度有界/段首淡入/非法采样率
+- 新增确定性探针 grouplivesweep219 并登记 CI（确定性探针 11→12 个），固定
+  "第10参→扫频源→BEGIN 标记→字节搬运"接线，断言词运行时拼接避免源码扫描自指
+
+验证: 主程序/uidump 构建 0 警告 0 错误; selftest 60 项全过; 12 个确定性探针全过;
+90 秒发声短预检 (蓝牙+有线+tone) toneWarm=True, 两路收到真实波形、trend=0、
+欠载零增长、默认输出正常还原。窗口探针中 logclick/seam/seamend/settings/toggle/
+top/tray 的 CopyFromScreen 句柄失效经 HEAD 基线同环境对照为既有环境问题, 非本批回归.

@@ -1,0 +1,43 @@
+批235: 校准链路审查后三处收尾修复（停止态音量基准 / NoSignal 粘滞 / 失败行卡在测量中）
+
+来源: docs/校准链路审查-批234.md 的修复顺序第 1、2 组（L2-1、L4-1、L4-2）。
+只动"测量条件与收尾"，不动批233 的换算策略。
+
+L2-1（高）停止态校准时「当前音量」与读数不是一回事
+- 现象: 分流停止后 UnbindAll(restore:true) 已把端点音量还原成启动前的值, 而停止态拖卡片
+  音量只 SaveSettings、不写端点 (OnCardVolumeScrolled 里 b == null), 于是「卡片 40% /
+  端点 100%」长期并存。校准的扫频是直接送进端点的 (绕过路由矩阵), 读数带的是端点真值,
+  而 EffectiveDb 按"端点承载 ⇒ 读数已含这级衰减"直接采用 → 各路端点都被还原成同一值时
+  读数全相等, 误报"响度本来就一致"; 只有部分被改过时建议方向可能反向。错误的绝对百分比
+  还会被存进 ini, 下次启动按 UI 值写端点, 等于把声场调歪且不可察觉。
+- 修法: 新增 LatencyCalibrationForm.enterVolumeContext (Func<Action>, 返回"还原"动作),
+  直连模式开测前调用; 主窗口 EnterCalibVolumeContext 按卡片值把各端点写一遍:
+    · 只在停止态进入 (running == false), 分流运行中端点本来就是卡片值
+    · 只处理端点承载的设备; 混音增益承载的不碰 (运行期端点不由本程序控制)
+    · 设备与音量的取值源与 CollectCalibLanes 完全一致 (SafeDeviceId + volTrack.Value)
+    · 测完在 worker finally 里还原, 关窗/Dispose 兜底, 动作幂等 (三处调用只写一次设备)
+    · 进入/还原各写一条日志, 说明改了哪几路、还原了几路
+
+L4-1（中高）某一路失败后「未收到音」永久粘住
+- 根因: StartMeasure 的逐路复位手写在循环里, 漏了 NoSignal。一次失败后即使下一轮测成功,
+  状态列仍写「未收到音」, 而状态行按"有实测值"统计说"已算出建议值" → 同一窗口自相矛盾。
+- 修法: 复位抽成 ResetLaneForRun(CalibLane) 并补 NoSignal = false, 供自检直接钉住。
+
+L4-2（中）校准中途失败后行停在「测量中…」
+- 根因: 合测模式先把所有行置「测量中…」再调 MeasureLane, 那条调用没有逐行 catch;
+  一旦抛异常 (回环源失效/端点被独占/超量程) 外层只改状态行, 行与「分流总延迟」行永久停在
+  「测量中…」, 而按钮已复位。
+- 修法: 新增 FinishAbortedRows(notMeasured, chainState), 停止与失败两条收尾共用
+  (StopMeasure / finally 的 stopped 分支 / catch); 失败原因用 failText 记住, 在 finally
+  的 RefreshState 之后盖回状态行 —— 否则通用提示会把「校准失败: …」冲掉。
+
+验证
+- 主工程 0 警告 0 错误 (构建到 obj/p235: bin 里的 exe 被运行中的实例占用)。
+- --selftest 67 项全部通过 (新增 CaseCalibrationRunReset: NoSignal 清零、延迟/音量建议无残值、
+  「当前音量」作为配置事实保留)。
+- 确定性探针 21 项全部 rc=0; calibbal229 新增 4 条接线断言 (复位点、两条收尾调用点、
+  Enter/Exit 音量上下文、自检登记), 并修 CALIB-NOSIGNAL 的源码锚点 (收尾逻辑已抽成方法)。
+- 窗口探针: calib 的 CALIB-NOSIGNAL 修绿; CALIB-VDRAG-SEAM / CALIB-DRAG-TRACK /
+  CALIB-MINBTN 与基线 (worktree HEAD f52144e) 同样 FAIL, 属本会话鼠标注入时序不稳, 非回归
+  (同一条断言在不同轮次里时绿时红)。其余窗口探针与基线一致: cardshell 3 / flymenu185 3 /
+  logshell 1 / wheel196 4 为既有基线, 其余 0。

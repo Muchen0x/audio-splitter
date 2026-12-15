@@ -1,0 +1,20 @@
+批218: 「启动中止」弹窗改为圆角同款风格并从主窗口中心弹出
+
+原先三处「启动中止」走系统 MessageBox: 系统标题栏/按钮与「添加设备」那套
+自绘圆角窗明显两截, 且没传 owner → 落在屏幕中心而不是主窗口中心。
+
+- 新增 NoticeDialog: 与 AddOutputDialog/SpecConfirmDialog 同一套自绘标题栏 +
+  中立关闭键 + DWM 圆角边框 + SystemColors.Control 底 + 白色圆角描边按钮;
+  消息按 TextRenderer 实测高度伸缩, 长原因不再挤出窗口
+- 位置走 Manual + SpecConfirmDialog.CenterOver(Bounds, Size, 工作区):
+  CenterParent 在本项目会退化成屏幕居中 (批169), 不能直接用
+- MainForm.Engine.cs 三处「启动中止」MessageBox 统一收口到 ShowStartupAbort
+
+验证: selftest 59 项全过 (新增 CaseNoticeDialog 纯函数断言: 高度下限/伸长/
+主窗口中心/夹到工作区); uidump notice218 五项全 OK (style/text/button/centered/wire,
+loc={360,306} 与期望一致), 实拍 test-screenshots/notice218.png; 窗口探针回归
+FAIL=0 (specright188/settings 偶发复跑过; logshell 的 SLOWSINK src180 锚点
+在 HEAD 即缺失, 属既有基线失败, 与本批无关)。
+
+注: 本工作树同时存在另一会话的在途批217 (grouplivestats217) 改动, 本提交
+仅含批218 文件, 通过临时 index 落地, 未触碰对方工作树。

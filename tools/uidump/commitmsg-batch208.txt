@@ -1,0 +1,36 @@
+批208: 关键回归入门禁、依赖锁定与文档收尾 (审查P1-8 + CI与依赖 + 文档同步)
+
+P1-8 关键回归加入自动化门禁:
+- CI 分三层: 每次提交跑 锁定还原 + Release 构建 + 无硬件自检 + 8 个确定性探针
+  (defaultowner200/captureformat201/startupfault202/delayfault203/baseline204/
+  hotupdate205/rendercfg206/release207, 全部不开声卡、不用真实鼠标、不截图);
+  真实设备与完整窗口探针留在发布前手工门禁; 标签发布单独成 job。
+- 审查要求的七组回归 (格式矩阵/默认输出所有权/启动期故障/延迟线持续失败/
+  基线保留/重建期热更新/配置写盘失败回滚) 已分别落在自检第 45~53 组与上述探针里。
+- 新增 guide/发布前手工门禁.md (随仓库分发): 自动化门禁、31 个窗口探针回归与
+  已知基线失败、真实设备对照实验、异常与善后、发布步骤。
+
+CI 与依赖:
+- 构建 job 改为 contents: read; 只有标签发布 job 申请 contents: write。
+- 第三方 Action 固定到提交 SHA 并保留版本注释 (checkout v4.2.2 / setup-dotnet v4.3.1)。
+- 两个工程都启用 NuGet lock file, packages.lock.json 入库; CI 用 restore --locked-mode,
+  锁文件与 csproj 不一致直接失败。
+- 新增 global.json (SDK 8.0.100, rollForward=latestFeature)。
+- NAudio 同目录 dll 与内嵌副本不一致的启动告警早已存在 (Program.AudioDllWarning),
+  字节比较只能事后告警、挡不住加载, 这一局限写进提交说明而不假装已解决。
+
+文档同步:
+- README: 延迟数值改为运行中可热改 (两阶段提交, 失败按提交前快照回滚);
+  水位间隔 1~3600 秒改为与 UI 一致的 1~99 秒; 自检用例数不再手工维护 (由程序输出);
+  构建章节补 SDK 锁定与三层门禁; 目录结构补 guide/global.json/packages.lock.json/CI;
+  不再链接被 .gitignore 排除的 docs/ 路径。
+- CHANGELOG: 麦克风校准扫频 60ms 改为当前实现的 120ms。
+- 源码统一 UTF-8 无 BOM (MainForm.cs / Controls.cs / Dump.cs 去掉 BOM, 与 .editorconfig 一致)。
+- 探针 rowadd 的 ROWADD-PERSIST 等待从 280ms 提到 560ms (设置写盘 debounce 是 300ms,
+  旧值差 20ms 属竞态, 表现为偶发 FAIL); 修后连跑 4 次全过。
+
+验证: 主程序与 uidump Release 均 0 警告 0 错误; locked-mode 还原与构建通过;
+53 组自检全过; 8 个确定性探针全过; 31 个窗口场景分三段均退出 0, 失败断言
+(adddlg/calib/specprofile) 与既有基线逐字一致, rowadd 的偶发失败已复现并修掉;
+内嵌 NAudio.Core/NAudio.Wasapi 与日志目录检查通过。CI 远端运行未实测 (无远端环境),
+workflow 只做了 YAML 结构与锁定还原等价性核对。

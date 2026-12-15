@@ -1,0 +1,27 @@
+批213: 校准播放采样率对齐真实分流 + 共享组回归门槛 (审查H2 + H1取证结论)
+
+审查 H2: 校准播放的采样率来源与真实分流输出统一 —— 以捕获端采样率为准。
+
+- AudioEngine 新增 public int CaptureRate (启动前为 0)
+- MicLatencyProbe 新增纯函数 ResolveRenderRate 与 MinRenderRate/MaxRenderRate;
+  MeasureLane 加 int renderSampleRate = 0; PlayRun 用它建 RenderStreamSettings;
+  采样率与声道数两条条件差异说明并成一句, 不再互相覆盖
+- LatencyCalibrationForm 构造加 Func<int> currentCaptureRate 与 CaptureRateNow()
+  (回调异常按未知处理), 两处 MeasureLane 传入并在日志写明实际播放采样率
+- MainForm.Cards 补传 engine.CaptureRate (分流未运行时返回 0)
+- renderSampleRate <= 0 或越界 (<8000 / >192000) 时退回端点混音格式并写明差异,
+  行为与改动前一致; 设备拒绝目标格式仍走原有"退回端点格式 + 重新生成 payload"
+
+审查 H1: 实测证明共享组组内水位不发散 (设备对取数速率差仅 0.9ppm),
+批212 的"每成员独立 ratio"修复不采纳; 改为把实测结论固化成回归门槛。
+
+- ClockGroup 类注释修正: Catmull-Rom 的增益取决于是否插值 (ratio 是否恰为 1.0),
+  与上/下采样方向无关 (批212 cubicbias212 实测) —— 仅注释, 行为未变
+- 自检新增 CaseRenderRateSource 与 CaseSharedGroupRealisticDrift
+  (1ppm 实测前提下 3 分钟组内差 <=20ms, 并带 500ppm 对照组证明门槛有区分力)
+- 新增确定性探针 renderrate213 并登记进 CI (确定性探针 9 -> 10), README 计数同步
+
+验证: 构建 0 警告 0 错误; 自检 54 -> 56 项全过; 10 个确定性探针全过;
+31 个窗口探针退出码全 0, 其中 5 项 FAIL 断言与 HEAD 21a7f00 基线逐字相同。
+
+实测依据见 docs/共享时钟组与采样率来源-复现与修复方案-2026-12-07.md (本地, 不入库)。

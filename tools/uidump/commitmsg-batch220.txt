@@ -1,0 +1,17 @@
+批220: 版本定档 2.2.0 + 发布说明与文档同步
+
+CHANGELOG 的 [未发布] 段自 v2.1.0-stable 已积攒 134 行，定档为 2.2.0。
+csproj 版本号 2.1.0 -> 2.2.0（FileVersion/AssemblyVersion 同步），
+临时目录构建验证 FileVersion=2.2.0.0、ProductVersion 带 HEAD SHA。
+
+- 新增 .github/release-notes/v2.2.0.md：CI release job 从此取标题与正文，
+  不再退回自动生成提交列表
+- CHANGELOG 把 [未发布] 改为 [2.2.0] - 2026-12-09 并留空新 [未发布] 段；
+  补上唯一缺失的批218（圆角启动中止弹窗）条目
+- guide/发布前手工门禁.md 确定性探针清单补 grouplivesweep219（11->12）、
+  窗口清单补 notice218 并把标题 31 改为 34
+- README 两处窗口探针计数同步为 34
+
+验证: 临时目录 Release 构建 0 警告 0 错误；主程序 selftest 60 项全过；
+12 个确定性探针全过；窗口探针 33 项 + notice218 全过；源码门禁为空。
+主 exe 被运行中的听音实例锁定，构建改走临时输出目录验证版本号。

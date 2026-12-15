@@ -1,0 +1,16 @@
+批198: 削峰丢弃接缝补 3ms 余弦交叉淡化 (审查P3-1)
+
+削峰 (TrimOverfill/GroupTrim 的 Discard) 与减延迟一样是时间轴跳变, 但只有
+小环 Cubic 的硬过渡 → 可闻"咔"。补上与减延迟接缝同一套余弦交叉:
+
+- SinkRuntime.CosineWeight 抽出共用 (CosineCrossfade 改调它, 数学恒等)
+- DriftCorrectingProvider 输出侧维护 seamK(3ms) 帧环形尾巴; Fill 入口与
+  Read 后各查一次丢弃标记 (双检查点盖住 Discard 与 Read 并发交错的三种时序),
+  开窗后第 f 帧与"seamK 帧前"按余弦权重混合 (与 tail[have-k+f] 同约定)
+- 进行中的窗不重启: 重启会把渐变中段的混合值拽回旧内容 → 新阶跃
+  (第一版实测 0.39, 修后 0.0108)
+
+验证: selftest 42 项全过 (新增 CaseTrimSeamFade 10 断言, 含对照组: 不削峰的
+硬跳必须仍被同一指标抓出 1.00, 防断言空转); uidump seamfade198 三项 OK
+(wire/run/maxStep=0.0108 ctrl=1.00); 探针回归 31 项 FAIL=0 (calib 仅基线
+CALIB-SHRINKCOLS); trimskew197 复跑全过。

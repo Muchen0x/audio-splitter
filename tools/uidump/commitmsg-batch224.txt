@@ -1,0 +1,22 @@
+批224: Per-Monitor V2 DPI 自适应 + 音量按组取证探针
+
+Per-Monitor V2 DPI 自适应 (方案B, 全场景):
+- Program.cs 启动声明 Per-Monitor DPI Awareness V2 (旧系统逐级回退 PMv1/System-Aware)
+- Dpi.cs factor 改为可运行中重算 (ApplyFactor 幂等, 从设计常量重算无累积误差);
+  ScaleForm 记录已应用系数, 支持按 ratio 增量重缩放; 新增 WM_DPICHANGED 公共处理
+  (更新系数 + 按系统建议矩形移动窗口 + 增量缩放 + 重排回调)
+- 6 个顶层窗体 (MainForm/AddOutputDialog/LatencyCalibrationForm/NoticeDialog/
+  SpecConfirmDialog/SpecNameDialog) 的 WndProc 接入 WM_DPICHANGED, 各按新 DPI 重排
+  标题栏/分隔条/卡片栅格/对话框定位; 静态缩放下行为不变
+- 自检 +1 项 (CaseDpiRescale: 阈值同比例/幂等/10 轮切换无漂移); 确定性探针 dpiaware224
+  (SendMessage 真实窗口投 WM_DPICHANGED, 断言 factor/窗口尺寸/还原无累积误差/源码接线)
+- CI 确定性探针 12→13; README/CHANGELOG/发布前门禁同步
+
+附带 (上一轮遗留取证探针, 本批修复其编译错误):
+- groupatomic224: Task #2 音量是否需按组原子下发的取证探针。实测中位窗口 0.20us
+  (一个音频块 10000us), verdict=OK — 结论: 无需按组原子化, Task #21 不必实施。
+  修复 3 处 new Thread(delegate){...} 的委托二义性 (补 () 明确 ThreadStart)
+
+验证: UNC build 0 警告 0 错误; --selftest 退出码 0 (62 项); dpiaware224/groupatomic224
+探针 OK; 31 项窗口探针回归无新增失败 (flyz193/nudhot/wheel196 复跑即过,
+logclick/seamend 基线同样偶发 FAIL, 均非本批回归)。

@@ -1,0 +1,17 @@
+批197: 组级削峰等量化不变量强制 (审查P2-1)
+
+旧实现只在丢弃前测一次各成员余量, 测量与丢弃之间各成员输出线程并行消费 —
+trim 线程被抢占时实丢小于统一量 d 且不留痕, 成员相对时间轴永久错位 (F-01
+要防的事恰好漏在执行缝里)。
+
+- DriftCorrectingProvider.GroupTrim 返回实际丢弃帧数 (短丢如实报告)
+- ClockGroup.TrimGroup 两遍执行: 逐成员丢弃收集实丢量, 新增 CompensateTrim
+  补偿二遍把丢得少的补到齐 (补丢宁可越过 keep — 错位不可恢复, 余量可再涨);
+  缓冲空了补不上时保留偏差并打 TrimSkewMessage WARNING 留痕, 不再无声错位
+- 返回值改为"各成员都至少丢了这么多", 不虚报统一量
+- 新增测试钩子 BeforeGroupTrimDrop (同 ForegroundWindowPid 款测试缝)
+
+验证: selftest 41 项全过 (新增 CaseTrimEqualize 16 断言: 短丢如实报告/
+补偿等量化/补不上留痕/集成竞态/对称不告警); uidump trimskew197 三项
+(wire/text/run) OK; 探针回归 FAIL=0 (settings PROFILEHOVER 偶发复跑过,
+calib 仅基线 CALIB-SHRINKCOLS)。

@@ -1,0 +1,14 @@
+批217: 共享组长跑阶跃诊断观测 (ratio + 输出线程迟到统计)
+
+t=2100s 的组内差阶跃此前无法归因: 水位快照只有调节水位/目标/欠载,
+看不到共享校正比例与输出线程取数是否迟到。本批次只补只读观测, 不改控制行为。
+
+- DriftCorrectingProvider 暴露 LateReadCount / MaxReadGapMs (只读累计, 与 TimingInfo 同源)
+- WaterReading 追加 RatioPpm / LateReads / MaxGapMs, grouplive213 每条 SAMPLE 落盘
+  每路 ppm/late/maxGap; 探针按相邻样本求增量, 不参与 verdict
+- 新增自检 CaseOutputTimingTelemetry (58 -> 59 项) 与确定性探针 grouplivestats217
+  (10 -> 11 个) 并登记进 CI; 手册与 CHANGELOG 同步
+- 探针断言词运行时拼接, 避免源码扫描自指造成假 OK / 假 FAIL
+
+验证: 主程序/uidump 构建 0 警告 0 错误; selftest 59 项全过; 11 个确定性探针全过;
+33 个窗口探针 FAIL=0.

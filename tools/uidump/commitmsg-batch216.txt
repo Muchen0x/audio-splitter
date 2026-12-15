@@ -1,0 +1,66 @@
+批216: 方案B 共享组单路重建 + 组级对齐补偿; 走 MainForm 的恢复路径探针
+
+问题
+- 共享时钟组内任一路故障/堆积时, AudioEngine.RestartSink 直接拒绝单路重建 (F-02),
+  MainForm.OnSinkStalled 随即升级为整链路重建 —— 实测两路同时断音约 0.7~1.6 秒。
+- 实测 (2026-12-07 16:19) 看门狗原文: 「[2]」水位持续 432ms 超过 10 秒 → 该路在共享时钟组内,
+  恢复单位是整组 → 直接重建整条链路。
+
+F-02 的理由只对"不补偿"成立
+- 原文: 新路预缓冲含 PrePullGuardMs(40ms)、健康旧路已在低水位稳态, 两路共享同一 ratio
+  → 水位差没有独立控制量能消除。
+- 实测: 重建后新路水位 = 填充目标 (目标 + PrePullGuardMs), 健康路在 ≈目标, 差值是可算的常量,
+  一次性的对齐削帧即可消掉, 不需要独立控制量。
+
+实现
+- ClockGroup.ComputeRebuildAlignDrop(mine, othersMin, floor): 纯计算的对齐量, 便于自检。
+  只削刚重建的那一路; 参考取组内其它活跃成员 (Provider != null) 的最低水位;
+  安全下限 = 本路时钟目标的一半 (健康路本身接近欠载时宁可留偏差并记日志);
+  没有可参考的成员 / 本路水位 <= 0 时一律不削。
+- AudioEngine.RestartSink: 去掉共享组拒绝分支, 重建成功后调 AlignRebuiltSinkToGroup(index)。
+- AudioEngine.AlignRebuiltSinkToGroup: 只对新路 GroupTrim, 绝不碰健康路。
+- SinkRuntime.DriftTargetFrames: 暴露时钟目标帧数供安全下限计算。
+- MainForm.OnSinkStalled: 去掉"共享组直接升级整链路"的短路, 交给引擎决定;
+  HintSlowSink 由"仅共享组分支"改为统一提示。
+
+不违反 F-01
+- F-01 禁止的是"只动一路导致相对时间轴永久错位"; 这里削的正是错位本身 ——
+  把新路拉回到与健康路同一条捕获时间轴, 且绝不碰健康路。
+
+兜底未变
+- 对齐不成立 (无可参考成员) 时不削帧照常返回; 重建失败/被拒仍返回 false,
+  BeginSinkRestart 的失败分支升级整链路; MaxSinkRestart=3 用尽同样升级。
+
+新增探针 mainrecover216 (硬件探针, 需真实声卡, 不进 CI)
+- 走真实 MainForm (grouplive213 直连 AudioEngine, 绕过了 UI 的全部恢复层)。
+- 模式 start / resume / stall / sinkrestart, 均不改端点可见性、不切默认输出、不改音量。
+- 捕获端挂静音播放流 (CAPWARM): 捕获端无活动播放会话时产品会"按静音启动",
+  水位恒 0ms、LastCaptureTick 恒 0, 那样"重建成功"只有结构性证据、没有声学证据。
+- 每轮重新取 MainForm.engine (重建后旧引擎已 Dispose, 继续读会拿到陈旧值)。
+- 权威证据取 SessionLog 落盘文件 (共享读): 实测 txtLog.Text 会漏掉重建期那几行。
+
+实测结论
+- 唤醒自愈: 注入 Resume → 2.58s 后 powerTimer 触发 → 1.6s 内重建完成,
+  state=Running、共享组 g0 保持、capTick 持续推进、三台端点音量全部还原 → RECOVERED。
+  「待机唤醒后能否自愈」这条长期遗留项就此补齐 (第 1 次长跑"95 分钟不恢复"确认是探针局限)。
+- 方案B 直接调引擎: RestartSink 在共享组内返回 true; 对齐丢弃 1553 帧 (≈32ms);
+  健康路欠载零新增 = 全程没断音; 共享组保持 → RECOVERED。
+- 方案B 端到端: 看门狗改为「只重建「[2]」，其它路继续出声 (1/3)」,
+  对齐丢弃 1841 帧, 全程 0.33 秒, autoRestart=0。
+
+探针顺带发现 (此前未知)
+- 产品有回环检查: 捕获设备不能与任何输出卡片相同。grouplive213 第 1 次长跑用的
+  "捕获端 = 输出[2] = 3178" 在真实产品里根本不允许 —— 这解释了两次长跑静态偏移为何差那么多。
+
+自检
+- 新增 CaseRebuildAlign (10 条, 含 5x6x3 网格扫描): 恒非负 / 无参考不削 /
+  削完不低于 max(参考, 下限) / 无下限时正好对齐。自检 56 → 57 项全过。
+
+验证
+- 构建 0 警告 0 错误; 自检 57 项全过; 10 个确定性探针全过。
+- 31 项窗口探针退出码全 0; adddlg / specprofile 两项 FAIL 断言与 HEAD 873665a 基线工作树
+  逐字相同 → 既有基线失败, 非本次回归。
+
+残留
+- 重建后两路差仍有 17~40ms, 且蓝牙路会缓慢重新堆积: 对齐解决"重建瞬间的错位",
+  不解决"该设备消费速率持续偏低"这个根因 (仍由 HintSlowSink 提示调延迟档/换设备)。

@@ -1,0 +1,6 @@
+批222: 修复 release job 中文 exe 附件名变成 default.exe
+
+gh release create 直接传中文文件名 "音频分流.exe" 会被规范化成 default.exe
+(v2.2.0 release 实测附件名为 default.exe, 内容正确但名字不友好)。
+上传前先复制成 ASCII 名 audio-splitter.exe 再传给 gh, 附件名即正常。
+仅 CI 脚本改动, 无产品代码变更。

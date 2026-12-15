@@ -1,0 +1,18 @@
+批199: 建议值质量门与文案修正 (审查P3-2)
+
+建议值的基准是"实测最慢的一路", 但此前不看 r/PSR/极差 —— 基准路读数抖时,
+其余各路的建议全部继承它的误差, 比不校准更歪。补质量门与文案:
+
+- SuggestionQualityOk/SuggestionQualityNote 静态化: r < 0.30 或极差 > 10ms
+  的路标"读数不稳, 建议重测", 不参与基准取 max、不生成建议值; NaN 一律否决
+- 极差门槛取 10ms 与状态列批165 的"不稳"门槛同源 (MaxSuggestSpreadMs,
+  含合测行 chainSpreadMs 一并统一), 避免同一行"状态说不稳、建议却给了值"
+- SuggestSkipNoteText: 可信读数不足 2 路时分"单路没得比"与"全不稳该重测"
+  两种说法, 不再误报"各路到达时间本来就一致"
+- 报告行加误差棒 (±极差/2); 超可补偿范围 (死防御, 现量程 780ms 不可达) 的
+  残余错位改为显式提示
+- UpdateRow 建议列: 不稳的路显示"不稳·重测", 与"未测"的"-"区分
+
+验证: selftest 43 项全过 (新增 CaseSuggestionQuality 12 断言: 门槛边界/
+NaN 否决/文案/跳过原因); uidump sugq199 三项 (wire/gate/text) OK;
+探针回归 32 项 FAIL=0 (calib 仅基线 CALIB-SHRINKCOLS)。

@@ -1,0 +1,23 @@
+批214: grouplive213 硬件探针入库 + 活性检测/时间戳/防待机修复
+
+批213 续的 2 小时长期验证暴露探针三处缺陷, 本批修复并入库 (不动产品代码):
+
+- 新增硬件探针 grouplive213 (真实 AudioEngine 两路共享组, 长期采样组内水位差):
+  前提自检 (driftMode 自适应 + 两路同 ClockGroupId) 不成立即判 INVALID;
+  采样逐条落盘; 分级判定 DIVERGED / DEGRADED / FAULT / STALE / STABLE。
+- 修 1 活性检测: 每条样本取 LastCaptureTick + 各路 BufferedBytes 做独立于水位
+  读数的存活探测, 连续 >=10 条签名相同且持续 >=300 秒判 STALE。
+  (上一轮后 95 分钟是引擎死后的陈旧读数, 当时靠 fault 事件兜住才没误判 STABLE)
+- 修 2 FAULT 行补相对时间 + 墙上时钟 (原先只能靠读数冻结点反推 t≈1500s)。
+- 修 3 阻止系统待机 (SetThreadExecutionState, finally 还原为 ES_CONTINUOUS):
+  上一轮三路端点同时 AUDCLNT_E_DEVICE_INVALIDATED 的诱因已查明是 Modern Standby
+  唤醒 (01:40:33 退出待机 <-> t=1525s 读数冻结, 仅差 11 秒), 不阻止待机复跑还会
+  被同一原因打断。
+- 探针不用 SinkRuntime.Healthy 判活: 它是 { get; set; } 但全项目没有任何写入点,
+  恒 false, 会把活着的路全打成 BAD; 改用 BufferedBytes。
+
+验证: 构建 0 警告 0 错误; 自检 56 项全过; 10 个确定性探针全过; 31 个窗口探针的
+失败经 git worktree 基线对照确认为当前环境 + 偶发时序 (基线在同环境同样失败,
+logshell / rowadd 隔离复跑即过), 非本次回归。
+
+该探针需真实声卡, 不进 CI 确定性探针清单。
