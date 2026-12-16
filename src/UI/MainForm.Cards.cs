@@ -1290,6 +1290,9 @@ namespace StereoSplitter
                 string id = SafeDeviceId(cards[i].SelectedDeviceIndex);
                 if (string.IsNullOrEmpty(id)) continue;   // 未选设备 / 「已保存设备当前不可用」占位项
                 if (!seen.Add(id)) continue;              // 同一台设备只测一次 (延迟本来就是设备级的)
+                // 批254 (审查 B2): 同设备多卡片统一取最后一张卡片的参数，与运行期 WriteUIValuesToDevice 口径一致
+                int eff = EffectiveCardIndexForDevice(id);
+                if (eff < 0) eff = i;
                 double curDb, maxDb;
                 bool epAvail = EndpointVolumeAvailable(id);
                 if (!epAvail || !EndpointVolumeLevel(id, out curDb, out maxDb))
@@ -1302,24 +1305,39 @@ namespace StereoSplitter
                 {
                     DeviceId = id,
                     Display = CalibLaneDisplayName(id),
-                    CurrentDelayTenthMs = DelayUnits.FromMsExact((double)cards[i].nudDelay.Value),
+                    CurrentDelayTenthMs = DelayUnits.FromMsExact((double)cards[eff].nudDelay.Value),
                     // 批206 (审查 P1-5): 校准必须按真实分流给这台设备的输出声道数播放,
                     // 否则链路差异 (声道数不同 → 端点分配的缓冲不同) 会被算进延迟读数。
                     OutChannels = CalibOutChannels(id),
                     // 批233/240: 平衡音量需要的三件事 —— 当前音量、它由谁承载、端点当前的**真实电平**。
                     // 承载者决定"校准读数里有没有这个衰减": 扫频直接送进端点, 绕过路由矩阵。
                     // 真实电平: 百分比↔dB 没有可靠的通用换算 (批239 实测推翻"量程线性"), 只能读设备。
-                    CurrentVolumePercent = Math.Max(0, Math.Min(100, cards[i].volTrack.Value)),
+                    CurrentVolumePercent = Math.Max(0, Math.Min(100, cards[eff].volTrack.Value)),
                     VolumeIsEndpoint = epAvail,
                     VolumeCurrentDb = curDb,
                     VolumeMaxDb = maxDb,
-                    FineTrimDb = cards[i].Model.FineTrimDb,
+                    FineTrimDb = cards[eff].Model.FineTrimDb,
                     // 批244 (审查 C3 + 2.1 分频响度): 带出静音状态与分频角色
                     Muted = CalibLaneMuted(id),
                     FilterRole = CalibLaneFilterRole(id)
                 });
             }
             return list;
+        }
+
+        /// <summary>
+        /// 批254 (审查 B2): 多张卡片绑定同一输出设备时，统一以最后一张卡片为准，
+        /// 与运行期 WriteUIValuesToDevice 的后写生效口径一致。
+        /// </summary>
+        int EffectiveCardIndexForDevice(string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return -1;
+            for (int j = cards.Count - 1; j >= 0; j--)
+            {
+                if (string.Equals(SafeDeviceId(cards[j].SelectedDeviceIndex), deviceId, StringComparison.Ordinal))
+                    return j;
+            }
+            return -1;
         }
 
         /// <summary>批244 (审查 C3): 某台输出设备绑定的所有卡片是否全部处于静音状态。</summary>
@@ -1681,7 +1699,9 @@ namespace StereoSplitter
                     if (string.IsNullOrEmpty(id) || !done.Add(id)) continue;
                     // 混音增益承载: 运行期端点不受本程序控制, 写它反而与运行条件不一致。
                     if (!EndpointVolumeAvailable(id)) continue;
-                    int vol = Math.Max(0, Math.Min(100, cards[i].volTrack.Value));
+                    int eff = EffectiveCardIndexForDevice(id);
+                    if (eff < 0) eff = i;
+                    int vol = Math.Max(0, Math.Min(100, cards[eff].volTrack.Value));
                     MMDevice d = null;
                     EndpointVolumeBinding b = null;
                     try

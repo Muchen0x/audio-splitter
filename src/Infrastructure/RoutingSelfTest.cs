@@ -117,7 +117,8 @@ namespace StereoSplitter
                 CaseBandNormAndPartialFallback248, // 批248: 2.1 低音测试信号滤波后重归一化 + 单路 SNR 不足部分降级
                 CaseVolumeSliderRelativeDrag,      // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
                 CaseCrossoverPanel250,             // 批250: 低音分频面板开关行 + 单选二级列表
-                CaseCalibActionRow251              // 批251: 校准窗动作按钮行等距排布
+                CaseCalibActionRow251,             // 批251: 校准窗动作按钮行等距排布
+                CaseBatch254Fixes                  // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
             };
 
             int aborted = 0;
@@ -4994,6 +4995,117 @@ namespace StereoSplitter
             Check("行宽不足: 留白夹到 8、按钮保持 115 不缩 (右侧由窗口裁掉)",
                 gap == 8 && ws[0] == 115 && ws[1] == 115 && ws[2] == 115 && ws[3] == 115
                 && xs[0] == 8 && xs[1] == 131 && xs[2] == 254 && xs[3] == 377);
+        }
+
+        /// <summary>
+        /// 批254: P1-4 (40Hz 次声波保护双侧对称不破坏 LR4 0dB 叠加) +
+        /// P1-1 (2.1/四声道遇 5.1 源折入中置 0.707) +
+        /// P1-2 (四声道 BL/BR 优先回退侧环绕 SurL/SurR) +
+        /// B2 (同设备多卡片统一以最后一张卡片为准)。
+        /// </summary>
+        static void CaseBatch254Fixes()
+        {
+            Begin("批254 P1-4 对称次声波 / P1-1+P1-2 2.1与四声道6ch路由 / B2 同设备多卡口径");
+
+            // 1) P1-4: 开启 SubsonicHpf 时 MainHpf + SubLpf 在分频区保持对称 0dB 叠加 (与单级 40Hz HPF 理论幅值偏差 < 0.15 dB)
+            const int sr = 48000;
+            var cfgSub = new CrossoverSettings(true, 80, true, true, false, 0);
+            double[] testFreqs = new double[] { 70.0, 80.0, 100.0 };
+            bool sumFlat = true;
+            for (int fi = 0; fi < testFreqs.Length; fi++)
+            {
+                double f = testFreqs[fi];
+                var hp = new ChannelCrossover(ChannelFilterRole.MainHpf, sr, cfgSub);
+                var lp = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, cfgSub);
+                int total = sr; // 1 秒，后半段取稳态 RMS
+                double sumSq = 0;
+                double inSq = 0;
+                for (int n = 0; n < total; n++)
+                {
+                    float x = (float)Math.Sin(2.0 * Math.PI * f * n / sr);
+                    float y = hp.Process(x) + lp.Process(x);
+                    if (n >= total / 2)
+                    {
+                        sumSq += (double)y * y;
+                        inSq += (double)x * x;
+                    }
+                }
+                double gotDb = 20.0 * Math.Log10(Math.Sqrt(sumSq / inSq));
+                // 2 阶 Butterworth 40Hz HPF 理论幅值: 1 / sqrt(1 + (40/f)^4)
+                double ratio = CrossoverSettings.SubsonicCutoffHz / f;
+                double expectDb = 20.0 * Math.Log10(1.0 / Math.Sqrt(1.0 + Math.Pow(ratio, 4.0)));
+                if (Math.Abs(gotDb - expectDb) > 0.15) sumFlat = false;
+            }
+            Check("P1-4 开启 40Hz 次声波保护后 70/80/100Hz 主+低音叠加无相位凹陷 (误差 <= 0.15 dB)", sumFlat);
+
+            // 20Hz 次声波衰减仍然有效
+            var lp20 = new ChannelCrossover(ChannelFilterRole.SubLpf, sr, cfgSub);
+            double sq20 = 0, in20 = 0;
+            for (int n = 0; n < sr; n++)
+            {
+                float x = (float)Math.Sin(2.0 * Math.PI * 20.0 * n / sr);
+                float y = lp20.Process(x);
+                if (n >= sr / 2) { sq20 += (double)y * y; in20 += (double)x * x; }
+            }
+            double db20 = 20.0 * Math.Log10(Math.Sqrt(sq20 / in20));
+            Check("P1-4 20Hz 次声波滚降仍然生效 (实测 " + db20.ToString("0.0") + " dB < -11 dB)", db20 < -11.0);
+
+            // 2) P1-1: 2.1 规格遇 6ch 5.1 源，FL/FR 折入 C (ch2) 系数 0.707
+            bool conflict;
+            var lanes21 = new List<OutputLane>
+            {
+                Lane("FL", "devA", 0, 100),
+                Lane("FR", "devA", 0, 100),
+                Lane("LFE", "devB", 0, 100)
+            };
+            var m21 = LaneRouting.Build(lanes21, 2, 6, null, null, out conflict);
+            var c21 = m21.Compile(m21.SinkSpecs, 6);
+            Check("P1-1 2.1 遇 6ch 源: FL 折入中置 0.707 且保留左前 1.0",
+                One(c21.SinkMatrix[0], 0, 0, 1.0f) && One(c21.SinkMatrix[0], 0, 2, 0.707f));
+            Check("P1-1 2.1 遇 6ch 源: FR 折入中置 0.707 且保留右前 1.0",
+                One(c21.SinkMatrix[0], 1, 1, 1.0f) && One(c21.SinkMatrix[0], 1, 2, 0.707f));
+
+            // 3) P1-1 + P1-2: 四声道规格遇 6ch 5.1 源 (SurL=4, SurR=5, BL=-1, BR=-1)
+            var lanesQuad = new List<OutputLane>
+            {
+                Lane("FL", "devA", 0, 100),
+                Lane("FR", "devA", 0, 100),
+                Lane("BL", "devB", 0, 100),
+                Lane("BR", "devB", 0, 100)
+            };
+            var mQuad6 = LaneRouting.Build(lanesQuad, 3, 6, null, null, out conflict);
+            var cQuad6 = mQuad6.Compile(mQuad6.SinkSpecs, 6);
+            Check("P1-1 四声道遇 6ch 源: FL/FR 均折入中置 0.707",
+                One(cQuad6.SinkMatrix[0], 0, 2, 0.707f) && One(cQuad6.SinkMatrix[0], 1, 2, 0.707f));
+            Check("P1-2 四声道遇 6ch 源: BL/BR 优先回退到侧环绕 ch4/ch5 (1.0) 而非 FL/FR*0.7",
+                One(cQuad6.SinkMatrix[1], 0, 4, 1.0f) && One(cQuad6.SinkMatrix[1], 0, 0, 0f)
+                && One(cQuad6.SinkMatrix[1], 1, 5, 1.0f) && One(cQuad6.SinkMatrix[1], 1, 1, 0f));
+
+            // 2ch 立体声源下四声道 BL/BR 仍回退 FL/FR * 0.7
+            var mQuad2 = LaneRouting.Build(lanesQuad, 3, 2, null, null, out conflict);
+            var cQuad2 = mQuad2.Compile(mQuad2.SinkSpecs, 2);
+            Check("P1-2 四声道遇 2ch 源: BL/BR 仍回退到 FL/FR * 0.7",
+                One(cQuad2.SinkMatrix[1], 0, 0, 0.7f) && One(cQuad2.SinkMatrix[1], 1, 1, 0.7f));
+
+            // 5.1 规格自带 C，FL/FR 不得重复折入中置
+            var lanes51 = new List<OutputLane>
+            {
+                Lane("FL", "devA", 0, 100),
+                Lane("FR", "devA", 0, 100),
+                Lane("C", "devB", 0, 100)
+            };
+            var m51 = LaneRouting.Build(lanes51, 4, 6, null, null, out conflict);
+            var c51 = m51.Compile(m51.SinkSpecs, 6);
+            Check("P1-1 5.1 规格有独立中置: FL/FR 不折入 C",
+                One(c51.SinkMatrix[0], 0, 2, 0f) && One(c51.SinkMatrix[0], 1, 2, 0f));
+
+            // 4) B2: 源码接线核对 —— 同设备多卡片统一以最后一张卡片为准
+            string root = FindRepoRootForSelfTest();
+            string cardsSrc = File.ReadAllText(Path.Combine(root, "src", "UI", "MainForm.Cards.cs"));
+            string mainSrc = File.ReadAllText(Path.Combine(root, "src", "UI", "MainForm.cs"));
+            Check("B2 同设备多卡口径统一: CollectCalibLanes/EnterCalibVolumeContext/WriteUIValuesToDevice 均取末张卡片",
+                cardsSrc.Contains("int EffectiveCardIndexForDevice(string deviceId)")
+                && mainSrc.Contains("lastIdxByDev[m.DeviceId] != i"));
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

@@ -3046,10 +3046,16 @@ namespace StereoSplitter
 
                 var parts = new List<string>();
                 parts.Add("主=" + volMaster.Value + "%");
+                // 批254 (审查 B2): 同设备多卡片只按最后一张卡片写一次端点，避免重复 COM 写入并与校准口径一致
+                var lastIdxByDev = new Dictionary<string, int>(StringComparer.Ordinal);
+                for (int i = 0; i < models.Count; i++)
+                    if (!string.IsNullOrEmpty(models[i].DeviceId))
+                        lastIdxByDev[models[i].DeviceId] = i;
                 for (int i = 0; i < models.Count; i++)
                 {
                     OutputCardModel m = models[i];
                     if (string.IsNullOrEmpty(m.DeviceId)) continue;
+                    if (lastIdxByDev[m.DeviceId] != i) continue;
                     string role = CardRole(m);
                     var b = bindings.SinkOf(m.DeviceId);
                     if (b == null || !b.IsValid) { FallbackEndpointToMix(m.DeviceId, "未绑定"); parts.Add(role + "=(混音增益)"); continue; }

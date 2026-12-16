@@ -234,14 +234,17 @@ namespace StereoSplitter
             {
                 stage1 = BiquadSection.ButterworthLowPass(sr, fc);
                 stage2 = BiquadSection.ButterworthLowPass(sr, fc);
-                // 仅当分频点高于次声波保护频率时启用 40Hz 高通，防止 40Hz 处把通带完全吃掉
-                if (cfg.SubsonicHpf && fc > CrossoverSettings.SubsonicCutoffHz + 5.0)
-                {
-                    useSubsonic = true;
-                    subsonic = BiquadSection.ButterworthHighPass(sr, CrossoverSettings.SubsonicCutoffHz);
-                }
                 double gainLin = cfg.SubGainDb > 0 ? Math.Pow(10.0, cfg.SubGainDb / 20.0) : 1.0;
                 subScale = (cfg.InvertSubPolarity ? -1.0 : 1.0) * gainLin;
+            }
+
+            // 批254 (P1-4): 次声波 40Hz 高通同时加在 MainHpf 与 SubLpf 两侧，保证分频点处同相 0dB 平坦叠加
+            // 仅当分频点高于次声波保护频率时启用，防止 40Hz 处把通带完全吃掉
+            if ((role == ChannelFilterRole.MainHpf || role == ChannelFilterRole.SubLpf)
+                && cfg.SubsonicHpf && fc > CrossoverSettings.SubsonicCutoffHz + 5.0)
+            {
+                useSubsonic = true;
+                subsonic = BiquadSection.ButterworthHighPass(sr, CrossoverSettings.SubsonicCutoffHz);
             }
         }
 

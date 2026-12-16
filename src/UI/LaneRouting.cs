@@ -426,13 +426,15 @@ namespace StereoSplitter
 
                 case "FL":
                     ch.Taps.Add(new SourceTap(map.FL, l));
-                    // 立体声规格遇上真多声道源: 中置折进左右，否则对白人声整条丢掉
-                    if (specIndex == 1 && map.HasCenter) ch.Taps.Add(new SourceTap(map.C, 0.707f));
+                    // 批254 (P1-1): 立体声 / 2.1 / 四声道均无独立中置音箱，遇真多声道源时将 C 按 -3dB 折进左右，避免对白人声丢失
+                    if ((specIndex == 1 || specIndex == 2 || specIndex == 3) && map.HasCenter)
+                        ch.Taps.Add(new SourceTap(map.C, 0.707f));
                     return;
 
                 case "FR":
                     ch.Taps.Add(new SourceTap(map.FR, r));
-                    if (specIndex == 1 && map.HasCenter) ch.Taps.Add(new SourceTap(map.C, 0.707f));
+                    if ((specIndex == 1 || specIndex == 2 || specIndex == 3) && map.HasCenter)
+                        ch.Taps.Add(new SourceTap(map.C, 0.707f));
                     return;
 
                 case "C":
@@ -456,12 +458,15 @@ namespace StereoSplitter
                     return;
 
                 case "BL":
+                    // 批254 (P1-2): 5.1 源常用侧环绕 (SurL/SurR) 而无后置 (BL/BR)，四声道后置优先回退到侧环绕再回退 FL*0.7
                     if (map.BL >= 0) ch.Taps.Add(new SourceTap(map.BL, 1f));
+                    else if (map.SurL >= 0) ch.Taps.Add(new SourceTap(map.SurL, 1f));
                     else ch.Taps.Add(new SourceTap(map.FL, 0.7f));
                     return;
 
                 case "BR":
                     if (map.BR >= 0) ch.Taps.Add(new SourceTap(map.BR, 1f));
+                    else if (map.SurR >= 0) ch.Taps.Add(new SourceTap(map.SurR, 1f));
                     else ch.Taps.Add(new SourceTap(map.FR, 0.7f));
                     return;
 
