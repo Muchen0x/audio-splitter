@@ -76,6 +76,19 @@ namespace StereoSplitter
         /// 旧实现把这类差异悄悄吞掉, 用户只会看到"校准完仍有先后"却无从排查。</para>
         /// </summary>
         public string RenderNote;
+        /// <summary>批256 (P1-5): true = 宽带扫频未检出，已对低音路回退至 40~fc 低频扫频测得。</summary>
+        public bool LowFreqFallback;
+        /// <summary>批256 (P1-5): 低频回退时使用的扫频频段描述（如 "40~100Hz"）。</summary>
+        public string ChirpBandLabel = "";
+    }
+
+    /// <summary>
+    /// 批256 (P1-5): 区分「扫频未检出 / PSR 或相似度不足」与「设备打开失败 / 采集异常」，
+    /// 供 <see cref="LatencyCalibrationForm"/> 仅在信号未检出时对低音路回退低频扫频。
+    /// </summary>
+    sealed class ChirpNotDetectedException : InvalidOperationException
+    {
+        public ChirpNotDetectedException(string message) : base(message) { }
     }
 
     /// <summary>
@@ -107,6 +120,18 @@ namespace StereoSplitter
         /// <summary>扫频起始/结束频率。覆盖人声与小型音箱的主要频段, 又不至于太高被房间吸收。</summary>
         public const double ChirpStartHz = 400;
         public const double ChirpEndHz = 4000;
+        /// <summary>批256 (P1-5): 有源低音炮低频扫频回退的起始/默认/保底截止频率与时长。</summary>
+        public const double LowChirpStartHz = 40.0;
+        public const double LowChirpMinEndHz = 80.0;
+        public const double LowChirpDefaultEndHz = 100.0;
+        public const double LowChirpSeconds = 0.250;
+        /// <summary>
+        /// 批256 (P1-5): 低频回退扫频 (40~fc, 250ms) 的峰显著度与相关系数下限。
+        /// <para>低频带宽 (40~100Hz 仅 60Hz) 远小于宽带 (3600Hz)，主瓣更宽、时间带宽积更小，
+        /// 因此在对称带通滤波 (30Hz~1.25×fc) 后使用专门标定的门槛，兼顾真低音炮检出与纯噪声拒判。</para>
+        /// </summary>
+        public const double LowMinPsr = 4.5;
+        public const double LowMinScore = 0.20;
         /// <summary>
         /// 扫频时长。
         /// <para>为什么是 120ms 而不是更短的 60ms: 校准允许在音乐播放中进行, 扫频要和音乐抢信噪比。
@@ -261,6 +286,24 @@ namespace StereoSplitter
 
         /// <summary>可测延迟上限 (毫秒)。超过它扫频会落进下一段, 无法与本段区分。</summary>
         public static double MaxMeasurableMs { get { return MaxMeasurableSeconds * 1000.0; } }
+
+        /// <summary>批256 (P1-5): 给定扫频时长对应的可测延迟上限 (毫秒)。</summary>
+        public static double MaxMeasurableMsFor(double chirpSeconds)
+        {
+            double sec = SegmentSeconds - 0.05 - LeadInSeconds - chirpSeconds + 0.05;
+            return Math.Max(0.0, sec * 1000.0);
+        }
+
+        /// <summary>批256 (P1-5): 解析低音路回退扫频的上限频率 (Hz)，保底 80Hz、上限 250Hz。</summary>
+        internal static double ResolveLowChirpEndHz(CrossoverSettings crossover)
+        {
+            int fc = (crossover != null && crossover.CutoffHz > 0)
+                ? crossover.CutoffHz
+                : (int)LowChirpDefaultEndHz;
+            if (fc < LowChirpMinEndHz) return LowChirpMinEndHz;
+            if (fc > CrossoverSettings.MaxCutoffHz) return CrossoverSettings.MaxCutoffHz;
+            return fc;
+        }
 
         enum SampleKind { Unsupported, Float32, Pcm16, Pcm24, Pcm32 }
 
@@ -436,6 +479,35 @@ namespace StereoSplitter
         public LaneMeasurement MeasureLane(string renderDeviceId, int takes, int outChannels = 0,
             int renderSampleRate = 0)
         {
+            return MeasureLaneCore(renderDeviceId, takes, outChannels, renderSampleRate,
+                ChirpSeconds, ChirpStartHz, ChirpEndHz, false);
+        }
+
+        /// <summary>
+        /// 批256 (P1-5): 低音炮专用低频扫频延迟测量（40~<paramref name="endHz"/> Hz, 250ms）。
+        /// <para>当内部带 80~120Hz 硬件低通的有源低音炮导致默认宽带扫频 (400~4000Hz) 被衰减至
+        /// PSR 不达标时回退调用。回退读数会标记 <see cref="LaneMeasurement.LowFreqFallback"/> = true
+        /// 并置空 <see cref="LaneMeasurement.ChirpDb"/>，避免与宽带主声道混比响度（2.1 响度平衡由
+        /// <see cref="MeasureBandLevel"/> 的分频段粉红噪声承担）。</para>
+        /// </summary>
+        public LaneMeasurement MeasureLaneLowFreq(string renderDeviceId, int takes, double endHz,
+            int outChannels = 0, int renderSampleRate = 0)
+        {
+            double hi = endHz < LowChirpMinEndHz ? LowChirpMinEndHz
+                : (endHz > CrossoverSettings.MaxCutoffHz ? CrossoverSettings.MaxCutoffHz : endHz);
+            LaneMeasurement m = MeasureLaneCore(renderDeviceId, takes, outChannels, renderSampleRate,
+                LowChirpSeconds, LowChirpStartHz, hi, true);
+            m.LowFreqFallback = true;
+            m.ChirpBandLabel = ((int)Math.Round(LowChirpStartHz)) + "~" + ((int)Math.Round(hi)) + "Hz";
+            // 不同模板幅度不可与宽带主声道直接比较；2.1 响度平衡由后续分频段粉红噪声承担。
+            m.ChirpDb = double.NaN;
+            m.SpreadDb = 0;
+            return m;
+        }
+
+        LaneMeasurement MeasureLaneCore(string renderDeviceId, int takes, int outChannels,
+            int renderSampleRate, double chirpSeconds, double startHz, double endHz, bool lowFreqMode)
+        {
             if (capture == null) throw new InvalidOperationException("采集尚未启动");
             if (captureFailed) throw new InvalidOperationException("麦克风采集中断: " + (captureError == null ? "未知原因" : captureError.Message));
             if (string.IsNullOrEmpty(renderDeviceId)) throw new InvalidOperationException("该输出卡片没有绑定设备");
@@ -453,10 +525,12 @@ namespace StereoSplitter
                 List<double> latencies, confidences, psrs, amps;
                 List<bool> recClips;
                 List<string> errors;
+                bool notDetectedOnly;
                 string renderUsed, renderNote;
-                PlayRun(dev, takes, outChannels, renderSampleRate, out latencies, out confidences, out psrs,
-                    out amps, out recClips, out errors, out renderUsed, out renderNote);
-                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, recClips, errors, takes);
+                PlayRun(dev, takes, outChannels, renderSampleRate, chirpSeconds, startHz, endHz, lowFreqMode,
+                    out latencies, out confidences, out psrs,
+                    out amps, out recClips, out errors, out notDetectedOnly, out renderUsed, out renderNote);
+                LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, recClips, errors, takes, notDetectedOnly);
                 m.RenderUsed = renderUsed ?? "";
                 m.RenderNote = renderNote;
                 return m;
@@ -735,7 +809,8 @@ namespace StereoSplitter
         /// 由上层拒判 —— 这正是批210 实测到的蓝牙冷启动假读数 (560~650ms vs 热链路 300ms) 的兜底。</para>
         /// </summary>
         static LaneMeasurement FinishMeasurement(List<double> latencies, List<double> confidences,
-            List<double> psrs, List<double> amps, List<bool> recClips, List<string> errors, int takes)
+            List<double> psrs, List<double> amps, List<bool> recClips, List<string> errors, int takes,
+            bool notDetectedOnly = false)
         {
             var result = new LaneMeasurement { Takes = takes, LatencyMs = double.NaN, Confidence = 0 };
             for (int i = 0; i < latencies.Count; i++)
@@ -750,8 +825,12 @@ namespace StereoSplitter
             if (result.Psr == double.MaxValue) result.Psr = 0;
             if (result.Samples.Count == 0)
             {
-                if (errors != null && errors.Count > 0) throw new InvalidOperationException(errors[0]);
-                throw new InvalidOperationException("测量失败 (未取到有效样本)");
+                if (errors != null && errors.Count > 0)
+                {
+                    if (notDetectedOnly) throw new ChirpNotDetectedException(errors[0]);
+                    throw new InvalidOperationException(errors[0]);
+                }
+                throw new ChirpNotDetectedException("测量失败 (未取到有效样本)");
             }
 
             // 批211: 离散度守卫选窗。Samples 保留**全部**实测段 (含被丢弃的预热残留), 便于界面逐条打印。
@@ -858,9 +937,10 @@ namespace StereoSplitter
         /// 扫频按绝对时间生成 (频率轨迹与采样率无关), 所以播放采样率与采集采样率不同也仍然能相关出尖峰。</para>
         /// </summary>
         void PlayRun(MMDevice dev, int takes, int outChannels, int renderSampleRate,
+            double chirpSeconds, double startHz, double endHz, bool lowFreqMode,
             out List<double> latencies, out List<double> confidences,
             out List<double> psrs, out List<double> amps, out List<bool> recClips,
-            out List<string> errors, out string renderUsed, out string renderNote)
+            out List<string> errors, out bool notDetectedOnly, out string renderUsed, out string renderNote)
         {
             latencies = new List<double>();
             confidences = new List<double>();
@@ -868,6 +948,7 @@ namespace StereoSplitter
             amps = new List<double>();
             recClips = new List<bool>();
             errors = new List<string>();
+            notDetectedOnly = false;
             renderUsed = "";
             renderNote = null;
 
@@ -886,7 +967,9 @@ namespace StereoSplitter
             string rateNote;
             int renderRate = ResolveRenderRate(renderSampleRate, fmt.SampleRate, out rateNote);
             RenderStreamSettings settings = RenderStreamSettings.Create(outLatencyMs, renderRate, wantChannels);
-            byte[] payload = BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments);
+            byte[] payload = lowFreqMode
+                ? BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments, chirpSeconds, startHz, endHz)
+                : BuildPayload(settings.SampleRate, settings.Channels, SampleKind.Float32, segments);
             renderUsed = settings.Describe();
 
             // 校准必须知道"这次和真实输出是不是同一套条件": 卡片声道数/分流采样率未知时只能退回端点格式,
@@ -911,7 +994,10 @@ namespace StereoSplitter
                 {
                     // 设备拒绝这个格式 (例如卡片声道数超过端点实际声道数, 或端点不肯为该采样率开 AUTOCONVERT)
                     // → 退回端点混音格式, payload 必须跟着重新生成 —— 两种格式的字节布局不同, 混用会直接播出噪声。
-                    payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);
+                    if (lowFreqMode)
+                        payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments, chirpSeconds, startHz, endHz);
+                    else
+                        payload = BuildPayload(fmt.SampleRate, fmt.Channels, kind, segments);
                     player.Init(new PayloadProvider(fmt, payload));
                     renderUsed = fmt.SampleRate + "Hz/" + fmt.Channels + "ch/" + kind + "/事件回调/" + settings.LatencyMs + "ms";
                     notes.Add("目标格式 (" + settings.Describe() + ") 被设备拒绝 (" + ex.Message +
@@ -932,6 +1018,7 @@ namespace StereoSplitter
             }
 
             if (Canceled) return;
+            int notDetectedErrors = 0;
             for (int k = 0; k < measureSegments; k++)
             {
                 if (stopping || Canceled) return;
@@ -940,7 +1027,8 @@ namespace StereoSplitter
                 {
                     double ms, conf, psr, amp;
                     bool recClipped;
-                    Analyze(segT0, out ms, out conf, out psr, out amp, out recClipped);
+                    Analyze(segT0, chirpSeconds, startHz, endHz, lowFreqMode,
+                        out ms, out conf, out psr, out amp, out recClipped);
                     latencies.Add(ms);
                     confidences.Add(conf);
                     psrs.Add(psr);
@@ -948,12 +1036,18 @@ namespace StereoSplitter
                     amps.Add(amp);
                     recClips.Add(recClipped);
                 }
-                catch (Exception ex)
+                catch (ChirpNotDetectedException ex)
                 {
                     // 单段失败不放弃整路: 取其余段的中位数仍然可用
+                    notDetectedErrors++;
+                    errors.Add(ex.Message);
+                }
+                catch (Exception ex)
+                {
                     errors.Add(ex.Message);
                 }
             }
+            notDetectedOnly = errors.Count > 0 && notDetectedErrors == errors.Count;
         }
 
         /// <summary>从连续采集缓冲中按单原点时基提取 <c>[winStart, winEnd)</c> 对应的录音样本。</summary>
@@ -1005,7 +1099,8 @@ namespace StereoSplitter
         }
 
         /// <summary>在已录到的样本里定位本段扫频的起点。<paramref name="segT0"/> = 该段在时间轴上的起点。</summary>
-        void Analyze(double segT0, out double latencyMs, out double confidence, out double psr,
+        void Analyze(double segT0, double chirpSeconds, double startHz, double endHz, bool lowFreqMode,
+            out double latencyMs, out double confidence, out double psr,
             out double amplitude, out bool recClipped)
         {
             psr = 0;
@@ -1024,16 +1119,20 @@ namespace StereoSplitter
             if (seg == null) { latencyMs = double.NaN; confidence = 0; psr = 0; return; }
             int n = seg.Length;
 
-            float[] tmpl = BuildChirp(rate, ChirpSeconds);
-
             float peak = 0;
             for (int i = 0; i < n; i++) { float a = Math.Abs(seg[i]); if (a > peak) peak = a; }
             LastPeakDb = peak <= 0 ? -120.0 : 20.0 * Math.Log10(peak);
 
             // 唯一的定位路径: 整段匹配滤波 (见 ChirpMatch)。没有"先粗定位再窄窗互相关"那一步,
             // 因为那一步的前提是"段里只有扫频" —— 音乐正在放的时候不成立。
+            // 批256 (P1-5): 低频回退模式对 seg 与 tmpl 施加相同带通滤波，消除中高频噪声压制且保持 0 群延迟偏置。
+            double minScore = lowFreqMode ? LowMinScore : MinScore;
+            double minPsr = lowFreqMode ? LowMinPsr : MinPsr;
+            double maxMs = lowFreqMode ? MaxMeasurableMsFor(chirpSeconds) : MaxMeasurableMs;
+            int tmplLen = Math.Max(32, (int)Math.Round(chirpSeconds * rate));
+
             string fail = null;
-            FullChirpHit hit = ChirpMatch.Locate(seg, tmpl);
+            FullChirpHit hit = LocateChirp(seg, rate, chirpSeconds, startHz, endHz, lowFreqMode);
             confidence = hit.Score;
             psr = hit.Psr;
             LastPsr = hit.Psr;
@@ -1044,26 +1143,26 @@ namespace StereoSplitter
                 fail = "麦克风没有收到测试音 (峰值 " + LastPeakDb.ToString("0") + " dBFS)。" +
                     "请确认麦克风没被静音/禁用、选的是正确的录音设备、该路音量不是 0。";
             }
-            else if (hit.Score < MinScore)
+            else if (hit.Score < minScore)
             {
                 fail = "测试音被环境声盖住了 (波形相似度 " + hit.Score.ToString("0.00") + " < " +
-                    MinScore.ToString("0.00") + "，峰值 " + LastPeakDb.ToString("0") + " dBFS)。" +
+                    minScore.ToString("0.00") + "，峰值 " + LastPeakDb.ToString("0") + " dBFS)。" +
                     "请调高该路音量、把麦克风挪近一些, 再重试一次。";
             }
-            else if (hit.Psr < MinPsr)
+            else if (hit.Psr < minPsr)
             {
                 // 最关键的保护: 音乐响到一定程度, 相关序列的底噪被抬高, 真峰与假峰的差距缩小,
                 // 此时**给一个数不如不给** —— 一个偏了几十毫秒的延迟会让声场比不校准更歪,
                 // 而用户没法从界面上看出它是错的。
                 fail = "测试音被音乐盖住了 (峰显著度 " + hit.Psr.ToString("0.0") + " < " +
-                    MinPsr.ToString("0.0") + "，峰值 " + LastPeakDb.ToString("0") + " dBFS)。" +
+                    minPsr.ToString("0.0") + "，峰值 " + LastPeakDb.ToString("0") + " dBFS)。" +
                     "请调高该路音量或暂时把音乐音量调小, 再重试一次。";
             }
 
             if (fail != null)
             {
                 latencyMs = double.NaN;
-                throw new InvalidOperationException(fail);
+                throw new ChirpNotDetectedException(fail);
             }
 
             double arrival = origin + (s0 + offset) / rate;
@@ -1071,17 +1170,17 @@ namespace StereoSplitter
             // 批233: 扫频自身的幅度 (相对模板)。只在成功路径上赋值 —— 失败段不该参与响度统计。
             amplitude = hit.Amplitude;
             // 批244 (审查 B3): 检查命中扫频时间窗内的原始录音峰值，防止重度硬削顶把幅度压低造成漏判。
-            recClipped = WindowPeak(seg, hit.Offset, tmpl.Length) >= RecordingClipPeak;
+            recClipped = WindowPeak(seg, hit.Offset, tmplLen) >= RecordingClipPeak;
 
             // 超量程: 说明"扫频"其实是被本段窗口边缘截到的下一段 (或者端点延迟异常大)。
             // 报错而不是给一个假值 —— 一个偏了整整一段的数字会让补偿方向都错。
-            if (latencyMs < -20 || latencyMs > MaxMeasurableMs)
+            if (latencyMs < -20 || latencyMs > maxMs)
             {
                 double bad = latencyMs;
                 latencyMs = double.NaN;
                 throw new InvalidOperationException(
                     "测得的延迟 " + bad.ToString("0") + " ms 超出量程 (0~" +
-                    MaxMeasurableMs.ToString("0") + " ms)。" +
+                    maxMs.ToString("0") + " ms)。" +
                     "多半是该端点延迟异常大, 或麦克风先听到了别的声源 (另一只音箱/回声)。");
             }
         }
@@ -1128,6 +1227,14 @@ namespace StereoSplitter
         /// </summary>
         public static float[] BuildChirp(int sampleRate, double seconds)
         {
+            return BuildChirp(sampleRate, seconds, ChirpStartHz, ChirpEndHz);
+        }
+
+        /// <summary>
+        /// 批256 (P1-5): 指定时长与起止频率的线性扫频模板 (汉宁窗包络)。
+        /// </summary>
+        public static float[] BuildChirp(int sampleRate, double seconds, double startHz, double endHz)
+        {
             int n = (int)Math.Round(seconds * sampleRate);
             if (n < 32) n = 32;
             var s = new float[n];
@@ -1136,12 +1243,52 @@ namespace StereoSplitter
             for (int i = 0; i < n; i++)
             {
                 double frac = (double)i / (n - 1);                       // 0..1
-                double f = ChirpStartHz + (ChirpEndHz - ChirpStartHz) * frac;
+                double f = startHz + (endHz - startHz) * frac;
                 double env = 0.5 - 0.5 * Math.Cos(2 * Math.PI * frac);  // 汉宁窗: 两端归零, 边界不留咔哒声
                 s[i] = (float)(Math.Sin(phase) * env);
                 phase += 2 * Math.PI * f * dt;
             }
             return s;
+        }
+
+        /// <summary>
+        /// 批256 (P1-5): 低频回退匹配前的对称带通预处理 (30Hz HPF + 4 阶 1.25×fc LPF)。
+        /// <para>对录音段与模板施加完全相同的 LTI 滤波器，群延迟在互相关中精确抵消（0 ms 偏置），
+        /// 同时滤除中高频音乐/环境噪底对归一化相关分母的压制。</para>
+        /// </summary>
+        internal static float[] ApplyLowBandFilter(float[] samples, int sampleRate, double endHz)
+        {
+            if (samples == null || samples.Length == 0) return samples;
+            int sr = sampleRate > 1000 ? sampleRate : 48000;
+            double loHz = 30.0;
+            double hiHz = Math.Min(sr * 0.40, Math.Max(endHz * 1.25, 100.0));
+            BiquadSection hpf = BiquadSection.ButterworthHighPass(sr, loHz);
+            BiquadSection lpf1 = BiquadSection.ButterworthLowPass(sr, hiHz);
+            BiquadSection lpf2 = BiquadSection.ButterworthLowPass(sr, hiHz);
+            var outBuf = new float[samples.Length];
+            for (int i = 0; i < samples.Length; i++)
+            {
+                double v = hpf.Process(samples[i]);
+                v = lpf1.Process(v);
+                v = lpf2.Process(v);
+                outBuf[i] = (float)v;
+            }
+            return outBuf;
+        }
+
+        /// <summary>
+        /// 批256 (P1-5): 在录音段内定位指定频段的扫频（宽带直通；低频回退启用对称带通预处理）。
+        /// </summary>
+        internal static FullChirpHit LocateChirp(float[] seg, int sampleRate, double seconds,
+            double startHz, double endHz, bool lowBandFilter)
+        {
+            float[] tmpl = BuildChirp(sampleRate, seconds, startHz, endHz);
+            if (!lowBandFilter) return ChirpMatch.Locate(seg, tmpl);
+            float[] segF = ApplyLowBandFilter(seg, sampleRate, endHz);
+            float[] tmplF = ApplyLowBandFilter(tmpl, sampleRate, endHz);
+            // 批256 (P1-5): 低频窄带扫频的自相关主瓣与载波旁瓣宽达 ±20ms，必须关闭 PickDirect
+            // （PickDirect 假设主瓣仅 ±0.3ms，用于宽带分离直达/反射，在低频会误跳到前置自相关旁瓣）。
+            return ChirpMatch.Locate(segF, tmplF, false);
         }
 
         // ==================== 采样格式转换 ====================
@@ -1172,13 +1319,19 @@ namespace StereoSplitter
         /// </summary>
         byte[] BuildPayload(int rate, int channels, SampleKind kind, int segments)
         {
+            return BuildPayload(rate, channels, kind, segments, ChirpSeconds, ChirpStartHz, ChirpEndHz);
+        }
+
+        byte[] BuildPayload(int rate, int channels, SampleKind kind, int segments,
+            double chirpSeconds, double startHz, double endHz)
+        {
             if (segments < 1) segments = 1;
             int r = rate;
             int ch = channels;
             int bytesPer = kind == SampleKind.Pcm16 ? 2 : (kind == SampleKind.Pcm24 ? 3 : 4);
             int segLen = (int)Math.Round(SegmentSeconds * r);
             int lead = (int)Math.Round(LeadInSeconds * r);
-            float[] chirp = BuildChirp(r, ChirpSeconds);
+            float[] chirp = BuildChirp(r, chirpSeconds, startHz, endHz);
             long total = (long)segLen * segments;
             var buf = new byte[total * ch * bytesPer];
             for (int s = 0; s < segments; s++)

@@ -119,7 +119,8 @@ namespace StereoSplitter
                 CaseCrossoverPanel250,             // 批250: 低音分频面板开关行 + 单选二级列表
                 CaseCalibActionRow251,             // 批251: 校准窗动作按钮行等距排布
                 CaseBatch254Fixes,                 // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
-                CaseBatch255DiffOnlyClockGroup     // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
+                CaseBatch255DiffOnlyClockGroup,    // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
+                CaseBatch256LowFreqChirpFallback   // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
             };
 
             int aborted = 0;
@@ -5208,6 +5209,84 @@ namespace StereoSplitter
             gAllDiff.SetMemberDiffOnly(1, true);
             Check("全员 diffOnly 组 (四声道/5.1) 均不走组级同步削峰",
                 !gAllDiff.ShouldUseGroupTrim(0) && !gAllDiff.ShouldUseGroupTrim(1));
+        }
+
+        /// <summary>
+        /// 批256 (P1-5): 有源低音炮延迟校准低频扫频回退自检。
+        /// <para>验证：(1) 截止频率解析与量程；(2) 对称带通滤波零群延迟偏置；
+        /// (3) 模拟 100Hz 硬件低通有源低音炮下宽带扫频失败、低频回退成功检出；
+        /// (4) 纯音乐噪声下低频回退不误报。</para>
+        /// </summary>
+        static void CaseBatch256LowFreqChirpFallback()
+        {
+            Begin("批256 (P1-5): 有源低音炮低频扫频回退");
+            const int rate = 48000;
+            const int off = 14400; // 300ms
+
+            // 1) 截止频率解析与可测延迟量程
+            Check("ResolveLowChirpEndHz: null→100, 60→80, 120→120, 250→250",
+                MicLatencyProbe.ResolveLowChirpEndHz(null) == 100.0
+                && MicLatencyProbe.ResolveLowChirpEndHz(new CrossoverSettings(true, 60, true, true, false)) == 80.0
+                && MicLatencyProbe.ResolveLowChirpEndHz(new CrossoverSettings(true, 120, true, true, false)) == 120.0
+                && MicLatencyProbe.ResolveLowChirpEndHz(new CrossoverSettings(true, 250, true, true, false)) == 250.0);
+            double lowMaxMs = MicLatencyProbe.MaxMeasurableMsFor(MicLatencyProbe.LowChirpSeconds);
+            Check("低频 250ms 扫频可测延迟量程 ≥ 600ms (" + lowMaxMs.ToString("0") + "ms)",
+                lowMaxMs >= 600.0);
+
+            // 2) 对称带通预处理零群延迟偏置 (纯延迟通道，无硬件低通)
+            float[] lowTmpl = MicLatencyProbe.BuildChirp(rate, MicLatencyProbe.LowChirpSeconds,
+                MicLatencyProbe.LowChirpStartHz, 100.0);
+            float[] cleanLow = MixChirp(rate, null, lowTmpl, off, 0.35f);
+            FullChirpHit hClean = MicLatencyProbe.LocateChirp(cleanLow, rate,
+                MicLatencyProbe.LowChirpSeconds, MicLatencyProbe.LowChirpStartHz, 100.0, true);
+            Check("低频扫频干净信号: 零偏置定位 (误差 " + (hClean.Offset - off).ToString("0.0") +
+                " 采样, r=" + hClean.Score.ToString("0.00") + ", PSR " + hClean.Psr.ToString("0.0") + ")",
+                hClean.Found && Math.Abs(hClean.Offset - off) <= 3.0
+                && hClean.Score >= MicLatencyProbe.LowMinScore
+                && hClean.Psr >= MicLatencyProbe.LowMinPsr);
+
+            // 3) 模拟内置 100Hz LR4 硬件低通的有源低音炮 + 轻微宽带环境底噪
+            float[] wideTmpl = MicLatencyProbe.BuildChirp(rate, MicLatencyProbe.ChirpSeconds);
+            float[] wideRaw = MixChirp(rate, null, wideTmpl, off, 0.35f);
+            BiquadSection subLp1 = BiquadSection.ButterworthLowPass(rate, 100.0);
+            BiquadSection subLp2 = BiquadSection.ButterworthLowPass(rate, 100.0);
+            float[] amb = MusicLikeNoise(rate, 0.04, 77);
+            var wideSub = new float[rate];
+            for (int i = 0; i < rate; i++)
+                wideSub[i] = (float)subLp2.Process(subLp1.Process(wideRaw[i])) + amb[i];
+            FullChirpHit hWideFail = MicLatencyProbe.LocateChirp(wideSub, rate,
+                MicLatencyProbe.ChirpSeconds, MicLatencyProbe.ChirpStartHz, MicLatencyProbe.ChirpEndHz, false);
+            bool wideTrusted = hWideFail.Found && hWideFail.Score >= MicLatencyProbe.MinScore
+                && hWideFail.Psr >= MicLatencyProbe.MinPsr;
+            Check("100Hz 硬件低通低音炮: 宽带扫频应拒判 (r=" + hWideFail.Score.ToString("0.00") +
+                ", PSR " + hWideFail.Psr.ToString("0.0") + ")", !wideTrusted);
+
+            // 同一个低音炮改用 40~100Hz 低频扫频回退: 应成功检出，且延迟反映低音炮真实物理群延迟
+            BiquadSection subLp3 = BiquadSection.ButterworthLowPass(rate, 100.0);
+            BiquadSection subLp4 = BiquadSection.ButterworthLowPass(rate, 100.0);
+            var lowSub = new float[rate];
+            for (int i = 0; i < rate; i++)
+                lowSub[i] = (float)subLp4.Process(subLp3.Process(cleanLow[i])) + amb[i];
+            FullChirpHit hLowOk = MicLatencyProbe.LocateChirp(lowSub, rate,
+                MicLatencyProbe.LowChirpSeconds, MicLatencyProbe.LowChirpStartHz, 100.0, true);
+            double subDelayMs = (hLowOk.Offset - off) * 1000.0 / rate;
+            Check("100Hz 硬件低通低音炮: 低频回退成功检出 (物理群延迟 " + subDelayMs.ToString("0.0") +
+                "ms, r=" + hLowOk.Score.ToString("0.00") + ", PSR " + hLowOk.Psr.ToString("0.0") + ")",
+                hLowOk.Found && hLowOk.Score >= MicLatencyProbe.LowMinScore
+                && hLowOk.Psr >= MicLatencyProbe.LowMinPsr
+                && subDelayMs >= 0.0 && subDelayMs <= 12.0);
+
+            // 4) 纯音乐噪声下低频回退不误报
+            for (int s = 0; s < 4; s++)
+            {
+                float[] bed = MusicLikeNoise(rate, 0.8, 201 + s);
+                FullChirpHit hNoise = MicLatencyProbe.LocateChirp(bed, rate,
+                    MicLatencyProbe.LowChirpSeconds, MicLatencyProbe.LowChirpStartHz, 100.0, true);
+                bool noiseTrusted = hNoise.Found && hNoise.Score >= MicLatencyProbe.LowMinScore
+                    && hNoise.Psr >= MicLatencyProbe.LowMinPsr;
+                Check("低频回退纯音乐 #" + s + ": 不被采信 (r=" + hNoise.Score.ToString("0.00") +
+                    ", PSR " + hNoise.Psr.ToString("0.0") + ")", !noiseTrusted);
+            }
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

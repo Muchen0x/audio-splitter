@@ -1921,9 +1921,12 @@ namespace StereoSplitter
                     PostRun(gen, delegate
                     {
                         UpdateRow(row);
-                        Append(string.Format("{0}: {1:0.0} ms  (r={2:0.00}, PSR {3:0.0}, 极差 {4:0.0}ms, {5} 段)",
+                        string bandTag = m.LowFreqFallback && !string.IsNullOrEmpty(m.ChirpBandLabel)
+                            ? " [低频回退 " + m.ChirpBandLabel + "]"
+                            : "";
+                        Append(string.Format("{0}: {1:0.0} ms  (r={2:0.00}, PSR {3:0.0}, 极差 {4:0.0}ms, {5} 段){6}",
                             lane.Display, m.LatencyMs, m.Confidence,
-                            m.Psr, m.SpreadMs, m.Takes));
+                            m.Psr, m.SpreadMs, m.Takes, bandTag));
                         Append("各段: " + JoinMs(m.Samples));
                         // 批211: 守卫丢弃了前导预热残留段时必须说清楚 —— 否则"各段"里前几段
                         // 明显偏大, 用户会以为是程序算错了。
@@ -1994,6 +1997,7 @@ namespace StereoSplitter
                 }
                 else
                 {
+                    CrossoverSettings xoForSub = CrossoverNow();
                     for (int i = 0; i < lanes.Count; i++)
                     {
                         if (cancel) return;
@@ -2008,7 +2012,29 @@ namespace StereoSplitter
 
                         try
                         {
-                            LaneMeasurement m = probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate);
+                            LaneMeasurement m;
+                            try
+                            {
+                                m = probe.MeasureLane(lane.DeviceId, Takes, lane.OutChannels, captureRate);
+                            }
+                            catch (ChirpNotDetectedException exWide)
+                            {
+                                // 批256 (P1-5): 仅对 SubLpf 低音路在宽带扫频未检出时自动回退 40~fc 低频扫频，
+                                // 解决内置 80~120Hz 硬件低通的有源低音炮无法通过 400~4000Hz 扫频测得延迟的问题。
+                                if (cancel || lane.FilterRole != ChannelFilterRole.SubLpf) throw;
+                                double lowEndHz = MicLatencyProbe.ResolveLowChirpEndHz(xoForSub);
+                                string bandText = ((int)Math.Round(MicLatencyProbe.LowChirpStartHz)) + "~" +
+                                    ((int)Math.Round(lowEndHz)) + "Hz";
+                                PostRun(gen, delegate
+                                {
+                                    Append(lane.Display + ": 宽带扫频未检出（" + exWide.Message +
+                                        "），低音路自动回退至 " + bandText + " 低频扫频重测…");
+                                    lblState.Text = "低频回退测量… 第 " + (row + 1) + "/" + lanes.Count + " 路：" +
+                                        lane.Display + "（" + bandText + "）";
+                                    if (row < lv.Items.Count) lv.Items[row].SubItems[ColState].Text = "低频重测…";
+                                });
+                                m = probe.MeasureLaneLowFreq(lane.DeviceId, Takes, lowEndHz, lane.OutChannels, captureRate);
+                            }
                             consume(i, m);
                         }
                         catch (Exception ex)

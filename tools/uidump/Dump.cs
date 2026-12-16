@@ -3920,6 +3920,15 @@ namespace StereoSplitter
                 chk244("MainForm.Cards 传入分频角色/静音守卫/WriteLogFileOnly",
                     mc244.Contains("CalibLaneFilter" + "Role") && mc244.Contains("CalibLane" + "Muted")
                     && mc244.Contains("WriteLogFile" + "Only"));
+                // 批256 (P1-5): 有源低音炮延迟校准 40~fc 低频扫频回退接线与纯逻辑校验
+                chk244("P1-5 低频扫频回退源码接线 (MicLatencyProbe + LatencyCalibrationForm)",
+                    pr244.Contains("MeasureLane" + "LowFreq") && pr244.Contains("ChirpNotDetected" + "Exception")
+                    && pr244.Contains("ApplyLowBand" + "Filter")
+                    && cf244.Contains("MeasureLane" + "LowFreq") && cf244.Contains("ChirpNotDetected" + "Exception"));
+                chk244("P1-5 ResolveLowChirpEndHz 边界与量程 ≥ 600ms",
+                    MicLatencyProbe.ResolveLowChirpEndHz(null) == 100.0
+                    && MicLatencyProbe.ResolveLowChirpEndHz(new CrossoverSettings(true, 60, true, true, false)) == 80.0
+                    && MicLatencyProbe.MaxMeasurableMsFor(MicLatencyProbe.LowChirpSeconds) >= 600.0);
                 chk244("CI 已登记 calib21_244 探针", ci244.Contains("calib21_" + "244"));
 
                 Console.Out.WriteLine("CALIB21_244 TOTAL verdict=" + (all244 ? "OK" : "FAIL<<<"));

@@ -51,7 +51,7 @@ namespace StereoSplitter
         const double EnergyFloorRatio = 1e-4;
 
         /// <summary>在整段 <paramref name="seg"/> 里定位 <paramref name="tmpl"/> 的起点。</summary>
-        public static FullChirpHit Locate(float[] seg, float[] tmpl)
+        public static FullChirpHit Locate(float[] seg, float[] tmpl, bool pickDirect = true)
         {
             var miss = new FullChirpHit { Found = false };
             if (seg == null || tmpl == null) return miss;
@@ -121,7 +121,7 @@ namespace StereoSplitter
             }
             if (bestAt < 0 || bestAbs <= 0) return miss;
 
-            int pick = PickDirect(dots, 0, last, bestAt, m);
+            int pick = pickDirect ? PickDirect(dots, 0, last, bestAt, m) : bestAt;
 
             double sub = 0;
             if (pick > 0 && pick < last)
