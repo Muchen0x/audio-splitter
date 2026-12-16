@@ -7,6 +7,51 @@
 
 ### 新增
 
+- **有源低音炮延迟校准 40~fc 低频扫频回退（批256 / P1-5）**：在 `MicLatencyProbe` 中新增
+  `BuildChirp(rate, seconds, startHz, endHz)`、`ResolveLowChirpEndHz` 与 `MeasureLaneLowFreq`
+  （`40~fc Hz`、保底 `80 Hz`、上限 `250 Hz`、时长 `250 ms`、可测上限 `650 ms`），对录音段与模板
+  施加对称带通预处理（`30 Hz` HPF + 4 阶 `1.25×fc` LPF，0 群延迟偏置）并关闭低频窄带旁瓣跳峰
+  （`ChirpMatch.Locate(..., pickDirect: false)`）。当 `SubLpf` 低音路因内部硬件低通导致宽带
+  （`400~4000 Hz`）扫频 `Psr`/`Score` 不达标（抛出 `ChirpNotDetectedException`）时，校准窗自动回退
+  低频扫频重测并在日志标注回退频段，同时置空 `ChirpDb` 避免与宽带主声道混比响度。新增自检
+  `CaseBatch256LowFreqChirpFallback` 与 `calib21_244` P1-5 接线断言
+
+- **2.1 纯 LFE 与四声道/5.1 仅差模共享时钟组（批255 / P1-3）**：为 `ClockGroup` 与 `SinkSpec`
+  增加 `ClockGroupDiffOnly` 成员属性，使 2.1 纯 LFE 设备以及四声道/5.1 各多声道设备可共享同一组
+  （参与共享平均与零和差模微调，消除设备间相对漂移），同时跳过呈现门、联动降 `6 dB` 与组级同步
+  削峰，避免单台设备欠载或堆积连累其它声道。新增自检 `CaseBatch255DiffOnlyClockGroup`
+
+### 变更
+
+- **收尾探针 DPI 归一、内核模板仅自检标注与独立组削峰错位文案（批258 / P2-3、P3-1、P3-2）**：
+  `logheader237` 与 `CALIB-ROW251` 按 `DeviceDpi / 96f` 归一测量量，消除 150%/200% 宿主机跑
+  `Dpi.ApplyFactor(1f)` 混合态时的假 FAIL；在 `Routing.cs` 的 `ChannelLayout.Surround71` 与
+  模板构建区块明确标注仅由自检覆盖（生产 UI 固定 `WorkMode.Custom` 且不含 7.1）；在
+  `DriftCorrectingProvider.cs` 独立组削峰告警文案中补充“该路与其它设备的时间对齐已错位，建议停止后
+  重新开始分流”的后果与处置说明
+
+### 修复
+
+- **真 LFE 源扣除 +3 dB 上混补偿与单路重建重捕相对基线（批257 / P2-1、P2-2）**：`CompiledRouting`
+  新增 `SinkNativeLfe` 标记真 LFE 单抽头直通（增益和 ≥ 0.95），`ChannelCrossover` / `SinkFilterBank`
+  在真 LFE 源下扣除 `DefaultSubGainDb`（`+3 dB`）基准补偿（默认回 `0 dB` 基准并保留手动 `+6/+9 dB`
+  额外推力），`SameConfig` 同步感知 `nativeLfe` 变化；`ClockGroup` 在 `baselineLocked` 状态下
+  单路 `RegisterMember`/`ActivateMember` 重建时进入稳态重捕窗口，重捕期间跳过该成员差模积分，
+  达标后重新锁定其相对水位基线，避免把静态缓冲差误判为差模误差。新增自检
+  `CaseBatch257NativeLfeAndRebase`（自检升至 83 项全过）
+
+- **对称次声波分频、2.1/四声道 6ch 多声道源路由与同设备多卡口径统一（批254 / P1-4、P1-1、P1-2、B2）**：
+  将 `40 Hz` 次声波高通对称应用于 `MainHpf` 与 `SubLpf`（`fc > 45 Hz`），恢复 LR4 分频点相位与群延迟
+  对称；修正 2.1（`specIndex == 2`）与四声道（`specIndex == 3`）遇 6ch 多声道源时的映射——2.1 左右声道
+  按 `-3 dB`（`0.707`）折入中置防止对白丢失，四声道后置（`BL`/`BR`）优先回退侧环绕（`SurL`/`SurR`）
+  再回退前置 `×0.7`；统一 `LatencyCalibrationForm` 与 `MainForm.Cards` 同设备多卡取值口径为末张
+  卡片。新增自检 `CaseBatch254Fixes`
+
+- **修复 `calib` / `trimskew197` 探针门禁与启动/构建脚本加固（批253 / P0-1、P0-2）**：修复
+  `tools/uidump/Dump.cs` 反射调用 `LatencyCalibrationForm.Append` 缺少 `mirrorToHost` 参数导致的
+  `TargetParameterCountException`（退出码 127），并放宽 `trimskew197` 对 `GroupTrim` 签名的源码扫描
+  匹配；加固 `SplitterGUI.cmd` 与 `build.cmd`
+
 - **Per-Monitor V2 DPI 自适应**：程序启动声明 `Per-Monitor DPI Awareness V2`（旧系统逐级回退到
   PMv1 / System-Aware）。运行中修改 Windows 显示缩放、或把窗口拖到不同缩放的显示器时，
   每个顶层窗口收到 `WM_DPICHANGED` 后按新 DPI 增量缩放并重排（标题栏、分隔条、卡片栅格、
