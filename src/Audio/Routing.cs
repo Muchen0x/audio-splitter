@@ -22,6 +22,11 @@ namespace StereoSplitter
 
     enum ChannelKind { FL, FR, C, LFE, SL, SR, BL, BR, Generic }
 
+    /// <summary>
+    /// 声道布局枚举。
+    /// <para>批258 (P3-1): <see cref="Surround71"/> 仅由内核模板自检覆盖，当前生产 UI 规格范围限定为
+    /// 单声道/立体声/2.1/四声道/5.1（Spec ∈ [0,4]），UI 路径不暴露 7.1。</para>
+    /// </summary>
     enum ChannelLayout { Mono, Stereo, Quad, Surround51, Surround71, Custom }
 
     enum IssueSev { Error, Warn, Info }
@@ -216,9 +221,12 @@ namespace StereoSplitter
             return null;
         }
 
-        // ---------------------------------------------------------------- 模板
+        // ---------------------------------------------------------------- 模板 (仅自检覆盖)
         /// <summary>
         /// 按模式生成默认清单与绑定。custom 不动。返回是否发生了改动。
+        /// <para><b>批258 (P3-1) 仅自检覆盖</b>: 生产 UI 路径统一经 <c>LaneRouting.Build</c> 构建模型并固定
+        /// <c>Mode = WorkMode.Custom</c>，本方法及 <c>BuildSplitLr</c>/<c>BuildMirror</c>/<c>BuildMono</c>/
+        /// <c>BuildSurround</c>/<c>AutoBind</c> 仅由无硬件自检用例覆盖，不在生产运行路径执行。</para>
         /// <para>srcCh = 捕获源实际声道数。**模板必须知道它**: 真 5.1 源进来时中置/低音/环绕
         /// 有各自的声道, 若还按 2 声道上混, 后置放的是前置内容、中置没有对白 —— 听感"像有声音"
         /// 所以极难发现。0 或 2 表示按立体声上混 (旧行为, 逐系数不变)。</para>

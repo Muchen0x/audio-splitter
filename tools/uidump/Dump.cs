@@ -4162,7 +4162,8 @@ namespace StereoSplitter
                     var title = Field(mf, "lblLogTitle") as Control;
                     int[] r = { shell.Height, inner.Height, btn.Height, badge.Height,
                         title.Height, (int)Math.Round(title.Font.Size * 100),
-                        (int)Math.Round(inner.Font.Size * 100), (int)Math.Round(btn.Font.Size * 100) };
+                        (int)Math.Round(inner.Font.Size * 100), (int)Math.Round(btn.Font.Size * 100),
+                        title.DeviceDpi };
                     mf.Close(); mf.Dispose();
                     return r;
                 };
@@ -4187,9 +4188,11 @@ namespace StereoSplitter
                 chk237("100% 数字框不溢出壳 (19+2≤26)", s100[1] + 2 <= s100[0]);
                 chk237("125% 数字框不溢出壳", s125cold[1] + 2 <= s125cold[0]);
 
-                // 「日志」标题字号完全没动 (11.88F)、字高不变 (27@100%)
+                // 「日志」标题字号完全没动 (11.88F)、字高不变 (27@96DPI；批258 P2-3 按 DeviceDpi 归一化避免高 DPI 宿主机假 FAIL)
                 chk237("标题字号不变 11.88F", s100[5] == 1188 && s125cold[5] == 1188 && s125switch[5] == 1188);
-                chk237("标题字高 100%=27", s100[4] == 27);
+                float devScale100 = s100[8] > 0 ? s100[8] / 96f : 1f;
+                double titleH96 = s100[4] / devScale100;
+                chk237("标题字高 100%≈27 (96DPI 归一)", Math.Abs(titleH96 - 27.0) <= 2.0);
 
                 // 批238: 数字/按钮字号回到 9F (批237 曾 6F)
                 chk237("数字字号回9F", s100[6] == 900 && s125cold[6] == 900);
@@ -8957,7 +8960,11 @@ namespace StereoSplitter
                                 && (i == 0 || c.Left > row251[i - 1].Right);
                             int tw = TextRenderer.MeasureText(c.Text, c.Font, Size.Empty,
                                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
-                            rowGeom251 &= tw <= c.Width - Dpi.S(8);
+                            // 批258 (P2-3): TextRenderer 按宿主机真实 DeviceDpi 渲染，而控件宽度按 Dpi.Factor 缩放；
+                            // 两者一致时比值为 1，混合态（如 200% 宿主机跑 100% 因子探针）下归一到同一尺度避免假 FAIL。
+                            float devScale251 = c.DeviceDpi > 0 ? c.DeviceDpi / 96f : 1f;
+                            double effTw = tw * (Dpi.Factor / devScale251);
+                            rowGeom251 &= effTw <= c.Width - Dpi.S(8);
                         }
                         rowGeom251 &= g0 >= Dpi.S(8)
                             && Math.Abs(g0 - g1) <= 1 && Math.Abs(g1 - g2) <= 1

@@ -675,7 +675,7 @@ namespace StereoSplitter
             if (WarnAllowed(ref lastTrimWarnTick))
                 Report("[提示] 缓冲堆积到 " + MsOf(total, sr) + "ms (目标 " + MsOf(targetSamples, sr) +
                     "ms)，已丢弃 " + MsOf(dropped, sr) + "ms 最旧数据压回 " + MsOf(keep, sr) +
-                    "ms；偶发属设备短暂卡顿，频繁出现请调高「延迟」档位");
+                    "ms；该路与其它设备的时间对齐已错位，建议停止后重新开始分流（频繁出现请调高「延迟」档位）");
             return dropped;
         }
 
