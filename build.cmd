@@ -9,7 +9,7 @@ if exist "%~dp0.dotnet\dotnet.exe" set "DOTNET=%~dp0.dotnet\dotnet.exe"
 echo using dotnet: %DOTNET%
 
 echo [1/4] restore...
-"%DOTNET%" restore StereoSplitter.csproj --nologo
+"%DOTNET%" restore StereoSplitter.csproj --locked-mode --nologo
 if errorlevel 1 goto :fail
 
 echo [2/4] build Release...

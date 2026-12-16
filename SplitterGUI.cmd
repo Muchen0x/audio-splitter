@@ -19,8 +19,11 @@ for %%F in ("bin\Release\net48\*.exe") do (
     )
 )
 
-echo [launch] building from source...
-dotnet build StereoSplitter.csproj -c Release --nologo -v q
+set "DOTNET=dotnet"
+if exist "%~dp0.dotnet\dotnet.exe" set "DOTNET=%~dp0.dotnet\dotnet.exe"
+
+echo [launch] building from source (%DOTNET%)...
+"%DOTNET%" build StereoSplitter.csproj -c Release --nologo -v q
 if not errorlevel 1 goto :resolve_after_build
 
 rem Build failed. A running instance may be holding the output file open, but that is

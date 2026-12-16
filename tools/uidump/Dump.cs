@@ -5928,7 +5928,7 @@ namespace StereoSplitter
                     && cgSrc.Contains("return CompensateTrim(ids, dropped, cnt);")
                     && cgSrc.Contains("dropped[k] = trimTargets[ids[k]].GroupTrim(d);")
                     && cgSrc.Contains("internal Action<int> BeforeGroupTrimDrop;")
-                    && dcpSrc.Contains("internal int GroupTrim(int frames)")
+                    && dcpSrc.Contains("internal int GroupTrim(int frames")
                     && dcpSrc.Contains("return dropped;");
                 Console.Out.WriteLine("TRIMSKEW197 wire=" + wireT
                     + " verdict=" + (wireT ? "OK" : "FAIL<<<"));
@@ -9081,8 +9081,8 @@ namespace StereoSplitter
                     // 批129: 每条日志之间空一行 —— 反射 Append 两段, 段间与末尾都是两个换行。
                     MethodInfo appendM = typeof(LatencyCalibrationForm).GetMethod("Append",
                         BindingFlags.Instance | BindingFlags.NonPublic);
-                    appendM.Invoke(cf, new object[] { "探针段一" });
-                    appendM.Invoke(cf, new object[] { "探针段二" });
+                    appendM.Invoke(cf, new object[] { "探针段一", false });
+                    appendM.Invoke(cf, new object[] { "探针段二", false });
                     // 批155: RichTextBox.Text 把 \r\n 规范化成 \n —— 断言按换行归一后比较,
                     // 兼容旧 TextBox 的 \r\n\r\n 与新 RichTextBox 的 \n\n (分段间距本身没变)。
                     string sep2 = Environment.NewLine + Environment.NewLine;
