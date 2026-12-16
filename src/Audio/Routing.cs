@@ -159,6 +159,8 @@ namespace StereoSplitter
         public int[] SinkOutCh;
         public float[][,] SinkMatrix;
         public ChannelFilterRole[][] SinkFilterRoles;
+        /// <summary>批257 (P2-1): 每个输出设备的逐物理声道是否为真 LFE 源直通（非立体声 0.35L+0.35R 上混）。</summary>
+        public bool[][] SinkNativeLfe;
 
         public int IndexOf(string sinkKey)
         {
@@ -725,6 +727,7 @@ namespace StereoSplitter
             r.SinkOutCh = new int[n];
             r.SinkMatrix = new float[n][,];
             r.SinkFilterRoles = new ChannelFilterRole[n][];
+            r.SinkNativeLfe = new bool[n][];
 
             CrossoverSettings xo = Crossover ?? CrossoverSettings.Disabled;
             // 仅当分频开启且至少有一台启用设备真正绑定了非静音 LFE 时才激活分频：
@@ -756,6 +759,8 @@ namespace StereoSplitter
                 r.SinkMatrix[s] = m;
                 var roles = new ChannelFilterRole[oc];
                 r.SinkFilterRoles[s] = roles;
+                var nativeLfe = new bool[oc];
+                r.SinkNativeLfe[s] = nativeLfe;
                 float vol = sinks[s].EffectiveVolume;
 
                 var hasLfe = new bool[oc];
@@ -776,6 +781,8 @@ namespace StereoSplitter
                         else if (ch.Kind == ChannelKind.FL || ch.Kind == ChannelKind.FR) hasMain[bind.Phys] = true;
                         else hasOther[bind.Phys] = true;
                     }
+                    float lfeTapGainSum = 0f;
+                    int lfeTapCount = 0;
                     for (int t = 0; t < ch.Taps.Count; t++)
                     {
                         var tap = ch.Taps[t];
@@ -792,7 +799,15 @@ namespace StereoSplitter
                         else continue;
                         if (src >= m.GetLength(1)) continue;
                         m[bind.Phys, src] += g * tap.Gain;
+                        if (ch.Kind == ChannelKind.LFE)
+                        {
+                            lfeTapGainSum += Math.Abs(tap.Gain);
+                            lfeTapCount++;
+                        }
                     }
+                    // 批257 (P2-1): 真 LFE 源单抽头 1.0 直通 vs 立体声 0.35L+0.35R 上混。
+                    if (ch.Kind == ChannelKind.LFE && Math.Abs(g) > 1e-6f && lfeTapCount == 1 && lfeTapGainSum >= 0.95f)
+                        nativeLfe[bind.Phys] = true;
                 }
 
                 if (hasBoundLfe)

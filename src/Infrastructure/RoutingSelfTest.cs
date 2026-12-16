@@ -120,7 +120,8 @@ namespace StereoSplitter
                 CaseCalibActionRow251,             // 批251: 校准窗动作按钮行等距排布
                 CaseBatch254Fixes,                 // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
                 CaseBatch255DiffOnlyClockGroup,    // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
-                CaseBatch256LowFreqChirpFallback   // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
+                CaseBatch256LowFreqChirpFallback,  // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
+                CaseBatch257NativeLfeAndRebase     // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
             };
 
             int aborted = 0;
@@ -5287,6 +5288,106 @@ namespace StereoSplitter
                 Check("低频回退纯音乐 #" + s + ": 不被采信 (r=" + hNoise.Score.ToString("0.00") +
                     ", PSR " + hNoise.Psr.ToString("0.0") + ")", !noiseTrusted);
             }
+        }
+
+        /// <summary>
+        /// 批257 (P2-1 + P2-2):
+        /// (1) P2-1: 6ch 真 LFE 源编译出 SinkNativeLfe=true，默认 +3dB 补偿在真 LFE 上自动扣除回 0dB，
+        ///     +6dB 手动推力保留为 +3dB；2ch 立体声上混源保持 SinkNativeLfe=false 及全额 +3dB。
+        /// (2) P2-2: 共享时钟组锁基线后单路 Deactivate/Activate 重建，重新捕获该路相对水位基线，
+        ///     不把原有静态缓冲差误判为差模误差拉偏时间轴。
+        /// </summary>
+        static void CaseBatch257NativeLfeAndRebase()
+        {
+            Begin("批257 (P2-1 + P2-2): 真 LFE 去重补偿 + 单路重建重捕基线");
+
+            // 1) P2-1: 编译路由标注 SinkNativeLfe
+            var lanes21 = new List<OutputLane>
+            {
+                Lane("FL", "devMain", 0, 100),
+                Lane("FR", "devMain", 0, 100),
+                Lane("LFE", "devSub", 0, 100)
+            };
+            bool conflict;
+            var m2ch = LaneRouting.Build(lanes21, 2, 2, null, null, out conflict);
+            m2ch.Crossover = CrossoverSettings.Default;
+            var c2ch = m2ch.Compile(m2ch.SinkSpecs, 2);
+            Check("P2-1 2ch 立体声上混: LFE SinkNativeLfe=false",
+                !c2ch.SinkNativeLfe[0][0] && !c2ch.SinkNativeLfe[1][0]);
+
+            var m6ch = LaneRouting.Build(lanes21, 2, 6, null, null, out conflict);
+            m6ch.Crossover = CrossoverSettings.Default;
+            var c6ch = m6ch.Compile(m6ch.SinkSpecs, 6);
+            Check("P2-1 6ch 真 LFE 源: LFE SinkNativeLfe=true 且主箱为 false",
+                !c6ch.SinkNativeLfe[0][0] && c6ch.SinkNativeLfe[1][0]);
+
+            // 2) P2-1: ChannelCrossover 通带 (60Hz) 增益对比
+            const int sr = 48000;
+            Func<ChannelCrossover, double> measure60Hz = delegate (ChannelCrossover flt)
+            {
+                double sq = 0;
+                int total = sr / 2;
+                int skip = sr / 4;
+                for (int i = 0; i < total; i++)
+                {
+                    float x = (float)Math.Sin(2.0 * Math.PI * 60.0 * i / sr);
+                    float y = flt.Process(x);
+                    if (i >= skip) sq += (double)y * y;
+                }
+                return Math.Sqrt(sq / (total - skip));
+            };
+            var xo3 = new CrossoverSettings(true, 100, true, false, false, 3);
+            var xo6 = new CrossoverSettings(true, 100, true, false, false, 6);
+            double rmsUpmix3 = measure60Hz(new ChannelCrossover(ChannelFilterRole.SubLpf, sr, xo3, false));
+            double rmsNative3 = measure60Hz(new ChannelCrossover(ChannelFilterRole.SubLpf, sr, xo3, true));
+            double rmsNative6 = measure60Hz(new ChannelCrossover(ChannelFilterRole.SubLpf, sr, xo6, true));
+            double diff3Db = 20.0 * Math.Log10(rmsUpmix3 / rmsNative3);
+            double boost6Db = 20.0 * Math.Log10(rmsNative6 / rmsNative3);
+            Check("P2-1 默认 +3dB 下真 LFE 比上混低 3.0dB (实测 " + diff3Db.ToString("0.00") + "dB)",
+                Math.Abs(diff3Db - 3.0) < 0.15);
+            Check("P2-1 手动 +6dB 在真 LFE 上仍保留 +3.0dB 额外推力 (实测 " + boost6Db.ToString("0.00") + "dB)",
+                Math.Abs(boost6Db - 3.0) < 0.15);
+
+            // SinkFilterBank.SameConfig 感知 nativeLfe 变化
+            var roles = new[] { ChannelFilterRole.SubLpf };
+            var bank = new SinkFilterBank(sr, roles, xo3, new[] { false });
+            Check("P2-1 SinkFilterBank.SameConfig 感知 nativeLfe 切换",
+                bank.SameConfig(sr, roles, xo3, new[] { false })
+                && !bank.SameConfig(sr, roles, xo3, new[] { true }));
+
+            // 3) P2-2: 共享时钟组单路重建后重捕相对基线
+            int target = sr * 80 / 1000; // 3840 帧
+            var g = new ClockGroup(target, sr, null) { MemberCount = 2 };
+            // 初始稳态: 成员 0 在 0.90*target (-0.10)，成员 1 在 1.10*target (+0.10)
+            for (int k = 0; k < 120; k++)
+            {
+                g.Update(0, target * 0.90);
+                g.Update(1, target * 1.10);
+            }
+            double initOff1 = g.GetMemberBaseOffset(1);
+            Check("P2-2 初始锁定基线: 成员 1 偏移 ≈ +0.10 (实测 " + initOff1.ToString("0.000") + ")",
+                Math.Abs(initOff1 - 0.10) < 0.02);
+
+            // 模拟成员 1 单路重建: Deactivate -> Activate
+            g.DeactivateMember(1);
+            g.ActivateMember(1);
+            Check("P2-2 ActivateMember 后进入基线重捕窗口", g.IsMemberRebasing(1));
+
+            // 重捕期间: 成员 1 以新静态缓冲偏移 (+0.16 vs 成员 0 的 -0.04, 差值 +0.10) 运行，期间不产生差模拉扯
+            g.Update(0, target * 0.96);
+            g.Update(1, target * 1.16);
+            Check("P2-2 重捕窗口内不提前施压差模微调",
+                Math.Abs(g.RatioFor(0) - g.RatioFor(1)) < 1e-6f);
+
+            // 完成 100 次稳态更新后，成员 1 重捕完成且锁定新相对基线 (+0.10)
+            for (int k = 0; k < 110; k++)
+            {
+                g.Update(0, target * 0.96);
+                g.Update(1, target * 1.16);
+            }
+            double rebasedOff1 = g.GetMemberBaseOffset(1);
+            Check("P2-2 重捕完成并锁定新相对基线 ≈ +0.10 (实测 " + rebasedOff1.ToString("0.000") + ")",
+                !g.IsMemberRebasing(1) && Math.Abs(rebasedOff1 - 0.10) < 0.02);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

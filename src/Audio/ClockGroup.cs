@@ -107,6 +107,9 @@ namespace StereoSplitter
         readonly double[] memberTrim = new double[MaxMembers];
         readonly float[] ratioOutFor = new float[MaxMembers];
         bool baselineLocked;
+        // 批257 (P2-2): 单路重建后为该成员单独重捕相对基线，防止原异构驱动缓冲差被当成差模误差拉偏时间轴。
+        readonly bool[] needsRebase = new bool[MaxMembers];
+        readonly int[] rebaseUpdates = new int[MaxMembers];
 
         int clampStreak;
         double clampStartAvgTotal;
@@ -247,6 +250,7 @@ namespace StereoSplitter
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
                 baseOffset[memberId] = 0;
+                if (baselineLocked) { needsRebase[memberId] = true; rebaseUpdates[memberId] = 0; }
                 ratioOutFor[memberId] = ratioOut;
             }
         }
@@ -269,6 +273,8 @@ namespace StereoSplitter
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
                 baseOffset[memberId] = 0;
+                needsRebase[memberId] = false;
+                rebaseUpdates[memberId] = 0;
                 ratioOutFor[memberId] = ratioOut;
             }
         }
@@ -286,8 +292,23 @@ namespace StereoSplitter
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
                 baseOffset[memberId] = 0;
+                if (baselineLocked) { needsRebase[memberId] = true; rebaseUpdates[memberId] = 0; }
                 ratioOutFor[memberId] = ratioOut;
             }
+        }
+
+        /// <summary>批257 (P2-2): 查询指定成员是否处于单路重建后的基线重捕窗口。</summary>
+        internal bool IsMemberRebasing(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return false;
+            lock (sync) return needsRebase[memberId];
+        }
+
+        /// <summary>批257 (P2-2): 读取指定成员当前锁定的相对水位基线偏移（供自检验证）。</summary>
+        internal double GetMemberBaseOffset(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return 0;
+            lock (sync) return baseOffset[memberId];
         }
 
         /// <summary>由某个成员调用: 提交自己的平滑水位(帧), 重算共享 ratio。</summary>
@@ -348,10 +369,28 @@ namespace StereoSplitter
 
                     if (baselineLocked && !anyHold)
                     {
+                        // 批257 (P2-2): 单路重建后等待该成员稳态达到 BaselineLockUpdatesBase 次再重捕其相对基线
+                        if (needsRebase[memberId])
+                        {
+                            rebaseUpdates[memberId]++;
+                            if (rebaseUpdates[memberId] >= BaselineLockUpdatesBase && Math.Abs(avgErr) < 0.25)
+                            {
+                                double off = err[memberId] - avgErr;
+                                if (off < -0.5) off = -0.5;
+                                else if (off > 0.5) off = 0.5;
+                                baseOffset[memberId] = off;
+                                memberInt[memberId] = 0;
+                                memberTrim[memberId] = 0;
+                                needsRebase[memberId] = false;
+                                rebaseUpdates[memberId] = 0;
+                            }
+                        }
+
                         double sumTrim = 0;
+                        int trimmedCount = 0;
                         for (int i = 0; i < m; i++)
                         {
-                            if (Volatile.Read(ref active[i]) == 0) continue;
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
                             double diffErr = (err[i] - avgErr) - baseOffset[i];
                             double nextInt = memberInt[i] + (KiDiff / n) * diffErr;
                             if (nextInt < -MaxDiffTrim) nextInt = -MaxDiffTrim;
@@ -362,12 +401,18 @@ namespace StereoSplitter
                             else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
                             memberTrim[i] = tr;
                             sumTrim += tr;
+                            trimmedCount++;
                         }
-                        double meanTrim = sumTrim / n;
+                        double meanTrim = trimmedCount > 0 ? sumTrim / trimmedCount : 0;
                         for (int i = 0; i < m; i++)
                         {
-                            if (Volatile.Read(ref active[i]) == 0) { ratioOutFor[i] = ratioOut; continue; }
-                            double tr = memberTrim[i] - meanTrim;
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i])
+                            {
+                                memberTrim[i] = 0;
+                                ratioOutFor[i] = ratioOut;
+                                continue;
+                            }
+                            double tr = trimmedCount >= 2 ? (memberTrim[i] - meanTrim) : 0;
                             if (tr < -MaxDiffTrim) tr = -MaxDiffTrim;
                             else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
                             memberTrim[i] = tr;

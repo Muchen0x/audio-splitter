@@ -826,13 +826,13 @@ namespace StereoSplitter
         /// <para>若采样率、各声道角色与分频参数均未变化，则保留现有滤波器实例及其状态（零瞬态、零爆音）；
         /// 确实发生变化且已有活动滤波状态时置 <c>seamPending=true</c>，由 3ms 余弦交叉掩盖切换瞬间。</para>
         /// </summary>
-        public void SetFilterConfig(ChannelFilterRole[] roles, CrossoverSettings settings)
+        public void SetFilterConfig(ChannelFilterRole[] roles, CrossoverSettings settings, bool[] nativeLfe = null)
         {
             lock (feedSync)
             {
-                if (filterBank != null && filterBank.SameConfig(captureFormat.SampleRate, roles, settings))
+                if (filterBank != null && filterBank.SameConfig(captureFormat.SampleRate, roles, settings, nativeLfe))
                     return;
-                var next = new SinkFilterBank(captureFormat.SampleRate, roles, settings);
+                var next = new SinkFilterBank(captureFormat.SampleRate, roles, settings, nativeLfe);
                 if (filterBank != null && (filterBank.HasActiveFilter || next.HasActiveFilter))
                     seamPending = true;
                 filterBank = next;

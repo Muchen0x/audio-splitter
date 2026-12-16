@@ -396,7 +396,7 @@ namespace StereoSplitter
                 HandOffDevice(devs[i]);
                 sinks.Add(sink);
                 sink.Matrix = compiled.SinkMatrix[i];
-                sink.SetFilterConfig(compiled.SinkFilterRoles[i], model.Crossover);
+                sink.SetFilterConfig(compiled.SinkFilterRoles[i], model.Crossover, compiled.SinkNativeLfe[i]);
                 sink.SetGain(gain);
                 sink.SetMaster(master);
                 // 单路重建时管线会被整体换掉, 所以订阅挂在 SinkRuntime 上 (只订一次), 而不是挂在 WasapiOut 实例上
@@ -776,6 +776,7 @@ namespace StereoSplitter
             // 原实现逐路检查逐路替换, 前几路生效后发现不匹配仍可能返回 true, 留下半成品。
             var newMatrices = new float[sinks.Count][,];
             var newRoles = new ChannelFilterRole[sinks.Count][];
+            var newNativeLfe = new bool[sinks.Count][];
             for (int i = 0; i < sinks.Count; i++)
             {
                 int idx = compiled.IndexOf(specs[i].Key);
@@ -783,13 +784,14 @@ namespace StereoSplitter
                 if (compiled.SinkOutCh[idx] != sinks[i].OutCh) return false;
                 newMatrices[i] = compiled.SinkMatrix[idx];
                 newRoles[i] = compiled.SinkFilterRoles[idx];
+                newNativeLfe[i] = compiled.SinkNativeLfe[idx];
             }
             // 全部通过 → 一次性提交 (sinks[i].Matrix 是引用替换, 逐路之间也不撕裂;
             // 分频配置未变时 SinkRuntime 保留滤波器状态, 变化时做 3ms 余弦淡化无爆音热切)
             for (int i = 0; i < sinks.Count; i++)
             {
                 sinks[i].Matrix = newMatrices[i];
-                sinks[i].SetFilterConfig(newRoles[i], model.Crossover);
+                sinks[i].SetFilterConfig(newRoles[i], model.Crossover, newNativeLfe[i]);
             }
             return true;
         }

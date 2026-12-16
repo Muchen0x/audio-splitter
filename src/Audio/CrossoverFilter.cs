@@ -210,15 +210,18 @@ namespace StereoSplitter
     sealed class ChannelCrossover
     {
         public readonly ChannelFilterRole Role;
+        /// <summary>批257 (P2-1): 是否为真 LFE 源直通（非立体声上混），用于扣除默认 +3dB 上混补偿。</summary>
+        public readonly bool NativeLfe;
         BiquadSection stage1;
         BiquadSection stage2;
         readonly bool useSubsonic;
         BiquadSection subsonic;
         readonly double subScale;
 
-        public ChannelCrossover(ChannelFilterRole role, int sampleRate, CrossoverSettings settings)
+        public ChannelCrossover(ChannelFilterRole role, int sampleRate, CrossoverSettings settings, bool nativeLfe = false)
         {
             Role = role;
+            NativeLfe = nativeLfe;
             CrossoverSettings cfg = settings ?? CrossoverSettings.Disabled;
             int sr = sampleRate > 1000 ? sampleRate : 48000;
             double fc = cfg.CutoffHz;
@@ -234,7 +237,12 @@ namespace StereoSplitter
             {
                 stage1 = BiquadSection.ButterworthLowPass(sr, fc);
                 stage2 = BiquadSection.ButterworthLowPass(sr, fc);
-                double gainLin = cfg.SubGainDb > 0 ? Math.Pow(10.0, cfg.SubGainDb / 20.0) : 1.0;
+                // 批257 (P2-1): DefaultSubGainDb (+3dB) 是为抵消立体声 0.35L+0.35R 上混衰减；
+                // 真 LFE 源本身已是 1.0 直通，扣除基准 +3dB 补偿，同时保留用户手动 +6/+9dB 的额外增益。
+                int effectiveDb = nativeLfe
+                    ? Math.Max(0, cfg.SubGainDb - CrossoverSettings.DefaultSubGainDb)
+                    : cfg.SubGainDb;
+                double gainLin = effectiveDb > 0 ? Math.Pow(10.0, effectiveDb / 20.0) : 1.0;
                 subScale = (cfg.InvertSubPolarity ? -1.0 : 1.0) * gainLin;
             }
 
@@ -275,29 +283,33 @@ namespace StereoSplitter
         public readonly int SampleRate;
         public readonly CrossoverSettings Settings;
         public readonly ChannelFilterRole[] Roles;
+        public readonly bool[] NativeLfe;
         public readonly bool HasActiveFilter;
         readonly ChannelCrossover[] filters;
 
-        public SinkFilterBank(int sampleRate, ChannelFilterRole[] roles, CrossoverSettings settings)
+        public SinkFilterBank(int sampleRate, ChannelFilterRole[] roles, CrossoverSettings settings, bool[] nativeLfe = null)
         {
             SampleRate = sampleRate > 1000 ? sampleRate : 48000;
             Settings = settings ?? CrossoverSettings.Disabled;
             int n = roles == null ? 0 : roles.Length;
             Roles = new ChannelFilterRole[n];
+            NativeLfe = new bool[n];
             filters = new ChannelCrossover[n];
             bool any = false;
             for (int i = 0; i < n; i++)
             {
                 ChannelFilterRole r = Settings.Enabled ? roles[i] : ChannelFilterRole.Bypass;
+                bool isNative = nativeLfe != null && i < nativeLfe.Length && nativeLfe[i];
                 Roles[i] = r;
-                filters[i] = new ChannelCrossover(r, SampleRate, Settings);
+                NativeLfe[i] = isNative;
+                filters[i] = new ChannelCrossover(r, SampleRate, Settings, isNative);
                 if (r != ChannelFilterRole.Bypass) any = true;
             }
             HasActiveFilter = any;
         }
 
         /// <summary>参数与声道角色完全一致时返回 true —— 热更新非分频改动（如调音量）时保留滤波器状态，零爆音。</summary>
-        public bool SameConfig(int sampleRate, ChannelFilterRole[] roles, CrossoverSettings settings)
+        public bool SameConfig(int sampleRate, ChannelFilterRole[] roles, CrossoverSettings settings, bool[] nativeLfe = null)
         {
             int sr = sampleRate > 1000 ? sampleRate : 48000;
             if (SampleRate != sr) return false;
@@ -309,6 +321,8 @@ namespace StereoSplitter
             {
                 ChannelFilterRole want = cfg.Enabled ? roles[i] : ChannelFilterRole.Bypass;
                 if (Roles[i] != want) return false;
+                bool wantNative = nativeLfe != null && i < nativeLfe.Length && nativeLfe[i];
+                if (NativeLfe[i] != wantNative) return false;
             }
             return true;
         }
