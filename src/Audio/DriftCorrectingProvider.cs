@@ -647,7 +647,7 @@ namespace StereoSplitter
             // 相对跳变 (共享 ratio 只能保证此后同速, 补不回已经丢掉的那段时间)。
             // 改由组统一决定丢弃量, 所有活跃成员一起丢同样帧数; 独立组(或组内只剩
             // 自己)仍走下面的单路削峰, 行为完全不变。
-            if (group != null && group.SharedGroupActive)
+            if (group != null && group.SharedGroupActive && group.ShouldUseGroupTrim(memberId))
             {
                 int unified = group.TrimGroup(dropFrames, keep);
                 if (unified <= 0) return 0;

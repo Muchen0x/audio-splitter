@@ -118,7 +118,8 @@ namespace StereoSplitter
                 CaseVolumeSliderRelativeDrag,      // 批249: 音量/增益条非滑块处按住拖动按位移相对移动
                 CaseCrossoverPanel250,             // 批250: 低音分频面板开关行 + 单选二级列表
                 CaseCalibActionRow251,             // 批251: 校准窗动作按钮行等距排布
-                CaseBatch254Fixes                  // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
+                CaseBatch254Fixes,                 // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
+                CaseBatch255DiffOnlyClockGroup     // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
             };
 
             int aborted = 0;
@@ -240,7 +241,10 @@ namespace StereoSplitter
 
             Check("3 路", m.SinkSpecs.Count == 3);
             Check("每路 2ch", m.SinkSpecs[0].OutChannels == 2 && m.SinkSpecs[2].OutChannels == 2);
-            Check("多声道规格独立时钟组", m.SinkSpecs[1].ClockGroupId == "" && m.SinkSpecs[2].ClockGroupId == "");
+            Check("多声道规格仅差模共享时钟组 (批255 P1-3)",
+                m.SinkSpecs[0].ClockGroupId == "g0" && m.SinkSpecs[0].ClockGroupDiffOnly
+                && m.SinkSpecs[1].ClockGroupId == "g0" && m.SinkSpecs[1].ClockGroupDiffOnly
+                && m.SinkSpecs[2].ClockGroupId == "g0" && m.SinkSpecs[2].ClockGroupDiffOnly);
 
             var c = m.Compile(m.SinkSpecs, 6);
             Check("devA p0←s0 / p1←s1",
@@ -4337,18 +4341,23 @@ namespace StereoSplitter
                 Lane("FR", "dB", 0, 100),
                 Lane("LFE", "dC", 0, 100)
             }, 2, 2, null, null, out dc);
-            Check("2.1 三设备: FL/FR 共享 g0",
-                m21.SinkSpecs[0].ClockGroupId == "g0" && m21.SinkSpecs[1].ClockGroupId == "g0");
-            Check("2.1 三设备: 纯 LFE 独立成组", m21.SinkSpecs[2].ClockGroupId == "");
+            Check("2.1 三设备: FL/FR 强耦合共享 g0",
+                m21.SinkSpecs[0].ClockGroupId == "g0" && !m21.SinkSpecs[0].ClockGroupDiffOnly
+                && m21.SinkSpecs[1].ClockGroupId == "g0" && !m21.SinkSpecs[1].ClockGroupDiffOnly);
+            Check("2.1 三设备: 纯 LFE 仅差模加入 g0 (批255 P1-3)",
+                m21.SinkSpecs[2].ClockGroupId == "g0" && m21.SinkSpecs[2].ClockGroupDiffOnly);
 
-            // 2.1 两台设备 (FL+FR=dA, LFE=dB): dA 独享 g0 (1 成员等价独立), dB 独立 ""
+            // 2.1 两设备 (FL+FR=dA, LFE=dB): 同组 g0，dA 强耦合、dB 仅差模
             var m21Two = LaneRouting.Build(new[]
             {
                 Lane("FL", "dA", 0, 100),
                 Lane("FR", "dA", 0, 100),
                 Lane("LFE", "dB", 0, 100)
             }, 2, 2, null, null, out dc);
-            Check("2.1 两设备: LFE 独立成组", m21Two.SinkSpecs.Count == 2 && m21Two.SinkSpecs[1].ClockGroupId == "");
+            Check("2.1 两设备: LFE 仅差模加入 g0 (批255 P1-3)",
+                m21Two.SinkSpecs.Count == 2
+                && m21Two.SinkSpecs[0].ClockGroupId == "g0" && !m21Two.SinkSpecs[0].ClockGroupDiffOnly
+                && m21Two.SinkSpecs[1].ClockGroupId == "g0" && m21Two.SinkSpecs[1].ClockGroupDiffOnly);
 
             // 2) 起播一次性帧级齐步纯计算 (48kHz, 目标 4800 帧=100ms, 安全下限 2400 帧=50ms, 触发阈值 48 帧=1ms)
             int[] d1 = ClockGroup.ComputeStartupAlignDrops(new[] { 4800, 5232, 4820 }, 2400, 48);
@@ -5106,6 +5115,99 @@ namespace StereoSplitter
             Check("B2 同设备多卡口径统一: CollectCalibLanes/EnterCalibVolumeContext/WriteUIValuesToDevice 均取末张卡片",
                 cardsSrc.Contains("int EffectiveCardIndexForDevice(string deviceId)")
                 && mainSrc.Contains("lastIdxByDev[m.DeviceId] != i"));
+        }
+
+        /// <summary>
+        /// 批255 (P1-3): 2.1 纯 LFE 与四声道/5.1 多设备走“仅差模”共享时钟组 ——
+        /// 享受零和差模 PI 微调消除设备间相对漂移，同时跳过呈现门、联动降 6dB 与组级同步削峰。
+        /// </summary>
+        static void CaseBatch255DiffOnlyClockGroup()
+        {
+            Begin("批255 P1-3 仅差模共享时钟组: 多声道差模漂移校正 + 隔离呈现门/联动降6dB/组级削峰");
+
+            const int sr = 48000;
+            int target = sr * 100 / 1000; // 4800 帧 (100ms)
+
+            // 1) 路由标记: 四声道与 5.1 全员 ClockGroupDiffOnly=true 且同组 g0
+            bool conflict;
+            var mQuad = LaneRouting.Build(new[]
+            {
+                Lane("FL", "devA", 0, 100), Lane("FR", "devA", 0, 100),
+                Lane("BL", "devB", 0, 100), Lane("BR", "devB", 0, 100)
+            }, 3, 2, null, null, out conflict);
+            Check("四声道两设备均进 g0 且 ClockGroupDiffOnly=true",
+                mQuad.SinkSpecs.Count == 2
+                && mQuad.SinkSpecs[0].ClockGroupId == "g0" && mQuad.SinkSpecs[0].ClockGroupDiffOnly
+                && mQuad.SinkSpecs[1].ClockGroupId == "g0" && mQuad.SinkSpecs[1].ClockGroupDiffOnly);
+
+            // 2) 差模微调生效: 0=主箱(强耦合), 1=主箱(强耦合), 2=低音(仅差模)
+            var g = new ClockGroup(target, sr, null) { MemberCount = 3 };
+            g.SetMemberDiffOnly(0, false);
+            g.SetMemberDiffOnly(1, false);
+            g.SetMemberDiffOnly(2, true);
+            // 先锁定基线 (三路均在目标水位)
+            for (int k = 0; k < 400; k++)
+            {
+                g.Update(0, target);
+                g.Update(1, target);
+                g.Update(2, target);
+            }
+            // 模拟低音箱相对慢 480 帧 (10ms) 堆积 -> 差模微调应抬高低音箱 ratio 且压低主箱 ratio
+            for (int k = 0; k < 200; k++)
+            {
+                g.Update(0, target);
+                g.Update(1, target);
+                g.Update(2, target + 480);
+            }
+            double rMain = g.RatioFor(0);
+            double rSub = g.RatioFor(2);
+            Check("仅差模成员参与零和差模微调 (低音堆积时 ratio 高于主箱)",
+                rSub > rMain + 1e-5);
+
+            // 3) 呈现门与联动降 6dB 严格隔离
+            g.NotifyHolding(2, true); // 仅差模成员欠载
+            Check("仅差模成员 holding 不触发强耦合成员 OtherHolding (不降 6dB)",
+                !g.OtherHolding(0) && !g.OtherHolding(1));
+            g.NotifyHolding(0, true); // 强耦合成员 0 欠载
+            Check("强耦合成员 holding 联动另一强耦合成员，但不影响仅差模成员",
+                g.OtherHolding(1) && !g.OtherHolding(2));
+            Check("仅差模成员 CanReleaseHold 只看自身水位，不被强耦合成员阻塞",
+                g.CanReleaseHold(2, true) && !g.CanReleaseHold(2, false));
+            // 强耦合成员 1 欠载且 0 未就绪 -> 1 被 0 阻塞；但 2 (diffOnly) 欠载不阻塞 0/1
+            g.NotifyHolding(0, false);
+            g.NotifyHolding(1, true);
+            Check("仅差模成员 2 欠载不阻塞强耦合成员 1 放行呈现门",
+                g.CanReleaseHold(1, true));
+            g.NotifyHolding(1, false);
+            g.NotifyHolding(2, false);
+
+            // 4) 组级同步削峰隔离: 0/1 走组级削峰且跳过 2; 2 自身不走组级削峰
+            var wf = WaveFormat.CreateIeeeFloatWaveFormat(sr, 2);
+            var ring0 = new PcmRingBuffer(wf, 1000);
+            var ring1 = new PcmRingBuffer(wf, 1000);
+            var ring2 = new PcmRingBuffer(wf, 1000);
+            byte[] fill = new byte[sr * 250 / 1000 * 8]; // 250ms (12000 帧)
+            ring0.AddSamples(fill, 0, fill.Length);
+            ring1.AddSamples(fill, 0, fill.Length);
+            ring2.AddSamples(fill, 0, fill.Length);
+            var p0 = new DriftCorrectingProvider(ring0, target, 2, 1, 0, null, "M0", 0, g);
+            var p1 = new DriftCorrectingProvider(ring1, target, 2, 1, 0, null, "M1", 1, g);
+            var p2 = new DriftCorrectingProvider(ring2, target, 2, 1, 0, null, "S2", 2, g);
+            Check("ShouldUseGroupTrim: 强耦合 0/1 为 true，仅差模 2 为 false",
+                g.ShouldUseGroupTrim(0) && g.ShouldUseGroupTrim(1) && !g.ShouldUseGroupTrim(2));
+            int before2 = p2.BufferedFrames;
+            int trimmed = g.TrimGroup(2400, 6240);
+            Check("TrimGroup 同步削 0/1 且完全不碰仅差模成员 2",
+                trimmed == 2400
+                && p0.BufferedFrames < before2 && p1.BufferedFrames < before2
+                && p2.BufferedFrames == before2);
+
+            // 5) 全员 diffOnly (四声道/5.1): ShouldUseGroupTrim 恒为 false
+            var gAllDiff = new ClockGroup(target, sr, null) { MemberCount = 2 };
+            gAllDiff.SetMemberDiffOnly(0, true);
+            gAllDiff.SetMemberDiffOnly(1, true);
+            Check("全员 diffOnly 组 (四声道/5.1) 均不走组级同步削峰",
+                !gAllDiff.ShouldUseGroupTrim(0) && !gAllDiff.ShouldUseGroupTrim(1));
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

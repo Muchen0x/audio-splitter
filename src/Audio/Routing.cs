@@ -115,6 +115,9 @@ namespace StereoSplitter
         /// 不动 Windows 端点音量 —— 端点音量是共享的, 多路同设备时彼此会打架。</summary>
         public float Volume = 1f;
         public string ClockGroupId = "";   // 空 = 独立组
+        /// <summary>批255 (P1-3): 仅参与时钟组的零和差模微调，跳过呈现门、联动降 6dB 与组级同步削峰。
+        /// 用于 2.1 纯 LFE 设备及四声道/5.1 各多声道设备：消除设备间相对漂移，同时避免单台欠载/堆积连累其它声道。</summary>
+        public bool ClockGroupDiffOnly = false;
         /// <summary>0 = 不建链路。停用只影响启动, 配置 (含绑定) 原样保留。</summary>
         public bool Enabled = true;
         /// <summary>友好名缓存: 设备 ID 变了 (重装/换口) 时按名字二级匹配。</summary>
@@ -133,6 +136,7 @@ namespace StereoSplitter
             s.DelayTenthMs = DelayTenthMs;
             s.Volume = Volume;
             s.ClockGroupId = ClockGroupId;
+            s.ClockGroupDiffOnly = ClockGroupDiffOnly;
             s.Enabled = Enabled;
             s.CachedName = CachedName;
             return s;

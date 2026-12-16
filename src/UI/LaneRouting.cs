@@ -273,11 +273,13 @@ namespace StereoSplitter
 
             if (lanes == null || lanes.Count == 0) return model;
 
-            // 时钟组 (批242 精细化):
-            //  - 立体声/单声道 (specIndex <= 1): 所有设备共享时钟组 (g0/g1...)
-            //  - 2.1 规格 (specIndex == 2): 承载 FL/FR 主声道的设备共享 g0 (保住 L/R 呈现门、同步削峰与声像稳定);
-            //    纯 LFE 低音设备独立成组 (空 ID), 防止蓝牙低音箱偶发欠载连累 L/R 压低 6dB 或阻塞呈现门。
-            //  - 四声道/5.1 (specIndex >= 3): 每台设备独立组。
+            // 时钟组 (批242 精细化 + 批255 P1-3 仅差模成员):
+            //  - 立体声/单声道 (specIndex <= 1): 所有设备共享时钟组 (g0/g1...), 强耦合 (ClockGroupDiffOnly=false)
+            //  - 2.1 规格 (specIndex == 2): 所有设备共享 g0/g1..., 承载 FL/FR 主声道的设备强耦合
+            //    (保住 L/R 呈现门、同步削峰与声像稳定); 纯 LFE 设备标记 ClockGroupDiffOnly=true
+            //    (享受零和差模微调消除低音箱相对主箱的长期漂移, 同时不连累 L/R 压低 6dB 或阻塞呈现门)。
+            //  - 四声道/5.1 (specIndex >= 3): 所有设备共享 g0/g1..., 均标记 ClockGroupDiffOnly=true
+            //    (多台设备间享受零和差模微调消除相对漂移, 且彼此跳过呈现门/降 6dB/组级削峰互不连累)。
             bool shareAll = specIndex <= 1;
             bool shareMain21 = specIndex == 2;
             HashSet<string> mainDevs21 = null;
@@ -291,7 +293,6 @@ namespace StereoSplitter
                     if (d.Length > 0 && (k == "FL" || k == "FR")) mainDevs21.Add(d);
                 }
             }
-            int mainGroupIdx = 0;
 
             var sinkOfDevice = new Dictionary<string, SinkSpec>(StringComparer.Ordinal);
             var usedPhys = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
@@ -332,10 +333,11 @@ namespace StereoSplitter
                     // 默认 0dB 时恒为 1f（与旧行为逐位一致）；仅负向衰减、绝不数字提升。
                     double trimDb = Infrastructure.LaneSettingsCodec.ClampFineTrimDb(lane.FineTrimDb);
                     sink.Volume = trimDb < -0.001 ? (float)Math.Pow(10.0, trimDb / 20.0) : 1f;
-                    if (shareAll) sink.ClockGroupId = ClockGroupIdFor(sinkOfDevice.Count);
+                    sink.ClockGroupId = ClockGroupIdFor(sinkOfDevice.Count);
+                    if (shareAll) sink.ClockGroupDiffOnly = false;
                     else if (shareMain21 && mainDevs21 != null && mainDevs21.Contains(dev))
-                        sink.ClockGroupId = ClockGroupIdFor(mainGroupIdx++);
-                    else sink.ClockGroupId = "";
+                        sink.ClockGroupDiffOnly = false;
+                    else sink.ClockGroupDiffOnly = true;
                     sink.CachedName = deviceNameOf == null ? "" : (deviceNameOf(dev) ?? "");
                     sinkOfDevice[dev] = sink;
                     usedPhys[dev] = new HashSet<int>();

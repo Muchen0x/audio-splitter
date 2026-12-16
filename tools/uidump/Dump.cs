@@ -3984,7 +3984,7 @@ namespace StereoSplitter
                     Console.Out.WriteLine("SYNCALIGN242 " + name + " verdict=" + (ok ? "OK" : "FAIL<<<"));
                 };
 
-                // 1) 2.1 三设备时钟分组: FL/FR 共享 g0, LFE 独立 ""
+                // 1) 2.1 三设备时钟分组: FL/FR 强耦合共享 g0, 纯 LFE 仅差模加入 g0 (批255 P1-3)
                 bool dc242;
                 var m21 = LaneRouting.Build(new[]
                 {
@@ -3992,11 +3992,11 @@ namespace StereoSplitter
                     new OutputLane { ChannelKey = "FR", DeviceId = "devB", DelayTenthMs = 0, Volume = 100 },
                     new OutputLane { ChannelKey = "LFE", DeviceId = "devC", DelayTenthMs = 0, Volume = 100 }
                 }, 2, 2, null, null, out dc242);
-                chk242("2.1 三设备 FL/FR 共享 g0 且 LFE 独立",
+                chk242("2.1 三设备 FL/FR 强耦合共享 g0 且 LFE 仅差模加入 g0",
                     m21.SinkSpecs.Count == 3
-                    && m21.SinkSpecs[0].ClockGroupId == "g0"
-                    && m21.SinkSpecs[1].ClockGroupId == "g0"
-                    && m21.SinkSpecs[2].ClockGroupId == "");
+                    && m21.SinkSpecs[0].ClockGroupId == "g0" && !m21.SinkSpecs[0].ClockGroupDiffOnly
+                    && m21.SinkSpecs[1].ClockGroupId == "g0" && !m21.SinkSpecs[1].ClockGroupDiffOnly
+                    && m21.SinkSpecs[2].ClockGroupId == "g0" && m21.SinkSpecs[2].ClockGroupDiffOnly);
                 chk242("2.1 保留 0.1ms 延迟 (12.3ms = 123)", m21.SinkSpecs[0].DelayTenthMs == 123);
 
                 // 2) 起播帧齐步纯计算: 9ms 偏移精确对齐, <1ms 不动, 安全下限保护

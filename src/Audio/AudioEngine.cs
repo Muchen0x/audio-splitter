@@ -374,6 +374,7 @@ namespace StereoSplitter
                     }
                     memberId[i] = g.MemberCount;
                     g.MemberCount = g.MemberCount + 1;
+                    g.SetMemberDiffOnly(memberId[i], specs[i].ClockGroupDiffOnly);
                     if (g.MemberCount > maxGroupSize) maxGroupSize = g.MemberCount;
                     memberGroup[i] = g;
                 }

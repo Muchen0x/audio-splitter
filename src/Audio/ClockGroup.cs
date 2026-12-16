@@ -89,6 +89,8 @@ namespace StereoSplitter
         // 1 = 参与共享平均与组级削峰, 0 = 端点缺失/已停用。用 int 是为了能对数组元素
         // 做 Volatile.Read/Write, 使 TrimGroup 无需持有 sync。
         readonly int[] active = new int[MaxMembers];
+        // 批255 (P1-3): 1 = 仅差模成员（参与共享平均与零和差模微调，但跳过呈现门、联动降 6dB 与组级同步削峰）。
+        readonly int[] diffOnly = new int[MaxMembers];
         // 各成员执行组级削峰的 provider; 单路重建出全新 provider 后覆盖注册。
         readonly DriftCorrectingProvider[] trimTargets = new DriftCorrectingProvider[MaxMembers];
         int members = 1;
@@ -187,6 +189,33 @@ namespace StereoSplitter
 
         /// <summary>是否需要走组级路径 (至少两个活跃成员)。单成员组保留原单路行为。</summary>
         public bool SharedGroupActive { get { return ActiveCount > 1; } }
+
+        /// <summary>批255 (P1-3): 设置指定成员是否为"仅差模"成员（参与差模微调，但跳过呈现门/联动降 6dB/组级同步削峰）。</summary>
+        public void SetMemberDiffOnly(int memberId, bool isDiffOnly)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return;
+            Volatile.Write(ref diffOnly[memberId], isDiffOnly ? 1 : 0);
+        }
+
+        /// <summary>批255 (P1-3): 指定成员是否为"仅差模"成员。</summary>
+        public bool IsMemberDiffOnly(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return false;
+            return Volatile.Read(ref diffOnly[memberId]) != 0;
+        }
+
+        /// <summary>批255 (P1-3): 指定成员是否应走组级强同步削峰（自身非 diffOnly 且组内至少有 2 个非 diffOnly 活跃成员）。</summary>
+        public bool ShouldUseGroupTrim(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return false;
+            if (Volatile.Read(ref diffOnly[memberId]) != 0) return false;
+            int m;
+            lock (sync) m = members < 1 ? 1 : (members > MaxMembers ? MaxMembers : members);
+            int coupled = 0;
+            for (int i = 0; i < m; i++)
+                if (Volatile.Read(ref active[i]) != 0 && Volatile.Read(ref diffOnly[i]) == 0) coupled++;
+            return coupled >= 2;
+        }
 
         /// <summary>provider 构造/单路重建后登记自己。重建会用新 provider 覆盖旧引用。</summary>
         public void RegisterMember(int memberId, DriftCorrectingProvider provider)
@@ -447,6 +476,12 @@ namespace StereoSplitter
         public bool CanReleaseHold(int memberId, bool myLevelOk)
         {
             if (memberId < 0 || memberId >= MaxMembers) return myLevelOk;
+            // 批255 (P1-3): 仅差模成员不参与呈现门，水位达标即刻放行，也不被别人拖住。
+            if (Volatile.Read(ref diffOnly[memberId]) != 0)
+            {
+                lock (sync) holdReadyTick[memberId] = 0;
+                return myLevelOk;
+            }
             int now = Environment.TickCount;
             int limit = PresentationWaitMs;
             lock (sync)
@@ -460,6 +495,7 @@ namespace StereoSplitter
                 for (int i = 0; i < m; i++)
                 {
                     if (i == memberId || Volatile.Read(ref active[i]) == 0) continue; // 离线不阻塞
+                    if (Volatile.Read(ref diffOnly[i]) != 0) continue;                 // 批255 (P1-3): 仅差模成员不阻塞呈现门
                     // 未 holding = 已在正常出声, 不存在单声道窗口 → 视为已就绪 (复核 P0-1)
                     if (!holding[i]) continue;
                     if (holdReadyTick[i] == 0)
@@ -473,11 +509,15 @@ namespace StereoSplitter
         /// 注意查询范围必须限组内: 独立组恒为 false, 拼装拓扑下别的设备欠载不会把本路降 6dB。</summary>
         public bool OtherHolding(int memberId)
         {
+            if (memberId < 0 || memberId >= MaxMembers) return false;
+            // 批255 (P1-3): 仅差模成员不因其它路欠载被联动压低 6dB。
+            if (Volatile.Read(ref diffOnly[memberId]) != 0) return false;
             lock (sync)
             {
                 int m = members < 1 ? 1 : members;
                 for (int i = 0; i < m; i++)
-                    if (i != memberId && Volatile.Read(ref active[i]) != 0 && holding[i]) return true;
+                    if (i != memberId && Volatile.Read(ref active[i]) != 0
+                        && Volatile.Read(ref diffOnly[i]) == 0 && holding[i]) return true;
                 return false;
             }
         }
@@ -500,6 +540,8 @@ namespace StereoSplitter
                 for (int i = 0; i < m; i++)
                 {
                     if (Volatile.Read(ref active[i]) == 0) continue;
+                    // 批255 (P1-3): 仅差模成员不参与组级同步削峰，既不被强行削帧也不挡住强耦合成员的同步削峰
+                    if (Volatile.Read(ref diffOnly[i]) != 0) continue;
                     // 成员尚未注册 provider (构造窗口): 宁可整组不削, 也不能只削一部分
                     if (trimTargets[i] == null) return 0;
                     ids[cnt++] = i;
