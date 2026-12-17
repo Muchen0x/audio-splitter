@@ -130,7 +130,8 @@ namespace StereoSplitter
                 CaseBatch264MainLoopPiAndFastEmergency, // 批264: 主环 PI 消共模静差与抗饱和 + 应急差模上限快进慢退
                 CaseBatch265ColdStartAutoRetry,    // 批265: O9 蓝牙/休眠端点冷启动自动补测判据与收敛闭环
                 CaseBatch266DiffOnlySafeTrim,      // 批266: O5 仅差模成员安全跨组同步削峰与单路削峰重捕基线
-                CaseBatch267GroupDelaySuggestionComp // 批267: D5/O3 2.1 关闭主声道高通时群延迟差自动计入延迟建议
+                CaseBatch267GroupDelaySuggestionComp, // 批267: D5/O3 2.1 关闭主声道高通时群延迟差自动计入延迟建议
+                CaseBatch268MultiPointLoudness     // 批268: O8 多点麦克风响度聚合（去摆位偏移与中位数抗驻波）
             };
 
             int aborted = 0;
@@ -6173,6 +6174,58 @@ namespace StereoSplitter
             string note = LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoNoHpf, 48000, true);
             Check("T4: 分频关闭时零补偿且非对称日志标注「已自动计入延迟建议补偿」",
                 sOff[0] == 0 && sOff[1] == 0 && note != null && note.IndexOf("已自动计入延迟建议补偿", StringComparison.Ordinal) >= 0);
+        }
+
+        /// <summary>
+        /// 批268 (O8): 多点麦克风响度聚合 —— 单点一致 (T1)、剥离摆位距离全局偏移 (T2)、
+        /// 3 点中位数免疫单点低频驻波深谷 (T3) 与局部缺测鲁棒性 (T4)。
+        /// </summary>
+        static void CaseBatch268MultiPointLoudness()
+        {
+            Begin("批268 多点麦克风响度聚合 (O8)");
+
+            // T1: 单点退化与原值逐位一致
+            var r1 = BandLoudnessProbe.AggregateMultiPointLevels(new List<double[]> { new[] { -12.0, -14.0, -16.0 } });
+            Check("T1: 单点测得结果与原值一致且极差为 0",
+                r1.PointCount == 1 && Math.Abs(r1.MaxSpreadDb) < 1e-9
+                && Math.Abs(r1.AggregatedDb[0] - (-12.0)) < 1e-9
+                && Math.Abs(r1.AggregatedDb[1] - (-14.0)) < 1e-9
+                && Math.Abs(r1.AggregatedDb[2] - (-16.0)) < 1e-9);
+
+            // T2: 3 个测点整体平移 (+0 / +3.5 / -4.0 dB)，相对差恒为 [+2, 0, -2] dB -> 精确剥离全局偏移
+            var r2 = BandLoudnessProbe.AggregateMultiPointLevels(new List<double[]>
+            {
+                new[] { -10.0, -12.0, -14.0 },
+                new[] { -6.5,  -8.5,  -10.5 },
+                new[] { -14.0, -16.0, -18.0 }
+            });
+            double diff01 = r2.AggregatedDb[0] - r2.AggregatedDb[1];
+            double diff12 = r2.AggregatedDb[1] - r2.AggregatedDb[2];
+            Check("T2: 剥离麦克风摆位距离全局偏移后相对差严格还原 (+2.0/+2.0 dB, 跨点极差 " + r2.MaxSpreadDb.ToString("0.00") + " dB)",
+                r2.PointCount == 3 && r2.MaxSpreadDb < 0.01
+                && Math.Abs(diff01 - 2.0) < 0.01 && Math.Abs(diff12 - 2.0) < 0.01);
+
+            // T3: 第 3 点低音路掉进 -7.5 dB 房间驻波深谷，3 点中位数免疫深谷污染
+            var r3 = BandLoudnessProbe.AggregateMultiPointLevels(new List<double[]>
+            {
+                new[] { -10.0, -10.0, -11.0 },
+                new[] { -10.2, -10.0, -10.8 },
+                new[] { -10.0, -10.0, -17.5 }
+            });
+            double subRel3 = r3.AggregatedDb[2] - 0.5 * (r3.AggregatedDb[0] + r3.AggregatedDb[1]);
+            Check("T3: 3 点中位数免疫单点 -7.5dB 驻波深谷 (低音相对主声道 " + subRel3.ToString("0.00") + " dB, 实测跨点极差 " + r3.MaxSpreadDb.ToString("0.0") + " dB)",
+                r3.PointCount == 3 && Math.Abs(subRel3 - (-1.0)) <= 0.35 && r3.MaxSpreadDb >= 3.0);
+
+            // T4: 局部缺测 (NaN) 路按其实际有效测点数聚合不崩溃
+            var r4 = BandLoudnessProbe.AggregateMultiPointLevels(new List<double[]>
+            {
+                new[] { -10.0, -12.0, -14.0 },
+                new[] { -10.0, -12.0, double.NaN },
+                new[] { -10.0, -12.0, -13.6 }
+            });
+            Check("T4: 局部缺测路正确按有效 2 点聚合且 PerLanePointCount 准确",
+                r4.PointCount == 3 && r4.PerLanePointCount[0] == 3 && r4.PerLanePointCount[2] == 2
+                && !double.IsNaN(r4.AggregatedDb[2]));
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

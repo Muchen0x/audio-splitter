@@ -7,6 +7,12 @@
 
 ### 新增
 
+- **响度平衡多点麦克风平均（批268 / O8）**：在 `BandLoudnessProbe` 中新增
+  `AggregateMultiPointLevels`（每轮先中心化剥离麦克风挪位距离与全局声压偏移，再按 2 点均值 /
+  `≥3` 点中位数跨点聚合以免疫房间低频驻波深谷），并在校准窗顶部麦克风行新增「多点平均」开关
+  （保持 4 按钮动作行原布局不变），支持在听音位附近 2~3 个位置连续测量聚合响度并汇报跨点相对极差。
+  新增自检 `CaseBatch268MultiPointLoudness`（自检升至 93 项）
+
 - **2.1 非对称分频器群延迟自动计入延迟校准建议（批267 / D5、O3）**：在 `LatencyCalibrationForm`
   中新增 `RuntimeGroupDelayMsForLane` 与 `ComputeGroupDelayCompensatedSuggestionsTenthMs`，并在
   `ComputeSuggestions` 中自动叠加各路在分频点处的运行态滤波器群延迟：默认开启「主声道高通」时主/低

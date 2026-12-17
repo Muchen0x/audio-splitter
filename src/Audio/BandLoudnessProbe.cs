@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace StereoSplitter
 {
@@ -29,6 +30,16 @@ namespace StereoSplitter
         /// <summary><see cref="InvertedDb"/> − <see cref="NormalDb"/>（正值表示 180° 更饱满）。</summary>
         public double DiffDb;
         public string Note;
+    }
+
+    /// <summary>批268 (O8): 多点麦克风响度测量聚合结果（剥离每轮摆位距离公共偏移并削弱房间驻波）。</summary>
+    sealed class MultiPointLoudnessResult
+    {
+        public int PointCount;
+        public double[] AggregatedDb;
+        public int[] PerLanePointCount;
+        public double[] PerLaneSpreadDb;
+        public double MaxSpreadDb;
     }
 
     /// <summary>
@@ -311,6 +322,85 @@ namespace StereoSplitter
             for (int i = 0; i < input.Length; i++)
                 dst[i] = (float)lpf.Process(hpf.Process(input[i]));
             return dst;
+        }
+
+        /// <summary>
+        /// 批268 (O8): 聚合多轮不同麦克风位置测得的各路有效响度 (dB)。
+        /// <para>算法：每轮先对全部有效路求均值并中心化（<c>Δ_{i,k} = L_{i,k} - mean_k</c>），
+        /// 精确剥离麦克风挪位带来的全局距离/增益偏移；再对每路跨点聚合（1 点直取、2 点均值、
+        /// ≥3 点中位数以免疫单点房间低频驻波深谷），最后加回参考均值还原为 dB 尺度。</para>
+        /// </summary>
+        public static MultiPointLoudnessResult AggregateMultiPointLevels(IList<double[]> roundLevelsDb)
+        {
+            var res = new MultiPointLoudnessResult();
+            if (roundLevelsDb == null || roundLevelsDb.Count == 0) return res;
+            int lanes = 0;
+            for (int r = 0; r < roundLevelsDb.Count; r++)
+                if (roundLevelsDb[r] != null && roundLevelsDb[r].Length > lanes) lanes = roundLevelsDb[r].Length;
+            if (lanes <= 0) return res;
+
+            var perLaneDeltas = new List<double>[lanes];
+            for (int i = 0; i < lanes; i++) perLaneDeltas[i] = new List<double>();
+
+            double refMeanSum = 0.0;
+            int validRounds = 0;
+            for (int r = 0; r < roundLevelsDb.Count; r++)
+            {
+                double[] row = roundLevelsDb[r];
+                if (row == null || row.Length == 0) continue;
+                double sum = 0.0;
+                int cnt = 0;
+                for (int i = 0; i < row.Length; i++)
+                {
+                    double v = row[i];
+                    if (!double.IsNaN(v) && !double.IsInfinity(v)) { sum += v; cnt++; }
+                }
+                if (cnt < 2) continue;
+                double mean = sum / cnt;
+                refMeanSum += mean;
+                validRounds++;
+                for (int i = 0; i < row.Length; i++)
+                {
+                    double v = row[i];
+                    if (!double.IsNaN(v) && !double.IsInfinity(v)) perLaneDeltas[i].Add(v - mean);
+                }
+            }
+
+            res.PointCount = validRounds;
+            res.AggregatedDb = new double[lanes];
+            res.PerLanePointCount = new int[lanes];
+            res.PerLaneSpreadDb = new double[lanes];
+            if (validRounds == 0)
+            {
+                for (int i = 0; i < lanes; i++) res.AggregatedDb[i] = double.NaN;
+                return res;
+            }
+
+            double refMean = refMeanSum / validRounds;
+            double maxSpread = 0.0;
+            for (int i = 0; i < lanes; i++)
+            {
+                List<double> ds = perLaneDeltas[i];
+                res.PerLanePointCount[i] = ds.Count;
+                if (ds.Count == 0)
+                {
+                    res.AggregatedDb[i] = double.NaN;
+                    continue;
+                }
+                ds.Sort();
+                double spread = ds[ds.Count - 1] - ds[0];
+                res.PerLaneSpreadDb[i] = spread;
+                if (spread > maxSpread) maxSpread = spread;
+
+                double aggDelta;
+                if (ds.Count == 1) aggDelta = ds[0];
+                else if (ds.Count == 2) aggDelta = 0.5 * (ds[0] + ds[1]);
+                else if (ds.Count % 2 == 1) aggDelta = ds[ds.Count / 2];
+                else aggDelta = 0.5 * (ds[ds.Count / 2 - 1] + ds[ds.Count / 2]);
+                res.AggregatedDb[i] = refMean + aggDelta;
+            }
+            res.MaxSpreadDb = maxSpread;
+            return res;
         }
 
         static double ComputeRms(float[] buf, int start, int count)

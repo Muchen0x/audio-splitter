@@ -280,6 +280,11 @@ namespace StereoSplitter
 
         readonly Label lblMic = new Label();   // 批128: 提升为字段, 缩放时随布局走
         readonly RoundedCombo cmbMic = new RoundedCombo { Height = 24, ItemHeight = 24, MaxDropDownItems = 10 };
+        // 批268 (O8): 多点麦克风平均开关 —— 放在顶部麦克风行刷新键左侧，不改变下方 4 按钮动作行等距排布
+        readonly CheckBox chkMultiPoint = new CheckBox { Text = "多点平均", AutoSize = false, TextAlign = ContentAlignment.MiddleLeft };
+        readonly List<double[]> multiPointRounds = new List<double[]>();
+        int multiPointCount;
+        double multiPointMaxSpreadDb;
         readonly RoundButton btnRescan = new RoundButton { Text = "刷新" };
         readonly ScrollListView lv = new ScrollListView();   // 批121: 会汇报滚动, 供壳画自绘细滑条
         /// <summary>批120: 列表圆角壳 (与日志壳同一套观感)。在 BuildUi 里赋值, 不能 readonly。</summary>
@@ -475,6 +480,10 @@ namespace StereoSplitter
             // 弹层宽度跟着本体走 (RoundedCombo.DropDownWidth 默认 0 = 同宽): 比本体宽出来的那一截,
             // 视觉上就是两个错开的框。名字太长时靠行内省略号收尾。
 
+            chkMultiPoint.Location = new Point(396, 12 + top);
+            chkMultiPoint.Size = new Size(78, 22);
+            chkMultiPoint.CheckedChanged += (s, e) => OnMultiPointToggled();
+
             btnRescan.Location = new Point(480, 11 + top);
             btnRescan.Width = 88;
             btnRescan.Height = 24;
@@ -640,7 +649,7 @@ namespace StereoSplitter
 
             Controls.AddRange(new Control[]
             {
-                lblMic, cmbMic, btnRescan, lblState,
+                lblMic, cmbMic, chkMultiPoint, btnRescan, lblState,
                 btnStart, btnApply, btnBalance, btnSplit, listShell, seamBar, logShell, titleClose, titleMin
             });
             // 与主窗口同一套 DPI 放大 + 圆角边框 (控件都按 96 DPI 摆好后, Load 里整体乘一次)
@@ -733,10 +742,12 @@ namespace StereoSplitter
             // 不属于两块面板, 仍用 12 设计px 边距。
             int grip = Padding.Left;
 
-            // 顶部麦克风行: 刷新键贴右, 下拉框吃到它左边 (初始 580 宽时 72+400+8+88+12=580)
+            // 顶部麦克风行: 刷新键贴右, 「多点平均」复选框紧贴其左, 下拉框吃掉剩余宽度
             btnRescan.SetBounds(w - m - Dpi.S(88), top + Dpi.S(11), Dpi.S(88), Dpi.S(24));
+            int mpW = Dpi.S(78);
+            chkMultiPoint.SetBounds(btnRescan.Left - Dpi.S(6) - mpW, top + Dpi.S(12), mpW, Dpi.S(22));
             cmbMic.SetBounds(Dpi.S(72), top + Dpi.S(12),
-                Math.Max(Dpi.S(120), btnRescan.Left - Dpi.S(72) - Dpi.S(8)), Dpi.S(24));
+                Math.Max(Dpi.S(100), chkMultiPoint.Left - Dpi.S(72) - Dpi.S(6)), Dpi.S(24));
             lblMic.Location = new Point(m, top + Dpi.S(15));
 
             // 批165: 布局顺序改为 麦克风 → 状态行 → 按钮行 → 表格 | 分隔条 | 日志。
@@ -1316,10 +1327,27 @@ namespace StereoSplitter
         /// 批165: 「刷新」= 重扫麦克风 **连带表格一起刷新**。测量中按钮本来就禁用,
         /// 这里再守一道, 免得外部直接调 RescanAll 时把测量中的表格清空。
         /// </summary>
+        void ClearMultiPointHistory()
+        {
+            multiPointRounds.Clear();
+            multiPointCount = 0;
+            multiPointMaxSpreadDb = 0;
+        }
+
+        void OnMultiPointToggled()
+        {
+            ClearMultiPointHistory();
+            if (chkMultiPoint.Checked)
+                Append("[多点平均] 已开启多点响度平均：请在主听音位及左右偏移 20~40cm 的 2~3 个位置连续点「开始校准」，系统将自动剥离摆位距离差并聚合降驻波。");
+            else
+                Append("[多点平均] 已切回单点校准并清空已累积测点。");
+        }
+
         void RescanAll()
         {
             ReloadMics();
             if (measuring) return;
+            ClearMultiPointHistory();
             ReloadLanes();
         }
 
@@ -1711,6 +1739,7 @@ namespace StereoSplitter
             btnSplit.Text = on && split ? "停止测量" : "测分流总延迟";
             btnSplit.Enabled = on ? split : true;
             cmbMic.Enabled = !on;
+            chkMultiPoint.Enabled = !on;
             btnRescan.Enabled = !on;
             if (on) btnApply.Enabled = false;
             // 批233: 测量期间不能写回音量 (会和采集线程打架, 与延迟同一条规矩)。
@@ -2127,7 +2156,7 @@ namespace StereoSplitter
                     }
 
                     ComputeSuggestions();
-                    ComputeVolumeSuggestions();
+                    ComputeVolumeSuggestions(true);
 
                     // 批247 (P2-5): 2.1 分频开启且延迟建议就绪时，自动同播对比 0° 与 180° 分频区叠加响度
                     if (!cancel && xo != null && xo.Enabled && HasActiveSubLane(lanes))
@@ -2816,7 +2845,7 @@ namespace StereoSplitter
             return hasSubLane && bandValid >= 2;
         }
 
-        void ComputeVolumeSuggestions()
+        void ComputeVolumeSuggestions(bool recordMultiPoint = false)
         {
             int n = lanes.Count;
             var db = new double[n];
@@ -2881,10 +2910,42 @@ namespace StereoSplitter
                 db[i] = EffectiveDb(rawLevelDb, l.CurrentVolumePercent, l.VolumeIsEndpoint, l.FineTrimDb, l.RowGainPercent);
             }
 
+            // 批268 (O8): 开启多点平均时，将本轮有效响度快照追加到多点缓冲并聚合（剥离摆位距离差 + ≥3点中位数抗驻波）
+            double[] evalDb = db;
+            if (chkMultiPoint.Checked)
+            {
+                if (recordMultiPoint)
+                {
+                    int validNow = 0;
+                    for (int i = 0; i < n; i++) if (!double.IsNaN(db[i])) validNow++;
+                    if (validNow >= 2)
+                    {
+                        if (multiPointRounds.Count > 0 && multiPointRounds[0].Length != n) multiPointRounds.Clear();
+                        var snap = new double[n];
+                        Array.Copy(db, snap, n);
+                        multiPointRounds.Add(snap);
+                    }
+                }
+                if (multiPointRounds.Count > 0)
+                {
+                    MultiPointLoudnessResult mp = BandLoudnessProbe.AggregateMultiPointLevels(multiPointRounds);
+                    if (mp.PointCount > 0 && mp.AggregatedDb != null && mp.AggregatedDb.Length == n)
+                    {
+                        evalDb = mp.AggregatedDb;
+                        multiPointCount = mp.PointCount;
+                        multiPointMaxSpreadDb = mp.MaxSpreadDb;
+                    }
+                }
+            }
+            else if (recordMultiPoint)
+            {
+                ClearMultiPointHistory();
+            }
+
             double[] delta;
             double target;
             string note;
-            if (!BalanceVolumes(db, pct, ep, head, tol, out delta, out target, out note))
+            if (!BalanceVolumes(evalDb, pct, ep, head, tol, out delta, out target, out note))
             {
                 volumeSkipNote = note;
                 volumeTargetDb = double.NaN;
@@ -2921,7 +2982,7 @@ namespace StereoSplitter
                         + Infrastructure.LaneSettingsCodec.ClampFineTrimDb(l.FineTrimDb)
                         + delta[i];
 
-                double want = target - db[i];
+                double want = target - evalDb[i];
                 if (Math.Abs(want) > MaxVolumeTrimDb)
                     l.VolumeNote = "已按 ±" + MaxVolumeTrimDb.ToString("0") + "dB 上限调整，仍差 " +
                         (want - delta[i]).ToString("+0.0;-0.0") + " dB";
@@ -2950,6 +3011,12 @@ namespace StereoSplitter
                   + "抵消带宽差异后平衡相对响度，不改变各路内容本身。"
                 : "平衡音量（同一次测量顺带得到，不额外发声）：比较各路扫频在麦克风处的幅度，只平衡相对差，"
                   + "不改变各路内容本身。");
+            if (chkMultiPoint.Checked && multiPointCount > 0)
+            {
+                Append(string.Format("[多点平均] 已累积 {0} 个测点（已剥离摆位距离差，最大跨点相对极差 {1:0.1} dB）；"
+                    + (multiPointCount < 3 ? "可移动麦克风 20~40cm 后再点「开始校准」追加测点，或直接点「平衡音量」。" : "已达 3 点稳健中位数聚合，可直接点「平衡音量」应用。"),
+                    multiPointCount, multiPointMaxSpreadDb));
+            }
             for (int i = 0; i < lanes.Count; i++)
             {
                 CalibLane l = lanes[i];
@@ -3143,6 +3210,7 @@ namespace StereoSplitter
             }
             // 批240: 只有全部写成功才算"已写入"。有失败就保持可点, 让用户能重试。
             volumeApplied = fail == 0;
+            if (ok > 0) ClearMultiPointHistory();
             for (int i = 0; i < lanes.Count; i++) UpdateRow(i);
             if (fail > 0)
                 Append("有 " + fail + " 路音量写入失败（已写入 " + ok + " 路）；" +
