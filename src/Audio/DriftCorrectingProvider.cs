@@ -702,6 +702,19 @@ namespace StereoSplitter
                         "ms)，全组同步丢弃 " + MsOf(unified, sr) + "ms 最旧数据以保住声道时间对齐");
                 return unified;
             }
+            // 批266 (O5): 仅差模成员（2.1 低音 / 多声道从路）堆积时，优先尝试在全组均有余量前提下
+            // 同步等量削峰以保住分频区相位对齐；主声道余量不足时返回 0 优雅回退单路削峰，绝不连累主声道。
+            if (group != null && group.SharedGroupActive && group.IsMemberDiffOnly(memberId))
+            {
+                int synced = group.TrySyncTrimForDiffOnly(memberId, dropFrames, keep);
+                if (synced > 0)
+                {
+                    if (WarnAllowed(ref lastTrimWarnTick))
+                        Report("[提示] 低音/仅差模路缓冲堆积到 " + MsOf(total, sr) + "ms (目标 " + MsOf(targetSamples, sr) +
+                            "ms)，全组均有余量已同步丢弃 " + MsOf(synced, sr) + "ms 以保住跨设备时间对齐");
+                    return synced;
+                }
+            }
 
             int dropped = src.Discard(dropFrames * 4 * channels) / (4 * channels);
             if (dropped <= 0) return 0;
@@ -717,6 +730,8 @@ namespace StereoSplitter
                 smoothedTotal = keep;
                 smoothedMs = MsOf(smoothedTotal, sr);
             }
+            if (group != null && group.IsMemberDiffOnly(memberId))
+                group.NotifySingleTrim(memberId);
 
             if (WarnAllowed(ref lastTrimWarnTick))
                 Report("[提示] 缓冲堆积到 " + MsOf(total, sr) + "ms (目标 " + MsOf(targetSamples, sr) +

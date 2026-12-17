@@ -128,7 +128,8 @@ namespace StereoSplitter
                 CaseBatch262DiffTrimAntiWindup,    // 批262: 共享时钟组差模条件积分抗饱和 + 积分零和投影 + 触顶告警
                 CaseBatch263DiffTrimTieredAndHoldDecay, // 批263: 分级差模上限防排空 + 平滑回缩 + holding 积分退避
                 CaseBatch264MainLoopPiAndFastEmergency, // 批264: 主环 PI 消共模静差与抗饱和 + 应急差模上限快进慢退
-                CaseBatch265ColdStartAutoRetry     // 批265: O9 蓝牙/休眠端点冷启动自动补测判据与收敛闭环
+                CaseBatch265ColdStartAutoRetry,    // 批265: O9 蓝牙/休眠端点冷启动自动补测判据与收敛闭环
+                CaseBatch266DiffOnlySafeTrim       // 批266: O5 仅差模成员安全跨组同步削峰与单路削峰重捕基线
             };
 
             int aborted = 0;
@@ -6060,6 +6061,78 @@ namespace StereoSplitter
             Check("T4: 次轮热链路收敛 (" + vHot.LatencyMs.ToString("0.0") + "ms) 生成自动补测说明",
                 vHot.Converged && Math.Abs(vHot.LatencyMs - 301.0) < 0.5
                 && note != null && note.Contains("自动补测 1 轮") && note.Contains("已收敛"));
+        }
+
+        /// <summary>
+        /// 批266 (O5): 2.1 低音/仅差模成员堆积时，全组均有余量则同步等量丢帧保住时间轴对齐；
+        /// 主声道余量不足时绝不连累主声道并安全回退，单路削峰后自动触发基线重捕。
+        /// </summary>
+        static void CaseBatch266DiffOnlySafeTrim()
+        {
+            Begin("批266 仅差模成员安全跨组同步削峰与单路削峰基线重捕 (O5)");
+
+            const int sr = 48000;
+            const int target = 4800; // 100ms
+            const int keep = 6240;   // 130ms
+            var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(sr, 2);
+
+            // T1: 3 路组 (0/1 主声道 + 2 仅差模低音)，主声道 165ms / 低音 210ms，全组均有余量 -> 同步等量丢帧 35ms
+            var grp1 = new ClockGroup(target, sr, null);
+            grp1.MemberCount = 3;
+            grp1.SetMemberDiffOnly(2, true);
+            var s0 = new PcmRingBuffer(fmt, 1000);
+            var s1 = new PcmRingBuffer(fmt, 1000);
+            var s2 = new PcmRingBuffer(fmt, 1000);
+            var p0 = new DriftCorrectingProvider(s0, target, 2, 1, 0, null, "M0", 0, grp1);
+            var p1 = new DriftCorrectingProvider(s1, target, 2, 1, 0, null, "M1", 1, grp1);
+            var p2 = new DriftCorrectingProvider(s2, target, 2, 1, 0, null, "S2", 2, grp1);
+            var buf165 = new byte[7920 * 8]; // 165ms (7920 帧)
+            var buf210 = new byte[10080 * 8]; // 210ms (10080 帧)
+            s0.AddSamples(buf165, 0, buf165.Length);
+            s1.AddSamples(buf165, 0, buf165.Length);
+            s2.AddSamples(buf210, 0, buf210.Length);
+            int diffBefore = p2.BufferedFrames - p0.BufferedFrames;
+            int synced = grp1.TrySyncTrimForDiffOnly(2, 10080 - keep, keep);
+            int diffAfter = p2.BufferedFrames - p0.BufferedFrames;
+            Check("T1: 全组均有余量时同步等量丢帧 (丢 " + (synced * 1000.0 / sr).ToString("0.0") + "ms) 且主/低相对帧差零变化 (" + diffBefore + " -> " + diffAfter + ")",
+                synced == 1680 && diffAfter == diffBefore && p0.BufferedFrames == keep && p1.BufferedFrames == keep);
+
+            // T2: 主声道余量不足 (100ms <= keep 130ms) 时返回 0，主声道 1 帧未丢且不置阻塞诊断
+            var grp2 = new ClockGroup(target, sr, null);
+            grp2.MemberCount = 3;
+            grp2.SetMemberDiffOnly(2, true);
+            var t0 = new PcmRingBuffer(fmt, 1000);
+            var t1 = new PcmRingBuffer(fmt, 1000);
+            var t2 = new PcmRingBuffer(fmt, 1000);
+            var q0 = new DriftCorrectingProvider(t0, target, 2, 1, 0, null, "M0", 0, grp2);
+            var q1 = new DriftCorrectingProvider(t1, target, 2, 1, 0, null, "M1", 1, grp2);
+            var q2 = new DriftCorrectingProvider(t2, target, 2, 1, 0, null, "S2", 2, grp2);
+            var buf100 = new byte[4800 * 8];
+            t0.AddSamples(buf100, 0, buf100.Length);
+            t1.AddSamples(buf100, 0, buf100.Length);
+            t2.AddSamples(buf210, 0, buf210.Length);
+            int blocked = grp2.TrySyncTrimForDiffOnly(2, 10080 - keep, keep);
+            Check("T2: 主声道余量不足时返回 0、主声道 0 丢帧且不触发组级阻塞告警",
+                blocked == 0 && q0.BufferedFrames == 4800 && q1.BufferedFrames == 4800 && q2.BufferedFrames == 10080 && grp2.TrimBlockedMs == 0);
+
+            // T3: 单路削峰回退调用 NotifySingleTrim 后触发该路基线重捕并清零积分
+            for (int tk = 0; tk < 120; tk++)
+            {
+                grp2.Update(0, target);
+                grp2.Update(1, target);
+                grp2.Update(2, target + 240.0);
+            }
+            grp2.NotifySingleTrim(2);
+            bool rebasingNow = grp2.IsMemberRebasing(2);
+            double intAfterTrim = grp2.GetMemberIntPpm(2);
+            for (int tk = 0; tk < 110; tk++)
+            {
+                grp2.Update(0, target);
+                grp2.Update(1, target);
+                grp2.Update(2, target);
+            }
+            Check("T3: NotifySingleTrim 清零积分并触发基线重捕，稳态后自动完成重捕",
+                grp2.BaselineLocked && rebasingNow && Math.Abs(intAfterTrim) < 1e-6 && !grp2.IsMemberRebasing(2));
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

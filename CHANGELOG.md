@@ -7,6 +7,13 @@
 
 ### 新增
 
+- **2.1 低音/仅差模成员安全跨组同步削峰与基线重捕（批266 / O5）**：在 `ClockGroup` 中新增
+  `TrySyncTrimForDiffOnly` 与 `NotifySingleTrim`，并在 `DriftCorrectingProvider.TrimOverfill`
+  接入：当仅差模成员（如 2.1 低音路、四声道/5.1 从路）缓冲堆积时，若全组活跃成员均有高于
+  `keep` 的富余则全组同步等量丢帧以保住分频区时间轴对齐；若主声道余量不足则零连累、不触发
+  阻塞告警并优雅回退单路削峰，同时自动清零该路差模积分并触发基线重捕。新增自检
+  `CaseBatch266DiffOnlySafeTrim`（自检升至 91 项）
+
 - **蓝牙/休眠端点冷启动自动补测防护（批265 / O9）**：在 `CalibrationDispersionGuard` 中新增
   `ShouldAutoRetryColdStart`（蓝牙首段偏慢 `≥50 ms`、其它端点 `≥100 ms` 且未收敛时判定为冷启动
   收敛残留）与 `FormatColdStartRetryNote`，并在 `MicLatencyProbe.MeasureLaneCore` 接入最多 1 轮

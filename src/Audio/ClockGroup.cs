@@ -869,6 +869,71 @@ namespace StereoSplitter
         }
 
         /// <summary>
+        /// 批266 (O5): 仅差模成员（如 2.1 低音路）缓冲堆积时的安全跨组同步削峰。
+        /// <para>若组内所有活跃成员（含主声道）当前均有富余（高于 <paramref name="keepFrames"/>），
+        /// 则全组同步丢弃相同帧数（取最保守成员的可用余量，不超过 <paramref name="dropFrames"/>），
+        /// 保住主/低分频区的时间轴对齐；若任一成员余量不足，绝不连累主声道也不置位阻塞诊断，
+        /// 直接返回 0 让调用方安全回退单路削峰。</para>
+        /// </summary>
+        public int TrySyncTrimForDiffOnly(int callerMemberId, int dropFrames, int keepFrames)
+        {
+            if (dropFrames <= 0 || callerMemberId < 0 || callerMemberId >= MaxMembers) return 0;
+            if (Volatile.Read(ref diffOnly[callerMemberId]) == 0) return 0;
+            lock (trimSync)
+            {
+                int m = members < 1 ? 1 : members;
+                if (m > MaxMembers) m = MaxMembers;
+                var ids = new int[m];
+                int cnt = 0;
+                for (int i = 0; i < m; i++)
+                {
+                    if (Volatile.Read(ref active[i]) == 0) continue;
+                    if (trimTargets[i] == null) return 0;
+                    ids[cnt++] = i;
+                }
+                if (cnt < 2) return 0;
+
+                int d = dropFrames;
+                for (int k = 0; k < cnt; k++)
+                {
+                    int canDrop = trimTargets[ids[k]].BufferedFrames - keepFrames;
+                    if (canDrop < d) d = canDrop;
+                }
+                if (d <= 0) return 0;
+
+                var dropped = new int[cnt];
+                for (int k = 0; k < cnt; k++)
+                {
+                    var hook = BeforeGroupTrimDrop;
+                    if (hook != null) hook(ids[k]);
+                    dropped[k] = trimTargets[ids[k]].GroupTrim(d);
+                }
+                return CompensateTrim(ids, dropped, cnt);
+            }
+        }
+
+        /// <summary>
+        /// 批266 (O5): 仅差模成员因主声道余量不足回退单路削峰后，清零其差模积分并触发基线重捕，
+        /// 防止削峰后新水位被旧 <c>baseOffset</c> 误当成差模误差拉偏其它路。
+        /// </summary>
+        public void NotifySingleTrim(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return;
+            lock (sync)
+            {
+                memberInt[memberId] = 0;
+                memberTrim[memberId] = 0;
+                diffClampStreak = 0;
+                if (baselineLocked)
+                {
+                    needsRebase[memberId] = true;
+                    rebaseUpdates[memberId] = 0;
+                }
+                ratioOutFor[memberId] = ratioOut;
+            }
+        }
+
+        /// <summary>
         /// 批197 (P2-1): 组级削峰第二遍 —— 把各成员实际丢弃量等量化, 强制"丢相同帧数"不变量。
         /// 对丢得少的成员在其缓冲允许范围内补丢差额 (补丢宁可越过 keep: 等量化优先于余量,
         /// 错位不可恢复而余量可以再涨); 缓冲确实空了补不上时保留偏差并打 WARNING 留痕 ——
