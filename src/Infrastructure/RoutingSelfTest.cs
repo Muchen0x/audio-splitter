@@ -124,7 +124,9 @@ namespace StereoSplitter
                 CaseBatch257NativeLfeAndRebase,    // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
                 CaseBatch259SilentStartupPause,    // 批259: 静默启动等待有效捕获数据前暂停低水位告警、平滑水位衰减与欠载计数
                 CaseBatch260UiAndConfigFixes,      // 批260: 单声道 ini 解码防重复行 + D6 多声道行增益纳入响度平衡与拒判
-                CaseBatch261StoreAndGroupDelay     // 批261: SettingsStore 换行清洗(P3-1) + 分频器群延迟日志(O3)
+                CaseBatch261StoreAndGroupDelay,    // 批261: SettingsStore 换行清洗(P3-1) + 分频器群延迟日志(O3)
+                CaseBatch262DiffTrimAntiWindup,    // 批262: 共享时钟组差模条件积分抗饱和 + 积分零和投影 + 触顶告警
+                CaseBatch263DiffTrimTieredAndHoldDecay // 批263: 分级差模上限防排空 + 平滑回缩 + holding 积分退避
             };
 
             int aborted = 0;
@@ -1566,11 +1568,11 @@ namespace StereoSplitter
             Check("批246 差模微调吸收 500ppm 异构差 (≤10ms, 实测最大 " + maxDiff500 + "ms)",
                 maxDiff500 <= 10 && trims500 == 0 && under500 == 0);
 
-            int maxDiff1500, endDiff1500;
-            long trims1500, under1500;
-            SimulateSharedGroupDrift(1500, 180, out maxDiff1500, out endDiff1500, out trims1500, out under1500);
-            Check("对照组: 超出 ±500ppm 差模上限的 1500ppm 速率差必须发散 (>20ms, 实测最大 " + maxDiff1500 + "ms) —— 门槛有区分力",
-                maxDiff1500 > 20);
+            int maxDiff4000, endDiff4000;
+            long trims4000, under4000;
+            SimulateSharedGroupDrift(4000, 180, out maxDiff4000, out endDiff4000, out trims4000, out under4000);
+            Check("对照组: 超出 ±1500ppm 应急差模上限的 4000ppm 速率差必须发散 (>20ms, 实测最大 " + maxDiff4000 + "ms) —— 门槛有区分力",
+                maxDiff4000 > 20);
         }
 
         /// <summary>
@@ -5662,6 +5664,216 @@ namespace StereoSplitter
             Check("O3: 分频关闭或无低音路时不输出群延迟日志",
                 LatencyCalibrationForm.FormatCrossoverGroupDelayNote(CrossoverSettings.Disabled, 48000, true) == null
                 && LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoSym, 48000, false) == null);
+        }
+
+        /// <summary>
+        /// 批262: 共享时钟组差模微调抗饱和 (Clamping Anti-Windup) + 积分态零和投影 + 连续触顶限流告警。
+        /// 复现 probe-grouplive213.txt 突发性单路漂移场景，验证回零时积分不再顶死 ±500ppm 诱发大幅过冲。
+        /// </summary>
+        static void CaseBatch262DiffTrimAntiWindup()
+        {
+            Begin("批262 共享时钟组差模条件积分抗饱和 / 积分零和投影 / 连续触顶告警");
+
+            // 1) 2 路突发 64s 1600ppm 单路漂移 (复现实机 probe-grouplive213 场景)
+            const int sr = 48000;
+            const int target = 4800; // 100ms
+            const double step = 1024.0;
+            var logs = new List<string>();
+            var grp = new ClockGroup(target, sr, s => logs.Add(s));
+            grp.MemberCount = 2;
+            double b0 = target + 240.0, b1 = target - 240.0;
+            double sm0 = b0, sm1 = b1;
+            double maxOvershootMs = 0.0;
+            double intDiffAtZeroCrossPpm = double.NaN;
+            bool crossed = false;
+            for (int tk = 0; tk < 18000; tk++)
+            {
+                double skew0 = 0.00003 + (tk >= 3000 && tk < 6000 ? 0.0016 : 0.0);
+                double skew1 = -0.00003;
+                b0 += step - step * grp.RatioFor(0) * (1.0 + skew0);
+                b1 += step - step * grp.RatioFor(1) * (1.0 + skew1);
+                if (b0 < 0) b0 = 0;
+                if (b1 < 0) b1 = 0;
+                sm0 += 0.01 * (b0 - sm0);
+                sm1 += 0.01 * (b1 - sm1);
+                grp.Update(0, sm0);
+                grp.Update(1, sm1);
+                if (grp.BaselineLocked && tk > 6000)
+                {
+                    double driftMs = ((b0 - b1) - 480.0) * 1000.0 / sr;
+                    if (!crossed && driftMs >= 0)
+                    {
+                        crossed = true;
+                        intDiffAtZeroCrossPpm = grp.GetMemberIntPpm(0) - grp.GetMemberIntPpm(1);
+                    }
+                    if (driftMs > maxOvershootMs) maxOvershootMs = driftMs;
+                }
+            }
+            double finalIntDiff = grp.GetMemberIntPpm(0) - grp.GetMemberIntPpm(1);
+            Check("批262: 突发漂移回零时积分态未顶死 ±1000ppm (实测 " + intDiffAtZeroCrossPpm.ToString("0.0") + "ppm) 且过冲 < 2.5ms (实测 " + maxOvershootMs.ToString("0.00") + "ms)",
+                crossed && Math.Abs(intDiffAtZeroCrossPpm) < 500.0 && maxOvershootMs < 2.5);
+            Check("批262: 恢复稳态后差模积分收敛回真实 60ppm 时钟差 (实测 " + finalIntDiff.ToString("0.0") + "ppm)",
+                Math.Abs(finalIntDiff - (-60.0)) < 5.0);
+            bool sawDiffSatWarn = false;
+            for (int i = 0; i < logs.Count; i++)
+                if (logs[i] != null && logs[i].IndexOf("差模微调已触顶", StringComparison.Ordinal) >= 0) { sawDiffSatWarn = true; break; }
+            Check("批262: 差模连续触顶超过 20 秒触发限流诊断告警", sawDiffSatWarn);
+
+            // 2) 3 路不对称单边饱和时积分态严格保持零和
+            var grp3 = new ClockGroup(target, sr, null);
+            grp3.MemberCount = 3;
+            for (int tk = 0; tk < 150; tk++)
+            {
+                grp3.Update(0, target);
+                grp3.Update(1, target);
+                grp3.Update(2, target);
+            }
+            // 仅路 0 跌落 40ms，路 1/2 正常，连续更新 500 次
+            for (int tk = 0; tk < 500; tk++)
+            {
+                grp3.Update(0, target - 1920.0);
+                grp3.Update(1, target);
+                grp3.Update(2, target);
+            }
+            double intSum3 = grp3.GetMemberIntPpm(0) + grp3.GetMemberIntPpm(1) + grp3.GetMemberIntPpm(2);
+            Check("批262: 3 路不对称饱和时 memberInt 严格零和 (和=" + intSum3.ToString("0.000") + "ppm)",
+                grp3.BaselineLocked && Math.Abs(intSum3) < 0.1);
+        }
+
+        /// <summary>
+        /// 批263: 共享时钟组差模分级上限防排空 (T1)、突发结束平滑回缩 (T2)、常态抖动不误扩容 (T3) 与 holding 积分退避 (T4)。
+        /// </summary>
+        static void CaseBatch263DiffTrimTieredAndHoldDecay()
+        {
+            Begin("批263 共享时钟组差模分级扩容防排空 / 平滑回缩 / holding 积分退避");
+
+            const int sr = 48000;
+            const int target = 4800; // 100ms
+            const double step = 1024.0;
+
+            // T1 + T2: 2 路持续 1600ppm 异构时钟差防排空，随后切回 60ppm 验证平滑回缩至 ±500ppm
+            var grp = new ClockGroup(target, sr, null);
+            grp.MemberCount = 2;
+            double b0 = target + 240.0, b1 = target - 240.0;
+            double sm0 = b0, sm1 = b1;
+            // 先跑 200 tick 锁定基线
+            for (int tk = 0; tk < 200; tk++)
+            {
+                b0 += step - step * grp.RatioFor(0);
+                b1 += step - step * grp.RatioFor(1);
+                sm0 += 0.01 * (b0 - sm0);
+                sm1 += 0.01 * (b1 - sm1);
+                grp.Update(0, sm0);
+                grp.Update(1, sm1);
+            }
+
+            double minBufT1 = double.MaxValue;
+            double maxSteadyDriftT1Ms = 0.0;
+            double maxLimitT1 = 0.0;
+            double maxZeroSumErrT1 = 0.0;
+            for (int tk = 0; tk < 6000; tk++)
+            {
+                b0 += step - step * grp.RatioFor(0) * 1.0008;
+                b1 += step - step * grp.RatioFor(1) * 0.9992;
+                if (b0 < 0) b0 = 0;
+                if (b1 < 0) b1 = 0;
+                sm0 += 0.01 * (b0 - sm0);
+                sm1 += 0.01 * (b1 - sm1);
+                grp.Update(0, sm0);
+                grp.Update(1, sm1);
+                double mn = b0 < b1 ? b0 : b1;
+                if (mn < minBufT1) minBufT1 = mn;
+                double lim = grp.CurrentDiffTrimLimitPpm;
+                if (lim > maxLimitT1) maxLimitT1 = lim;
+                if (tk >= 3000)
+                {
+                    double driftMs = Math.Abs(((b0 - b1) - 480.0) * 1000.0 / sr);
+                    if (driftMs > maxSteadyDriftT1Ms) maxSteadyDriftT1Ms = driftMs;
+                    double z = Math.Abs((grp.RatioPpmFor(0) - grp.RatioPpm) + (grp.RatioPpmFor(1) - grp.RatioPpm));
+                    if (z > maxZeroSumErrT1) maxZeroSumErrT1 = z;
+                }
+            }
+            Check("T1: 持续 1600ppm 异构偏差触发应急扩容 (峰值 " + maxLimitT1.ToString("0.0") + "ppm) 且全程未触欠载 (最低 " + (minBufT1 * 1000.0 / sr).ToString("0.0") + "ms)",
+                grp.BaselineLocked && maxLimitT1 > 800.0 && minBufT1 > target * 0.30);
+            Check("T1: 持续 1600ppm 稳态相对偏移 ≤15ms (实测 " + maxSteadyDriftT1Ms.ToString("0.00") + "ms) 且差模零和 (误差 " + maxZeroSumErrT1.ToString("0.000") + "ppm)",
+                maxSteadyDriftT1Ms <= 15.0 && maxZeroSumErrT1 < 0.1);
+
+            // T2: 切回真实 60ppm 偏差，验证上限平滑回缩到 500ppm 且无阶跃
+            double prevLim = grp.CurrentDiffTrimLimitPpm;
+            double maxStepPpm = 0.0;
+            for (int tk = 0; tk < 6000; tk++)
+            {
+                b0 += step - step * grp.RatioFor(0) * 1.00003;
+                b1 += step - step * grp.RatioFor(1) * 0.99997;
+                sm0 += 0.01 * (b0 - sm0);
+                sm1 += 0.01 * (b1 - sm1);
+                grp.Update(0, sm0);
+                grp.Update(1, sm1);
+                double curLim = grp.CurrentDiffTrimLimitPpm;
+                double stepDiff = Math.Abs(curLim - prevLim);
+                if (stepDiff > maxStepPpm) maxStepPpm = stepDiff;
+                prevLim = curLim;
+            }
+            double finalLimT2 = grp.CurrentDiffTrimLimitPpm;
+            double finalIntDiffT2 = grp.GetMemberIntPpm(0) - grp.GetMemberIntPpm(1);
+            Check("T2: 恢复 60ppm 后差模上限平滑回缩至 500ppm (终值 " + finalLimT2.ToString("0.0") + "ppm, 单步最大 " + maxStepPpm.ToString("0.00") + "ppm)",
+                Math.Abs(finalLimT2 - 500.0) < 0.5 && maxStepPpm <= 2.5);
+            Check("T2: 回缩后差模积分收敛至 -60±5ppm (实测 " + finalIntDiffT2.ToString("0.0") + "ppm)",
+                Math.Abs(finalIntDiffT2 - (-60.0)) < 5.0);
+
+            // T3: 常态 200ppm + 1 秒 15ms 瞬时抖动，绝不误触发应急扩容
+            var grp3 = new ClockGroup(target, sr, null);
+            grp3.MemberCount = 2;
+            double c0 = target, c1 = target;
+            double sc0 = c0, sc1 = c1;
+            double maxLimT3 = 500.0;
+            for (int tk = 0; tk < 3000; tk++)
+            {
+                c0 += step - step * grp3.RatioFor(0) * 1.0001;
+                c1 += step - step * grp3.RatioFor(1) * 0.9999;
+                double obs0 = (tk >= 1000 && tk < 1047) ? (c0 - 720.0) : c0; // 1 秒 15ms 瞬时抖动
+                sc0 += 0.01 * (obs0 - sc0);
+                sc1 += 0.01 * (c1 - sc1);
+                grp3.Update(0, sc0);
+                grp3.Update(1, sc1);
+                double lim = grp3.CurrentDiffTrimLimitPpm;
+                if (lim > maxLimT3) maxLimT3 = lim;
+            }
+            Check("T3: 常态 200ppm + 1 秒 15ms 瞬时抖动不误扩容 (最高 " + maxLimT3.ToString("0.0") + "ppm)",
+                Math.Abs(maxLimT3 - 500.0) < 1e-6);
+
+            // T4: holding 欠载积分退避、零和保持、二次 holding 幂等与 baseOffset 不变
+            var grp4 = new ClockGroup(target, sr, null);
+            grp4.MemberCount = 2;
+            for (int tk = 0; tk < 150; tk++)
+            {
+                grp4.Update(0, target + 240.0);
+                grp4.Update(1, target - 240.0);
+            }
+            double base0Before = grp4.GetMemberBaseOffset(0);
+            double base1Before = grp4.GetMemberBaseOffset(1);
+            // 施加小幅持续差模误差（不触发 P 端抗饱和）把 memberInt 推到 ≥450ppm
+            for (int tk = 0; tk < 40000 && Math.Abs(grp4.GetMemberIntPpm(0)) < 460.0; tk++)
+            {
+                grp4.Update(0, target + 240.0 + 12.0);
+                grp4.Update(1, target - 240.0 - 12.0);
+            }
+            double int0Before = grp4.GetMemberIntPpm(0);
+            grp4.NotifyHolding(0, true);
+            double int0After1 = grp4.GetMemberIntPpm(0);
+            double int1After1 = grp4.GetMemberIntPpm(1);
+            // 紧接着另一路也进入 holding，此时已低于 400ppm，不得二次减半
+            grp4.NotifyHolding(1, true);
+            double int0After2 = grp4.GetMemberIntPpm(0);
+            grp4.NotifyHolding(0, false);
+            grp4.NotifyHolding(1, false);
+            Check("T4: holding 触发近饱和积分一次性减半 (" + int0Before.ToString("0.0") + " -> " + int0After1.ToString("0.0") + "ppm) 且严格零和",
+                Math.Abs(int0Before) >= 450.0 && Math.Abs(int0After1) <= 260.0 && Math.Abs(int1After1) <= 260.0
+                && Math.Abs(int0After1 + int1After1) < 0.1);
+            Check("T4: 双路连续 holding 幂等不二次减半且 baseOffset 不变",
+                Math.Abs(int0After2 - int0After1) < 1e-6
+                && Math.Abs(grp4.GetMemberBaseOffset(0) - base0Before) < 1e-9
+                && Math.Abs(grp4.GetMemberBaseOffset(1) - base1Before) < 1e-9);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

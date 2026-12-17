@@ -38,6 +38,13 @@
 
 ### 修复
 
+- **共享时钟组差模分级上限与欠载积分退避（批263 / U1）**：在批262 条件积分抗饱和基础上，为
+  `ClockGroup` 新增分级差模比例上限（常态严守 `±500 ppm`，仅在连续触顶 `≥5.1 s` 且单侧相对偏移
+  `≥5%` 时以 `~100 ppm/s` 斜率平滑扩容至 `±1500 ppm` 防止异构设备长跑单路排空，需求回落至常态
+  `85%` 且偏移 `≤3%` 后平滑回缩；`memberInt` 仍严守 `±500 ppm` 且抗饱和锚定常态上限）；在
+  `NotifyHolding` 首次切入欠载保水时对近饱和（`≥400 ppm`）的活跃成员积分做一次性减半并重投零和，
+  消除恢复起播后的积分滞留循环。新增自检 `CaseBatch263DiffTrimTieredAndHoldDecay`（自检升至 88 项）
+
 - **单声道 ini 解码去重、D6 多声道行增益纳入响度平衡与 UI 细节修复（批260）**：修正
   `LaneSettingsCodec.Decode` 在读取新版单声道卡片（`ChCount=1`）时重复追加第 2 个 `ChannelSlot`
   触发误报“可用声道减少”日志的问题；新增 `LaneRouting.ResolveCalibRowGain` 与 5 参数 `EffectiveDb`，

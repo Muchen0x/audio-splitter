@@ -58,10 +58,24 @@ namespace StereoSplitter
         // 仅靠单一共享 ratio 会让左右水位差在数分钟内漂移 9~60ms（产生严重偏音或锯齿波欠载）。
         // 批244 升级 8-tap Kaiser Sinc 后 10kHz 波动仅 -0.002dB（彻底消除旧 Catmull-Rom 0.27dB 高频差），
         // 因此可安全引入 ±500ppm (0.87音分，人耳不可闻) 零和 PI 差模微调，锁定起播稳态基线且消除长期相对漂移。
-        internal const double MaxDiffTrim = 0.0005;   // ±500 ppm / 成员（两路最大差模纠正 1000 ppm = 1.0 ms/s）
-        const double KpDiff = 0.015;
-        const double KiDiff = 0.00003;
-        const int BaselineLockUpdatesBase = 100;      // 约 2.1 秒稳态后锁定每路相对基线（保留异构驱动缓冲差）
+        // 批262 (实机探针 probe-grouplive213 差模饱和根治):
+        // 旧参数 KpDiff=0.015 / KiDiff=3e-5 无抗饱和冻结，突发性 USB 抖动或单路短暂漂移会把 memberInt
+        // 顶满 ±500ppm；水位差回零后积分仍强制输出 1000ppm 差模，诱发 ±25~48ms 过冲与单路连续欠载。
+        // 改为: 适度下调增益 (KpDiff=0.012 / KiDiff=1e-5，兼顾 200ppm 稳态 <1ms 与 2.1s LPF 相位裕度)、
+        // 条件积分抗饱和 (输出触顶同向冻结积分)、memberInt 强制零和 (防多路不对称饱和引起共模漂移)，
+        // 并增加差模连续触顶 20 秒限流告警。
+        internal const double MaxDiffTrim = 0.0005;            // 常态 ±500 ppm / 成员（两路 1000 ppm = 1.0 ms/s）
+        // 批263: 异构设备持续超 1000ppm 速率差防排空 —— 仅在连续触顶且偏移超阈时平滑放宽比例输出上限至 ±1500ppm
+        // (memberInt 仍严守 ±500ppm 且抗饱和锚定常态上限，兼顾零过冲与防单路排空)
+        internal const double MaxDiffTrimEmergency = 0.0015;   // 应急 ±1500 ppm / 成员（两路 3000 ppm = 3.0 ms/s）
+        const double EmergencyEnterDiffErr = 0.05;             // 单侧相对水位偏移 ≥5% 允许触发应急扩容
+        const double EmergencyExitDiffErr = 0.03;              // 回落至 ≤3% 且需求 <85% 常态上限时平滑回缩
+        const int EmergencyEnterUpdatesBase = 240;             // 连续触顶约 5.1 秒才扩容，过滤短时抖动
+        const double DiffLimitSlewPerUpdateBase = 0.0000021;   // 斜率限制约 100 ppm/s，无音高跳变
+        const double KpDiff = 0.012;
+        const double KiDiff = 0.00001;
+        const int BaselineLockUpdatesBase = 100;               // 约 2.1 秒稳态后锁定每路相对基线（保留异构驱动缓冲差）
+        const int DiffClampWarnBase = 1000;                    // 约 21.3 秒连续差模触顶告警阈值
 
         readonly object sync = new object();
         // 组级削峰用独立的锁: TrimGroup 持它期间会调用各成员的 GroupTrim (各自持自己的
@@ -114,6 +128,13 @@ namespace StereoSplitter
         int clampStreak;
         double clampStartAvgTotal;
         int lastClampWarnTick;
+        // 批262: 差模微调连续触顶诊断计数与限流时刻
+        int diffClampStreak;
+        int lastDiffClampWarnTick;
+        // 批263: 分级差模上限状态（全部在 sync 内读写）
+        double diffTrimLimit = MaxDiffTrim;
+        int diffEmergencyStreak;
+        bool diffEmergencyActive;
 
         // 组级同步削峰被"最保守成员余量不足"挡住时的诊断 (批180): 共享组里一路消费偏慢、
         // 一路正常/偏快时, 慢路要削峰、快路却无余量可削 → 同步削峰物理上做不了, 只能眼看
@@ -250,6 +271,7 @@ namespace StereoSplitter
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
                 baseOffset[memberId] = 0;
+                diffClampStreak = 0;
                 if (baselineLocked) { needsRebase[memberId] = true; rebaseUpdates[memberId] = 0; }
                 ratioOutFor[memberId] = ratioOut;
             }
@@ -269,6 +291,8 @@ namespace StereoSplitter
                 holding[memberId] = false;
                 err[memberId] = 0;
                 clampStreak = 0;
+                diffClampStreak = 0;
+                diffEmergencyStreak = 0;
                 holdReadyTick[memberId] = 0;   // 批223: 离线成员不得阻塞其它路放行
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
@@ -276,6 +300,14 @@ namespace StereoSplitter
                 needsRebase[memberId] = false;
                 rebaseUpdates[memberId] = 0;
                 ratioOutFor[memberId] = ratioOut;
+                int m = members < 1 ? 1 : (members > MaxMembers ? MaxMembers : members);
+                int activeLeft = 0;
+                for (int i = 0; i < m; i++) if (Volatile.Read(ref active[i]) != 0) activeLeft++;
+                if (activeLeft < 2)
+                {   // 活跃不足 2 路时复位应急扩容态
+                    diffTrimLimit = MaxDiffTrim;
+                    diffEmergencyActive = false;
+                }
             }
         }
 
@@ -288,6 +320,7 @@ namespace StereoSplitter
                 err[memberId] = 0;
                 holding[memberId] = false;
                 clampStreak = 0;
+                diffClampStreak = 0;
                 holdReadyTick[memberId] = 0;   // 批223: 重新起播要重新攒就绪
                 memberInt[memberId] = 0;
                 memberTrim[memberId] = 0;
@@ -386,22 +419,100 @@ namespace StereoSplitter
                             }
                         }
 
-                        double sumTrim = 0;
+                        double sumInt = 0;
                         int trimmedCount = 0;
                         for (int i = 0; i < m; i++)
                         {
                             if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
                             double diffErr = (err[i] - avgErr) - baseOffset[i];
-                            double nextInt = memberInt[i] + (KiDiff / n) * diffErr;
-                            if (nextInt < -MaxDiffTrim) nextInt = -MaxDiffTrim;
-                            else if (nextInt > MaxDiffTrim) nextInt = MaxDiffTrim;
-                            memberInt[i] = nextInt;
-                            double tr = KpDiff * diffErr + nextInt;
-                            if (tr < -MaxDiffTrim) tr = -MaxDiffTrim;
-                            else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
+                            // 批262: 条件积分抗饱和 (Clamping Anti-Windup) —— 输出已触顶且误差仍推向同向时冻结积分，
+                            // 避免突发抖动或瞬时漂移把 memberInt 顶死在 ±500ppm 造成回零后大幅过冲。
+                            double rawTr = KpDiff * diffErr + memberInt[i];
+                            bool windupSat = (rawTr >= MaxDiffTrim && diffErr > 0)
+                                || (rawTr <= -MaxDiffTrim && diffErr < 0);
+                            if (!windupSat)
+                            {
+                                double nextInt = memberInt[i] + (KiDiff / n) * diffErr;
+                                if (nextInt < -MaxDiffTrim) nextInt = -MaxDiffTrim;
+                                else if (nextInt > MaxDiffTrim) nextInt = MaxDiffTrim;
+                                memberInt[i] = nextInt;
+                            }
+                            sumInt += memberInt[i];
+                            trimmedCount++;
+                        }
+                        // 批262: 积分项自身也做零和投影，防止 3+ 路或单边饱和时积分态累积共模直流偏移
+                        double meanInt = trimmedCount >= 2 ? (sumInt / trimmedCount) : 0;
+                        double maxAbsDiffErr = 0;
+                        double maxAbsRawTr = 0;
+                        bool anyNormalSaturated = false;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
+                            double adjInt = trimmedCount >= 2 ? (memberInt[i] - meanInt) : 0;
+                            if (adjInt < -MaxDiffTrim) adjInt = -MaxDiffTrim;
+                            else if (adjInt > MaxDiffTrim) adjInt = MaxDiffTrim;
+                            memberInt[i] = adjInt;
+                            double diffErr = (err[i] - avgErr) - baseOffset[i];
+                            double rawTr = KpDiff * diffErr + adjInt;
+                            double absErr = Math.Abs(diffErr);
+                            double absRaw = Math.Abs(rawTr);
+                            if (absErr > maxAbsDiffErr) maxAbsDiffErr = absErr;
+                            if (absRaw > maxAbsRawTr) maxAbsRawTr = absRaw;
+                            if (trimmedCount >= 2 && absRaw >= MaxDiffTrim - 1e-9) anyNormalSaturated = true;
+                        }
+
+                        // 批263: 分级差模上限 —— 常态严守 ±500ppm，仅在连续触顶 ≥5.1s 且水位偏移 ≥5% 时平滑扩容至 ±1500ppm 防排空；
+                        // 需求回落常态 85% 且偏移 ≤3% 时平滑回缩至 ±500ppm。
+                        if (trimmedCount >= 2)
+                        {
+                            double slew = DiffLimitSlewPerUpdateBase / n;
+                            if (anyNormalSaturated && maxAbsDiffErr >= EmergencyEnterDiffErr)
+                            {
+                                if (diffEmergencyActive)
+                                {
+                                    diffTrimLimit += slew;
+                                    if (diffTrimLimit > MaxDiffTrimEmergency) diffTrimLimit = MaxDiffTrimEmergency;
+                                }
+                                else if (++diffEmergencyStreak >= EmergencyEnterUpdatesBase * n)
+                                {
+                                    diffEmergencyActive = true;
+                                    diffTrimLimit += slew;
+                                    if (diffTrimLimit > MaxDiffTrimEmergency) diffTrimLimit = MaxDiffTrimEmergency;
+                                }
+                            }
+                            else
+                            {
+                                diffEmergencyStreak = 0;
+                                if (diffEmergencyActive && maxAbsRawTr < MaxDiffTrim * 0.85 && maxAbsDiffErr <= EmergencyExitDiffErr)
+                                {
+                                    diffTrimLimit -= slew;
+                                    if (diffTrimLimit <= MaxDiffTrim)
+                                    {
+                                        diffTrimLimit = MaxDiffTrim;
+                                        diffEmergencyActive = false;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            diffEmergencyStreak = 0;
+                            diffEmergencyActive = false;
+                            diffTrimLimit = MaxDiffTrim;
+                        }
+
+                        double curLimit = diffTrimLimit;
+                        double sumTrim = 0;
+                        bool anyDiffSaturated = false;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
+                            double diffErr = (err[i] - avgErr) - baseOffset[i];
+                            double tr = KpDiff * diffErr + memberInt[i];
+                            if (tr < -curLimit) tr = -curLimit;
+                            else if (tr > curLimit) tr = curLimit;
                             memberTrim[i] = tr;
                             sumTrim += tr;
-                            trimmedCount++;
                         }
                         double meanTrim = trimmedCount > 0 ? sumTrim / trimmedCount : 0;
                         for (int i = 0; i < m; i++)
@@ -413,22 +524,46 @@ namespace StereoSplitter
                                 continue;
                             }
                             double tr = trimmedCount >= 2 ? (memberTrim[i] - meanTrim) : 0;
-                            if (tr < -MaxDiffTrim) tr = -MaxDiffTrim;
-                            else if (tr > MaxDiffTrim) tr = MaxDiffTrim;
+                            if (tr < -curLimit) tr = -curLimit;
+                            else if (tr > curLimit) tr = curLimit;
                             memberTrim[i] = tr;
+                            if (trimmedCount >= 2 && Math.Abs(tr) >= MaxDiffTrim - 1e-9) anyDiffSaturated = true;
                             double rm = r + tr;
                             if (rm < lo) rm = lo;
                             else if (rm > hi) rm = hi;
                             ratioOutFor[i] = (float)rm;
                         }
+                        if (anyDiffSaturated && fastGain)
+                        {
+                            diffClampStreak++;
+                            if (diffClampStreak >= DiffClampWarnBase * n)
+                            {
+                                diffClampStreak = 0;
+                                if (WarnAllowed(ref lastDiffClampWarnTick))
+                                {
+                                    string extra = curLimit > MaxDiffTrim + 1e-9
+                                        ? "（已平滑扩容至 ±" + (curLimit * 1e6).ToString("0") + " ppm 保底不断音）"
+                                        : "";
+                                    Report("[警告] 共享时钟组差模微调已触顶 ±" + (MaxDiffTrim * 1e6).ToString("0") +
+                                        " ppm 超过 20 秒，组内设备相对时钟差或抖动超出微调范围" + extra);
+                                }
+                            }
+                        }
+                        else diffClampStreak = 0;
                     }
                     else
                     {
+                        diffClampStreak = 0;
+                        diffEmergencyStreak = 0;
                         for (int i = 0; i < m; i++) ratioOutFor[i] = ratioOut;
                     }
                 }
                 else
                 {
+                    diffClampStreak = 0;
+                    diffEmergencyStreak = 0;
+                    diffEmergencyActive = false;
+                    diffTrimLimit = MaxDiffTrim;
                     for (int i = 0; i < m; i++)
                     {
                         memberTrim[i] = 0;
@@ -488,16 +623,65 @@ namespace StereoSplitter
         /// <summary>相对基线是否已锁定（自检/探针观测用）。</summary>
         internal bool BaselineLocked { get { lock (sync) return baselineLocked; } }
 
+        /// <summary>批262: 读取指定成员当前差模积分态 (ppm)，供自检验证抗饱和与零和约束。</summary>
+        internal double GetMemberIntPpm(int memberId)
+        {
+            if (memberId < 0 || memberId >= MaxMembers) return 0;
+            lock (sync) return memberInt[memberId] * 1e6;
+        }
+
+        /// <summary>批263: 读取当前生效的差模微调上限 (ppm)，供自检验证分级扩容与平滑回缩。</summary>
+        internal double CurrentDiffTrimLimitPpm
+        {
+            get { lock (sync) return diffTrimLimit * 1e6; }
+        }
+
         /// <summary>某成员 holding 状态变化时通知本组。</summary>
         public void NotifyHolding(int memberId, bool isHolding)
         {
             if (memberId < 0 || memberId >= MaxMembers) return;
             lock (sync)
             {
+                bool wasHolding = holding[memberId];
                 holding[memberId] = isHolding;
                 // 批223: 进出 holding 都要清就绪标记 —— 重新 holding 时撤销上一次的 ready,
                 // 解除 holding 后不留陈旧标记 (否则下次组内等待会把它误当成"已就绪")。
                 holdReadyTick[memberId] = 0;
+                // 批263: 欠载进入 holding 时对近饱和的差模积分做一次性减半退避并重投零和，
+                // 避免恢复起播后把欠载前顶死的积分立刻拍回输出端诱发连续排空（不改 baseOffset）。
+                if (!wasHolding && isHolding)
+                {
+                    diffClampStreak = 0;
+                    diffEmergencyStreak = 0;
+                    int m = members < 1 ? 1 : (members > MaxMembers ? MaxMembers : members);
+                    bool anyNearSat = false;
+                    int activeCnt = 0;
+                    for (int i = 0; i < m; i++)
+                    {
+                        if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
+                        activeCnt++;
+                        if (Math.Abs(memberInt[i]) >= MaxDiffTrim * 0.8) anyNearSat = true;
+                    }
+                    if (anyNearSat && activeCnt >= 2)
+                    {
+                        double sumInt = 0;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
+                            memberInt[i] *= 0.5;
+                            sumInt += memberInt[i];
+                        }
+                        double meanInt = sumInt / activeCnt;
+                        for (int i = 0; i < m; i++)
+                        {
+                            if (Volatile.Read(ref active[i]) == 0 || needsRebase[i]) continue;
+                            double adj = memberInt[i] - meanInt;
+                            if (adj < -MaxDiffTrim) adj = -MaxDiffTrim;
+                            else if (adj > MaxDiffTrim) adj = MaxDiffTrim;
+                            memberInt[i] = adj;
+                        }
+                    }
+                }
             }
         }
 
