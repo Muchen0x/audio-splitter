@@ -7,6 +7,12 @@
 
 ### 新增
 
+- **蓝牙/休眠端点冷启动自动补测防护（批265 / O9）**：在 `CalibrationDispersionGuard` 中新增
+  `ShouldAutoRetryColdStart`（蓝牙首段偏慢 `≥50 ms`、其它端点 `≥100 ms` 且未收敛时判定为冷启动
+  收敛残留）与 `FormatColdStartRetryNote`，并在 `MicLatencyProbe.MeasureLaneCore` 接入最多 1 轮
+  自动补测（复用已唤醒的热链路重新收敛并标记 `ColdStartRetried`），减少蓝牙冷启动首轮假读数导致的
+  手动重测。新增自检 `CaseBatch265ColdStartAutoRetry`（自检升至 90 项）
+
 - **校准日志输出分频器群延迟与 `SettingsStore` 写盘加固（批261 / O3、P3-1）**：在 `BiquadSection` /
   `ChannelCrossover` 中新增与运行态滤波器链同源的精确群延迟计算（`EstimateGroupDelayMs`），2.1 分频
   启用时在延迟校准报告中自动记录分频点处主/低群延迟（对称已抵消或主声道未开高通时的相对差）；

@@ -61,6 +61,8 @@ namespace StereoSplitter
         public bool Converged = true;
         /// <summary>批211: 守卫看到的"首段偏慢量" (毫秒)。</summary>
         public double DriftMs;
+        /// <summary>批265 (O9): 是否因检测到冷启动收敛残留而自动补测了 1 轮。</summary>
+        public bool ColdStartRetried;
         /// <summary>
         /// 批211: 守卫说明。null = 正常; Converged=true 时是"丢了前几段"的提示,
         /// false 时是拒判原因。
@@ -533,6 +535,48 @@ namespace StereoSplitter
                 LaneMeasurement m = FinishMeasurement(latencies, confidences, psrs, amps, recClips, errors, takes, notDetectedOnly);
                 m.RenderUsed = renderUsed ?? "";
                 m.RenderNote = renderNote;
+
+                // 批265 (O9): 蓝牙/休眠端点冷启动自动补测 1 轮 —— 首轮未收敛且首段显著偏慢时，
+                // 复用已唤醒的端点链路自动重测一次，避免用户手动反复重测。严格最多补测 1 轮。
+                bool isBt = false;
+                try { isBt = Devices.DeviceCatalog.IsBluetooth(dev.FriendlyName); } catch { }
+                var firstVerdict = new DispersionVerdict
+                {
+                    Start = m.UsedFrom,
+                    Count = m.UsedCount,
+                    LatencyMs = m.LatencyMs,
+                    SpreadMs = m.SpreadMs,
+                    DriftMs = m.DriftMs,
+                    Converged = m.Converged,
+                    Note = m.DispersionNote
+                };
+                if (!Canceled && CalibrationDispersionGuard.ShouldAutoRetryColdStart(firstVerdict, isBt))
+                {
+                    List<double> lat2, conf2, psr2, amp2;
+                    List<bool> clip2;
+                    List<string> err2;
+                    bool nd2;
+                    string used2, note2;
+                    PlayRun(dev, takes, outChannels, renderSampleRate, chirpSeconds, startHz, endHz, lowFreqMode,
+                        out lat2, out conf2, out psr2,
+                        out amp2, out clip2, out err2, out nd2, out used2, out note2);
+                    LaneMeasurement m2 = FinishMeasurement(lat2, conf2, psr2, amp2, clip2, err2, takes, nd2);
+                    m2.RenderUsed = used2 ?? m.RenderUsed;
+                    m2.RenderNote = note2 ?? m.RenderNote;
+                    m2.ColdStartRetried = true;
+                    var secondVerdict = new DispersionVerdict
+                    {
+                        Start = m2.UsedFrom,
+                        Count = m2.UsedCount,
+                        LatencyMs = m2.LatencyMs,
+                        SpreadMs = m2.SpreadMs,
+                        DriftMs = m2.DriftMs,
+                        Converged = m2.Converged,
+                        Note = m2.DispersionNote
+                    };
+                    m2.DispersionNote = CalibrationDispersionGuard.FormatColdStartRetryNote(m.DriftMs, secondVerdict);
+                    return m2;
+                }
                 return m;
             }
             finally { if (dev != null) { try { dev.Dispose(); } catch { } } }

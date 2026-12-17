@@ -127,7 +127,8 @@ namespace StereoSplitter
                 CaseBatch261StoreAndGroupDelay,    // 批261: SettingsStore 换行清洗(P3-1) + 分频器群延迟日志(O3)
                 CaseBatch262DiffTrimAntiWindup,    // 批262: 共享时钟组差模条件积分抗饱和 + 积分零和投影 + 触顶告警
                 CaseBatch263DiffTrimTieredAndHoldDecay, // 批263: 分级差模上限防排空 + 平滑回缩 + holding 积分退避
-                CaseBatch264MainLoopPiAndFastEmergency // 批264: 主环 PI 消共模静差与抗饱和 + 应急差模上限快进慢退
+                CaseBatch264MainLoopPiAndFastEmergency, // 批264: 主环 PI 消共模静差与抗饱和 + 应急差模上限快进慢退
+                CaseBatch265ColdStartAutoRetry     // 批265: O9 蓝牙/休眠端点冷启动自动补测判据与收敛闭环
             };
 
             int aborted = 0;
@@ -6023,6 +6024,42 @@ namespace StereoSplitter
             grp4.NotifyHolding(1, false);
             Check("T4: holding 触发近饱和共模积分一次性减半 (" + ciBefore.ToString("0.0") + " -> " + ciAfter1.ToString("0.0") + "ppm) 且双路连续 holding 幂等",
                 Math.Abs(ciBefore) >= 4200.0 && Math.Abs(ciAfter1) <= 2600.0 && Math.Abs(ciAfter2 - ciAfter1) < 1e-6);
+        }
+
+        /// <summary>
+        /// 批265 (O9): 蓝牙/休眠端点冷启动自动补测判据、非蓝牙分级阈值、已收敛/无方向抖动不误触发与次轮收敛文案。
+        /// </summary>
+        static void CaseBatch265ColdStartAutoRetry()
+        {
+            Begin("批265 蓝牙冷启动自动补测防护 (O9)");
+
+            // T1: 蓝牙冷启动首轮未收敛且首段偏慢 ≥50ms -> 触发自动补测
+            DispersionVerdict vBtCold = CalibrationDispersionGuard.Evaluate(new List<double> { 580.0, 440.0, 310.0 }, 3);
+            Check("T1: 蓝牙冷启动未收敛 (偏慢 " + vBtCold.DriftMs.ToString("0") + "ms) 触发自动补测",
+                !vBtCold.Converged && CalibrationDispersionGuard.ShouldAutoRetryColdStart(vBtCold, true));
+
+            // T2: 非蓝牙分级阈值 —— 60ms 不误触发，≥100ms 触发
+            DispersionVerdict vMid = CalibrationDispersionGuard.Evaluate(new List<double> { 360.0, 300.0, 300.0 }, 3);
+            Check("T2: 60ms 偏慢仅蓝牙触发、非蓝牙不触发",
+                !vMid.Converged
+                && CalibrationDispersionGuard.ShouldAutoRetryColdStart(vMid, true)
+                && !CalibrationDispersionGuard.ShouldAutoRetryColdStart(vMid, false));
+            Check("T2: ≥100ms 显著冷启动偏慢非蓝牙也触发自动补测",
+                CalibrationDispersionGuard.ShouldAutoRetryColdStart(vBtCold, false));
+
+            // T3: 已收敛（含丢弃前导预热段后收敛）或随机无方向抖动（首段偏快）绝不误触发
+            DispersionVerdict vConv = CalibrationDispersionGuard.Evaluate(new List<double> { 580.0, 302.0, 300.0, 301.0 }, 3);
+            DispersionVerdict vFastHead = CalibrationDispersionGuard.Evaluate(new List<double> { 260.0, 305.0, 304.0 }, 3);
+            Check("T3: 已收敛窗口与首段偏快随机抖动绝不误触发补测",
+                vConv.Converged && !CalibrationDispersionGuard.ShouldAutoRetryColdStart(vConv, true)
+                && vFastHead.Converged && !CalibrationDispersionGuard.ShouldAutoRetryColdStart(vFastHead, true));
+
+            // T4: 次轮热链路收敛文案包含首轮偏慢量与已收敛标记
+            DispersionVerdict vHot = CalibrationDispersionGuard.Evaluate(new List<double> { 302.0, 300.0, 301.0 }, 3);
+            string note = CalibrationDispersionGuard.FormatColdStartRetryNote(vBtCold.DriftMs, vHot);
+            Check("T4: 次轮热链路收敛 (" + vHot.LatencyMs.ToString("0.0") + "ms) 生成自动补测说明",
+                vHot.Converged && Math.Abs(vHot.LatencyMs - 301.0) < 0.5
+                && note != null && note.Contains("自动补测 1 轮") && note.Contains("已收敛"));
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

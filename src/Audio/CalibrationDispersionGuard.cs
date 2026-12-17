@@ -157,6 +157,38 @@ namespace StereoSplitter
             return sorted[sorted.Count / 2];
         }
 
+        /// <summary>批265 (O9): 蓝牙端点未收敛时触发自动补测 1 轮的最小首段偏慢量 (ms)。</summary>
+        public const double ColdStartRetryMinDriftMs = 50.0;
+        /// <summary>批265 (O9): 非蓝牙端点（如休眠功放/DAC）触发自动补测 1 轮的最小首段偏慢量 (ms)。</summary>
+        public const double GeneralColdStartRetryMinDriftMs = 100.0;
+
+        /// <summary>
+        /// 批265 (O9): 判定单轮测量未收敛时是否属于冷启动收敛残留、应自动补测 1 轮。
+        /// <para>只在 <see cref="DispersionVerdict.Converged"/> 为 false 且样本 ≥2 段、且首段偏慢量
+        /// 达到对应阈值（蓝牙 ≥50ms / 其它 ≥100ms）时返回 true；已收敛或随机无方向抖动返回 false。</para>
+        /// </summary>
+        public static bool ShouldAutoRetryColdStart(DispersionVerdict verdict, bool isBluetooth)
+        {
+            if (verdict.Converged || verdict.Count < 2) return false;
+            if (double.IsNaN(verdict.DriftMs) || double.IsInfinity(verdict.DriftMs)) return false;
+            double threshold = isBluetooth ? ColdStartRetryMinDriftMs : GeneralColdStartRetryMinDriftMs;
+            return verdict.DriftMs >= threshold;
+        }
+
+        /// <summary>批265 (O9): 生成冷启动自动补测后的说明文案（叠加于次轮守卫说明之前）。</summary>
+        public static string FormatColdStartRetryNote(double firstRoundDriftMs, DispersionVerdict secondVerdict)
+        {
+            string head = "首轮检测到冷启动收敛残留 (首段偏慢 " + firstRoundDriftMs.ToString("0") +
+                " ms)，已自动补测 1 轮";
+            if (secondVerdict.Converged)
+            {
+                if (string.IsNullOrEmpty(secondVerdict.Note)) return head + "并已收敛";
+                return head + "并已收敛；" + secondVerdict.Note;
+            }
+            if (string.IsNullOrEmpty(secondVerdict.Note)) return head + "但仍未收敛";
+            return head + "；" + secondVerdict.Note;
+        }
+
         static double Range(IList<double> samples, int start, int count)
         {
             double lo = double.MaxValue, hi = double.MinValue;
