@@ -62,8 +62,9 @@ namespace StereoSplitter
             public WasapiOut Output;
             public DelayLine Line;
         }
-        // 音量/主音量记录在本类: 重建出的 provider 是全新对象, 必须把当前值重新灌回去
+        // 音量/主音量/静默等待态记录在本类: 重建出的 provider 是全新对象, 必须把当前值重新灌回去
         volatile float gainNow = 1f, masterNow = 1f;
+        volatile bool awaitingAudio;
 
         /// <summary>输出线程停止 (设备休眠/被独占/拔出)。重建期间自身触发的不上报。</summary>
         public event Action<SinkRuntime, StoppedEventArgs> OutputStopped;
@@ -203,6 +204,7 @@ namespace StereoSplitter
                     log, label, memberId, group);
                 p.Provider.Gain = gainNow;
                 p.Provider.Master = masterNow;
+                p.Provider.SetAwaitingAudio(awaitingAudio);
 
                 var output = renderSettings.CreatePlayer(device);
                 p.Output = output;         // 先挂进局部容器: Init 失败时也能找到它
@@ -233,7 +235,7 @@ namespace StereoSplitter
             Line = p.Line;
         }
 
-        /// <summary>把本路当前记录的热更新值 (增益 / 主音量 / 漂移模式) 灌进一个 provider。</summary>
+        /// <summary>把本路当前记录的热更新值 (增益 / 主音量 / 漂移模式 / 静默等待态) 灌进一个 provider。</summary>
         void PrimeProvider(DriftCorrectingProvider provider)
         {
             if (provider == null) return;
@@ -241,6 +243,7 @@ namespace StereoSplitter
             provider.Master = masterNow;
             var d = drift;
             provider.SetMode(d.Mode, d.Ppm);
+            provider.SetAwaitingAudio(awaitingAudio);
         }
 
         /// <summary>回收一个尚未提交的局部管线 (不含端点: 端点由调用方按所有权规则释放)。</summary>
@@ -808,6 +811,17 @@ namespace StereoSplitter
         public int CurrentDelayMs { get { return DelayMs; } }
         /// <summary>本路当前运行中的延迟 (0.1 ms 刻度)。</summary>
         public int CurrentDelayTenthMs { get { return DelayTenthMs; } }
+
+        /// <summary>批259: 当前是否处于静默启动等待有效捕获数据的状态。</summary>
+        public bool AwaitingAudio { get { return awaitingAudio; } }
+
+        /// <summary>批259: 设置本路是否处于静默启动等待态（经槽位原子收口，单路重建后会继承该状态）。</summary>
+        public void SetAwaitingAudio(bool awaiting)
+        {
+            providerSlot.RecordAndApply(
+                delegate { awaitingAudio = awaiting; },
+                delegate(DriftCorrectingProvider p) { p.SetAwaitingAudio(awaiting); });
+        }
 
         public void SetDriftMode(int mode, int ppm)
         {

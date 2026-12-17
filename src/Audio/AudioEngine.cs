@@ -197,6 +197,15 @@ namespace StereoSplitter
             NoAudioYet
         }
 
+        /// <summary>
+        /// 批259: 判定某一路在启动时刻是否应进入“静默等待有效捕获数据”态。
+        /// 仅在 <see cref="StartOutcome.NoAudioYet"/> 且该路预缓冲仍为 0 字节时返回 true。
+        /// </summary>
+        internal static bool ShouldStartAwaitingAudio(StartOutcome outcome, int bufferedBytes)
+        {
+            return outcome == StartOutcome.NoAudioYet && bufferedBytes <= 0;
+        }
+
         /// <summary>唯一启动入口: 设备/声道/延迟全部由路由模型描述 (UI 卡片翻译产物)。</summary>
         public StartOutcome Start(RoutingModel model, float gain, float master, int prebufferMs, int outLatencyMs,
             Func<bool> aborted, string expectedCaptureId)
@@ -431,11 +440,24 @@ namespace StereoSplitter
                     }
                     // 同一条原始字节送进每路的延迟线; 延迟线之后各自按矩阵混音
                     // Feed 内部会跳过"正在单路重建"的那一路, 并保证不写进已拆掉的缓冲
+                    bool logFirstData = false;
                     lock (dispatchSync)
                     {
                         for (int i = 0; i < sinks.Count; i++) sinks[i].Feed(e.Buffer, e.BytesRecorded);
                         if (e.BytesRecorded > 0 && captureDecoder.BlockAlign > 0)
                             Interlocked.Add(ref captureFramesTotal, e.BytesRecorded / captureDecoder.BlockAlign);
+                        if (silentStartup && e.BytesRecorded > 0)
+                        {
+                            logFirstData = true;
+                            bool anyStillAwaiting = false;
+                            for (int i = 0; i < sinks.Count; i++)
+                            {
+                                if (!sinks[i].AwaitingAudio) continue;
+                                if (sinks[i].BufferedBytes > 0) sinks[i].SetAwaitingAudio(false);
+                                else anyStillAwaiting = true;
+                            }
+                            if (!anyStillAwaiting) silentStartup = false;
+                        }
                     }
                     if (e.BytesRecorded > 0)
                     {
@@ -452,7 +474,7 @@ namespace StereoSplitter
                                     : ""));
                         }
                     }
-                    if (silentStartup && e.BytesRecorded > 0 && Interlocked.Exchange(ref firstDataLogged, 1) == 0)
+                    if (logFirstData && Interlocked.Exchange(ref firstDataLogged, 1) == 0)
                         log("[启动] 音频流已就绪 (捕获源开始有数据)");
                 }
                 catch (Exception ex)
@@ -491,43 +513,48 @@ namespace StereoSplitter
             // 先取水位再修剪: 修剪会把快路压回目标值, 之后再判断就永远"达标"
             // 批245 (偏音审查): 在 dispatchSync 内原子完成全部路的 TrimToFill，
             // 保证所有输出在完全相同的捕获帧边界进入起播（0 帧偏差，精确保留各路延迟线差）。
+            // 批259: 静默启动判定与各路 SetAwaitingAudio(true) 也在同一 dispatchSync 临界区内原子落定，
+            // 消除“判定超时后、置标志前恰好收到首包捕获数据”的竞态窗口。
             var got = new int[sinks.Count];
+            bool allFill = true, anyEmpty = false;
+            StartOutcome outcome;
             lock (dispatchSync)
             {
                 for (int i = 0; i < sinks.Count; i++) got[i] = sinks[i].BufferedBytes;
                 for (int i = 0; i < sinks.Count; i++) sinks[i].TrimToFill();
+                for (int i = 0; i < sinks.Count; i++)
+                {
+                    if (got[i] < sinks[i].FillBytes) allFill = false;
+                    if (got[i] == 0) anyEmpty = true;
+                }
+                outcome = allFill ? StartOutcome.Ready
+                    : (anyEmpty ? StartOutcome.NoAudioYet : StartOutcome.Insufficient);
+                silentStartup = (outcome == StartOutcome.NoAudioYet);
+                if (silentStartup)
+                {
+                    for (int i = 0; i < sinks.Count; i++)
+                        if (ShouldStartAwaitingAudio(outcome, got[i]))
+                            sinks[i].SetAwaitingAudio(true);
+                }
             }
 
-            bool allFill = true, anyEmpty = false;
-            for (int i = 0; i < sinks.Count; i++)
+            if (outcome == StartOutcome.Ready)
             {
-                if (got[i] < sinks[i].FillBytes) allFill = false;
-                if (got[i] == 0) anyEmpty = true;
-            }
-
-            StartOutcome outcome;
-            if (allFill)
-            {
-                outcome = StartOutcome.Ready;
                 log("[启动] 预缓冲完成 (" + JoinPairs(specs, i => got[i].ToString()) + " 字节, 填充目标 " + fillTargetMs +
                     "ms / 时钟目标 " + targetMs + "ms / 档位 " + prebufferMs + "ms / 输出 " + outLatencyMs +
                     "ms / 总预估≈" + (targetMs + outLatencyMs + CaptureLatencyEstimateMs) +
                     "ms [捕获" + CaptureLatencyEstimateMs + "+内部" + targetMs + "+输出" + outLatencyMs + ", 不含USB/DAC])");
             }
-            else if (anyEmpty)
+            else if (outcome == StartOutcome.NoAudioYet)
             {
-                outcome = StartOutcome.NoAudioYet;
                 log("[警告] 捕获源 " + captureName + " 在 " + (maxWaitMs / 1000.0).ToString("0.0") +
                     " 秒内没有音频数据 (" + JoinPairs(specs, i => got[i].ToString()) + " 字节)，已按静音启动，播放声音后会自动补齐");
             }
             else
             {
-                outcome = StartOutcome.Insufficient;
                 log("[警告] 预缓冲不足 (" + JoinPairs(specs, i => got[i].ToString()) + " / 目标 " +
                     (sinks.Count > 0 ? sinks[0].FillBytes.ToString() : "0") + " 字节)，开头可能出现欠载");
             }
-
-            silentStartup = (outcome == StartOutcome.NoAudioYet);
             // R-03: maxGroupSize 是"单组成员数", 分组后它恒 ≤8 —— 只报它会在 9 台设备时
             // 写成"8 路共享", 与实际 9 路不符, 排障时误导。组数 >1 时把组数一并报出来。
             string clockText = groups.Count > 1

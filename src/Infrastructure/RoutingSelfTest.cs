@@ -121,7 +121,8 @@ namespace StereoSplitter
                 CaseBatch254Fixes,                 // 批254: P1-4 对称次声波 + P1-1/P1-2 2.1/四声道多声道源路由 + B2 同设备多卡口径统一
                 CaseBatch255DiffOnlyClockGroup,    // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
                 CaseBatch256LowFreqChirpFallback,  // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
-                CaseBatch257NativeLfeAndRebase     // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
+                CaseBatch257NativeLfeAndRebase,    // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
+                CaseBatch259SilentStartupPause     // 批259: 静默启动等待有效捕获数据前暂停低水位告警、平滑水位衰减与欠载计数
             };
 
             int aborted = 0;
@@ -5388,6 +5389,116 @@ namespace StereoSplitter
             double rebasedOff1 = g.GetMemberBaseOffset(1);
             Check("P2-2 重捕完成并锁定新相对基线 ≈ +0.10 (实测 " + rebasedOff1.ToString("0.000") + ")",
                 !g.IsMemberRebasing(1) && Math.Abs(rebasedOff1 - 0.10) < 0.02);
+        }
+
+        /// <summary>
+        /// 批259: 静默启动且尚未收到有效捕获数据前，暂停低水位告警、平滑水位衰减、时钟校正与欠载计数；
+        /// 收到有效数据退出等待态后恢复正常渲染，并在真实断流时照常计欠载与报低水位警告。
+        /// </summary>
+        static void CaseBatch259SilentStartupPause()
+        {
+            Begin("批259 静默启动等待态: 暂停低水位告警/平滑水位衰减/欠载计数 + 恢复后正常检测");
+
+            // 1) AudioEngine 启动判定纯函数
+            Check("NoAudioYet + 0 字节 → 进入等待态",
+                AudioEngine.ShouldStartAwaitingAudio(AudioEngine.StartOutcome.NoAudioYet, 0));
+            Check("NoAudioYet + 已有缓冲 → 不误暂停",
+                !AudioEngine.ShouldStartAwaitingAudio(AudioEngine.StartOutcome.NoAudioYet, 4096));
+            Check("Ready / Insufficient → 不进入等待态",
+                !AudioEngine.ShouldStartAwaitingAudio(AudioEngine.StartOutcome.Ready, 0)
+                && !AudioEngine.ShouldStartAwaitingAudio(AudioEngine.StartOutcome.Insufficient, 0));
+
+            // 2) 静默等待 4.5 秒（超过 2.56 秒低水位衰减阈值）: 0 告警、调节水位不衰减、0 欠载、0 ppm 漂移
+            const int sr = 48000;
+            const int ch = 1;
+            int targetFrames = sr * 100 / 1000; // 100ms = 4800 帧
+            var wf = WaveFormat.CreateIeeeFloatWaveFormat(sr, ch);
+            var ringL = new PcmRingBuffer(wf, 1000);
+            var ringR = new PcmRingBuffer(wf, 1000);
+            var logs = new List<string>();
+            Action<string> captureLog = delegate (string m) { lock (logs) logs.Add(m); };
+            var grp = new ClockGroup(targetFrames, sr, captureLog) { MemberCount = 2 };
+            var pL = new DriftCorrectingProvider(ringL, targetFrames, ch, 1, 0, captureLog, "6", 0, grp);
+            var pR = new DriftCorrectingProvider(ringR, targetFrames, ch, 1, 0, captureLog, "4", 1, grp);
+            pL.SetAwaitingAudio(true);
+            pR.SetAwaitingAudio(true);
+
+            var outBuf = new float[1024 * ch];
+            bool allZeroSilent = true;
+            for (int b = 0; b < 220; b++) // 220 * 21.3ms ≈ 4.7s
+            {
+                pL.Read(outBuf, 0, outBuf.Length);
+                for (int k = 0; k < outBuf.Length; k++) if (outBuf[k] != 0f) { allZeroSilent = false; break; }
+                pR.Read(outBuf, 0, outBuf.Length);
+                for (int k = 0; k < outBuf.Length; k++) if (outBuf[k] != 0f) { allZeroSilent = false; break; }
+            }
+            Check("静默等待 4.7s: 全程输出静音且活性计数递增",
+                allZeroSilent && pL.RenderedSamples > 0 && pR.RenderedSamples > 0);
+            Check("静默等待 4.7s: 不触发低水位告警 (日志数=" + logs.Count + ")",
+                logs.Count == 0);
+            Check("静默等待 4.7s: 平滑水位不衰减 (L=" + pL.RegulatedMs + "ms R=" + pR.RegulatedMs + "ms)",
+                pL.RegulatedMs == 100 && pR.RegulatedMs == 100);
+            Check("静默等待 4.7s: 不虚增欠载计数 (L=" + pL.UnderrunSamples + " R=" + pR.UnderrunSamples + ")",
+                pL.UnderrunSamples == 0 && pR.UnderrunSamples == 0);
+            Check("静默等待 4.7s: 不驱动时钟校正环也不提前锁基线",
+                !grp.BaselineLocked && Math.Abs(pL.RatioPpm) < 1e-6 && Math.Abs(pR.RatioPpm) < 1e-6);
+
+            // 3) 收到足额有效数据并退出等待态 → 直接正常出声、0 欠载、0 告警
+            var feedFloats = new float[targetFrames * ch];
+            for (int i = 0; i < feedFloats.Length; i++) feedFloats[i] = 0.25f;
+            var feedBytes = new byte[feedFloats.Length * 4];
+            Buffer.BlockCopy(feedFloats, 0, feedBytes, 0, feedBytes.Length);
+            ringL.AddSamples(feedBytes, 0, feedBytes.Length);
+            ringR.AddSamples(feedBytes, 0, feedBytes.Length);
+            pL.SetAwaitingAudio(false);
+            pR.SetAwaitingAudio(false);
+
+            var chunkBytes = new byte[1024 * ch * 4];
+            Buffer.BlockCopy(feedFloats, 0, chunkBytes, 0, chunkBytes.Length);
+            float maxAbsOut = 0f;
+            for (int b = 0; b < 10; b++)
+            {
+                pL.Read(outBuf, 0, outBuf.Length);
+                for (int k = 0; k < outBuf.Length; k++) { float a = Math.Abs(outBuf[k]); if (a > maxAbsOut) maxAbsOut = a; }
+                pR.Read(outBuf, 0, outBuf.Length);
+                ringL.AddSamples(chunkBytes, 0, chunkBytes.Length);
+                ringR.AddSamples(chunkBytes, 0, chunkBytes.Length);
+            }
+            Check("收到数据退出等待态后正常出声且 0 欠载/0 告警 (peak=" + maxAbsOut.ToString("0.00") + ")",
+                maxAbsOut > 0.2f && pL.UnderrunSamples == 0 && pR.UnderrunSamples == 0 && logs.Count == 0);
+
+            // 4) 首包不足 95% 时退出等待态 → 自动进入 holding 攒齐水位而非立刻啃空首包
+            var ringSmall = new PcmRingBuffer(wf, 1000);
+            var pSmall = new DriftCorrectingProvider(ringSmall, targetFrames, ch, 0, 0, null, "S", 0, null);
+            pSmall.SetAwaitingAudio(true);
+            pSmall.Read(outBuf, 0, outBuf.Length);
+            var smallChunk = new byte[sr * 30 / 1000 * ch * 4]; // 30ms < 95ms
+            Buffer.BlockCopy(feedFloats, 0, smallChunk, 0, smallChunk.Length);
+            ringSmall.AddSamples(smallChunk, 0, smallChunk.Length);
+            pSmall.SetAwaitingAudio(false);
+            pSmall.Read(outBuf, 0, outBuf.Length);
+            bool heldSilence = true;
+            for (int k = 0; k < outBuf.Length; k++) if (outBuf[k] != 0f) { heldSilence = false; break; }
+            int keptAfterHoldMs = pSmall.BufferedMs;
+            // 补足到 >95% 后释放输出
+            ringSmall.AddSamples(feedBytes, 0, feedBytes.Length);
+            pSmall.Read(outBuf, 0, outBuf.Length);
+            float resumedPeak = 0f;
+            for (int k = 0; k < outBuf.Length; k++) { float a = Math.Abs(outBuf[k]); if (a > resumedPeak) resumedPeak = a; }
+            Check("首包仅 30ms 退出等待态时先保水 holding，补满后正常淡入出声 (kept=" + keptAfterHoldMs + "ms peak=" + resumedPeak.ToString("0.00") + ")",
+                heldSilence && keptAfterHoldMs >= 25 && resumedPeak > 0.2f);
+
+            // 5) 退出等待态后发生真实断流 → 正常计欠载、平滑水位衰减并触发低水位告警
+            for (int b = 0; b < 220; b++)
+            {
+                pL.Read(outBuf, 0, outBuf.Length);
+                pR.Read(outBuf, 0, outBuf.Length);
+            }
+            bool sawLowWarn = false;
+            for (int i = 0; i < logs.Count; i++)
+                if (logs[i] != null && logs[i].IndexOf("缓冲水位偏低", StringComparison.Ordinal) >= 0) { sawLowWarn = true; break; }
+            Check("播放中途真实断流仍正常计欠载、衰减水位并触发低水位告警 (L=" + pL.RegulatedMs + "ms ur=" + pL.UnderrunSamples + ")",
+                pL.UnderrunSamples > 0 && pR.UnderrunSamples > 0 && pL.RegulatedMs < 30 && sawLowWarn);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

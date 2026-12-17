@@ -92,6 +92,10 @@ namespace StereoSplitter
         int starveStreak;
         bool lowWarned;
         int lastLowWarnTick;
+        // 批259: 静默启动且尚未收到有效捕获数据前的等待态 —— 期间仅输出静音，
+        // 暂停平滑水位衰减、低水位告警、时钟校正与欠载计数，避免无音源起播误报 USB 链路警告与虚增欠载。
+        volatile bool awaitingAudio;
+        bool resumeHoldPending;
         long renderedSamples;
         long trims;                       // 累计削峰次数 (看门狗据此区分"偶发抖动"与"设备真的跟不上")
         int lastTrimTick;
@@ -233,6 +237,15 @@ namespace StereoSplitter
         /// <summary>调节水位: 校正环实际调节的那个量 (2.1s 低通后的水位, 单位 ms)。</summary>
         public int RegulatedMs { get { return smoothedMs; } }
 
+        /// <summary>批259: 是否处于静默启动且尚未收到有效捕获数据的等待态。</summary>
+        public bool AwaitingAudio { get { return awaitingAudio; } }
+
+        /// <summary>批259: 切换静默启动等待态（音频线程在 Read/UpdateRatio 中无锁读取）。</summary>
+        public void SetAwaitingAudio(bool awaiting)
+        {
+            awaitingAudio = awaiting;
+        }
+
         /// <summary>共享组同步削峰被"余量不足"阻塞的持续毫秒数 (0 = 未阻塞 / 独立组恒 0)。
         /// 看门狗据此识别"消费速率失衡"(一路慢一路快), 提前整组重建。</summary>
         public int TrimBlockedMs { get { return group != null ? group.TrimBlockedMs : 0; } }
@@ -359,6 +372,36 @@ namespace StereoSplitter
                 }
                 float gm = g * m * linkGain;
                 int baseIdx = offset + f * ch;
+
+                // 批259: 静默启动且尚未收到有效捕获数据前 —— 仅输出静音（保持输出线程活性计数），
+                // 暂停欠载计数、平滑水位衰减、低水位告警与时钟校正。
+                if (awaitingAudio)
+                {
+                    resumeHoldPending = true;
+                    fadeIn = 0f;
+                    for (int c = 0; c < ch; c++)
+                    {
+                        float lo = lastOut[c] * decayCoef;
+                        if (lo > -1e-5f && lo < 1e-5f) lo = 0f;
+                        lastOut[c] = lo;
+                        samples[baseIdx + c] = lo;
+                        sqAcc += lo * lo; nAcc++;
+                    }
+                    continue;
+                }
+                if (resumeHoldPending)
+                {
+                    resumeHoldPending = false;
+                    if (count < 5) Fill();
+                    // 刚结束静默等待时若缓冲尚未攒到 95%，进入标准 holding + 呈现门等待齐步，
+                    // 避免首包 30ms 被立刻啃空触发开头卡顿；若已 ≥95% 则直接无欠载起播。
+                    if (!holding && FramesBuffered < targetSamples * 0.95)
+                    {
+                        holding = true;
+                        starveStreak = 0;
+                        if (group != null) group.NotifyHolding(memberId, true);
+                    }
+                }
 
                 if (count < 5 || holding)
                 {
@@ -545,6 +588,9 @@ namespace StereoSplitter
 
         void UpdateRatio()
         {
+            // 批259: 静默启动等待有效捕获数据期间暂停平滑水位衰减、低水位告警与时钟校正。
+            if (awaitingAudio) return;
+
             // 堆积过深 → 先就地削峰, 再把削峰后的真实水位喂给校正环。
             // 这条路径取代了以往"等看门狗判定链路中断 → 重建整条链路"的处理:
             // 设备短暂不消费属于可自愈的瞬态, 不该用 1 秒静音去换。
