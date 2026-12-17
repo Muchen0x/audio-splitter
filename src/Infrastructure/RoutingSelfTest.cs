@@ -129,7 +129,8 @@ namespace StereoSplitter
                 CaseBatch263DiffTrimTieredAndHoldDecay, // 批263: 分级差模上限防排空 + 平滑回缩 + holding 积分退避
                 CaseBatch264MainLoopPiAndFastEmergency, // 批264: 主环 PI 消共模静差与抗饱和 + 应急差模上限快进慢退
                 CaseBatch265ColdStartAutoRetry,    // 批265: O9 蓝牙/休眠端点冷启动自动补测判据与收敛闭环
-                CaseBatch266DiffOnlySafeTrim       // 批266: O5 仅差模成员安全跨组同步削峰与单路削峰重捕基线
+                CaseBatch266DiffOnlySafeTrim,      // 批266: O5 仅差模成员安全跨组同步削峰与单路削峰重捕基线
+                CaseBatch267GroupDelaySuggestionComp // 批267: D5/O3 2.1 关闭主声道高通时群延迟差自动计入延迟建议
             };
 
             int aborted = 0;
@@ -6133,6 +6134,45 @@ namespace StereoSplitter
             }
             Check("T3: NotifySingleTrim 清零积分并触发基线重捕，稳态后自动完成重捕",
                 grp2.BaselineLocked && rebasingNow && Math.Abs(intAfterTrim) < 1e-6 && !grp2.IsMemberRebasing(2));
+        }
+
+        /// <summary>
+        /// 批267 (D5/O3): 2.1 分频器群延迟自动计入延迟校准建议补偿 —— 对称主高通时零改变，
+        /// 关闭主声道高通时自动为主声道补齐低音路 ~4.5~5.5ms 运行态群延迟差。
+        /// </summary>
+        static void CaseBatch267GroupDelaySuggestionComp()
+        {
+            Begin("批267 2.1 分频器群延迟差自动计入延迟校准建议 (D5/O3)");
+
+            var rolesSym = new[] { ChannelFilterRole.MainHpf, ChannelFilterRole.SubLpf };
+            var rolesNoHpf = new[] { ChannelFilterRole.Bypass, ChannelFilterRole.SubLpf };
+            var xoSym = CrossoverSettings.Default; // 100Hz LR4 + MainHpf + 40Hz Subsonic
+            var xoNoHpf = new CrossoverSettings(true, 100, false, false, false, 3); // 100Hz 纯 LR4，主未开高通 (约 4.50ms)
+
+            // T1: 默认对称主高通时主/低群延迟严格相等，建议值不受任何影响
+            int[] sSym = LatencyCalibrationForm.ComputeGroupDelayCompensatedSuggestionsTenthMs(
+                new[] { 50.0, 50.0 }, rolesSym, xoSym, 48000);
+            Check("T1: 对称 2.1 主/低群延迟自动抵消，同延迟设备建议仍为 0.0 / 0.0 ms",
+                sSym[0] == 0 && sSym[1] == 0);
+
+            // T2: 关闭主声道高通、硬件同延迟 50ms -> 主声道自动建议补 4.5ms (45)
+            int[] sNoHpfEq = LatencyCalibrationForm.ComputeGroupDelayCompensatedSuggestionsTenthMs(
+                new[] { 50.0, 50.0 }, rolesNoHpf, xoNoHpf, 48000);
+            Check("T2: 未开主高通且硬件同延迟时主声道自动补齐 4.5ms 群延迟 (实得 " + (sNoHpfEq[0] / 10.0).ToString("0.0") + " / " + (sNoHpfEq[1] / 10.0).ToString("0.0") + "ms)",
+                Math.Abs(sNoHpfEq[0] - 45) <= 1 && sNoHpfEq[1] == 0);
+
+            // T3: 未开主高通且低音硬件快 2.0ms (主 50ms / 低 48ms) -> 叠加 4.5ms 后低音等效 52.5ms，主声道自动补 2.5ms (25)
+            int[] sNoHpfFastSub = LatencyCalibrationForm.ComputeGroupDelayCompensatedSuggestionsTenthMs(
+                new[] { 50.0, 48.0 }, rolesNoHpf, xoNoHpf, 48000);
+            Check("T3: 低音硬件快 2.0ms 叠加 4.5ms 群延迟后主声道自动补 2.5ms (实得 " + (sNoHpfFastSub[0] / 10.0).ToString("0.0") + " / " + (sNoHpfFastSub[1] / 10.0).ToString("0.0") + "ms)",
+                Math.Abs(sNoHpfFastSub[0] - 25) <= 1 && sNoHpfFastSub[1] == 0);
+
+            // T4: 分频关闭时零补偿，且未开主高通日志文案明确标注自动计入补偿
+            int[] sOff = LatencyCalibrationForm.ComputeGroupDelayCompensatedSuggestionsTenthMs(
+                new[] { 50.0, 50.0 }, rolesNoHpf, CrossoverSettings.Disabled, 48000);
+            string note = LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoNoHpf, 48000, true);
+            Check("T4: 分频关闭时零补偿且非对称日志标注「已自动计入延迟建议补偿」",
+                sOff[0] == 0 && sOff[1] == 0 && note != null && note.IndexOf("已自动计入延迟建议补偿", StringComparison.Ordinal) >= 0);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

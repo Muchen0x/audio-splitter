@@ -2640,8 +2640,50 @@ namespace StereoSplitter
         /// 标"读数不稳, 建议重测"; 可信路不足 2 条时不产建议, 原因写进报告 (不再说
         /// "本来就一致")。</para>
         /// </summary>
+        /// <summary>
+        /// 批267 (D5/O3): 计算指定声道在 2.1 分频运行态下的确定性滤波器群延迟 (ms)。
+        /// 默认开启主声道高通时主/低相等自动抵消；关闭主声道高通时低音路多出 ~4.5~5.5ms，
+        /// 将其计入等效到达延迟可使建议值自动补齐分频点运行态时间对齐。
+        /// </summary>
+        internal static double RuntimeGroupDelayMsForLane(ChannelFilterRole role, CrossoverSettings xo, int sampleRate)
+        {
+            if (xo == null || !xo.Enabled) return 0.0;
+            int sr = sampleRate > 1000 ? sampleRate : 48000;
+            if (role == ChannelFilterRole.SubLpf)
+                return ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.SubLpf, sr, xo, xo.CutoffHz);
+            if (role == ChannelFilterRole.MainHpf && xo.MainHpf)
+                return ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.MainHpf, sr, xo, xo.CutoffHz);
+            return 0.0;
+        }
+
+        /// <summary>批267 (D5/O3): 纯函数计算叠加分频器运行态群延迟后的建议延迟数组 (0.1ms)，供自检断言。</summary>
+        internal static int[] ComputeGroupDelayCompensatedSuggestionsTenthMs(IList<double> measuredMs,
+            IList<ChannelFilterRole> roles, CrossoverSettings xo, int sampleRate)
+        {
+            int n = measuredMs != null ? measuredMs.Count : 0;
+            var outTenth = new int[n];
+            if (n < 2 || roles == null || roles.Count != n) return outTenth;
+            bool hasSub = false;
+            for (int i = 0; i < n; i++) if (roles[i] == ChannelFilterRole.SubLpf) { hasSub = true; break; }
+            bool applyGd = xo != null && xo.Enabled && hasSub;
+            var eff = new double[n];
+            double maxRef = double.MinValue;
+            for (int i = 0; i < n; i++)
+            {
+                eff[i] = measuredMs[i] + (applyGd ? RuntimeGroupDelayMsForLane(roles[i], xo, sampleRate) : 0.0);
+                if (eff[i] > maxRef) maxRef = eff[i];
+            }
+            for (int i = 0; i < n; i++) outTenth[i] = SuggestedDelayTenthMs(eff[i], maxRef);
+            return outTenth;
+        }
+
         void ComputeSuggestions()
         {
+            CrossoverSettings xoCur = currentCrossover != null ? currentCrossover() : null;
+            int srCur = currentCaptureRate != null ? currentCaptureRate() : 0;
+            if (srCur <= 1000) srCur = 48000;
+            bool applyGd = xoCur != null && xoCur.Enabled && HasActiveSubLane(lanes);
+
             double maxRef = double.MinValue;
             int valid = 0, flaky = 0, measured = 0;
             for (int i = 0; i < lanes.Count; i++)
@@ -2661,7 +2703,8 @@ namespace StereoSplitter
                 }
                 l.QualityNote = null;
                 valid++;
-                if (l.MeasuredMs > maxRef) maxRef = l.MeasuredMs;
+                double effMs = l.MeasuredMs + (applyGd ? RuntimeGroupDelayMsForLane(l.FilterRole, xoCur, srCur) : 0.0);
+                if (effMs > maxRef) maxRef = effMs;
             }
             suggestSkipNote = null;
             if (valid < 2)
@@ -2674,10 +2717,11 @@ namespace StereoSplitter
             {
                 CalibLane l = lanes[i];
                 if (double.IsNaN(l.MeasuredMs) || l.QualityNote != null) continue;
-                l.SuggestedTenthMs = SuggestedDelayTenthMs(l.MeasuredMs, maxRef);
+                double effMs = l.MeasuredMs + (applyGd ? RuntimeGroupDelayMsForLane(l.FilterRole, xoCur, srCur) : 0.0);
+                l.SuggestedTenthMs = SuggestedDelayTenthMs(effMs, maxRef);
                 l.HasSuggestion = true;
                 // 夹取提示: 补偿超上限时残余错位必须说出来 (按当前量程不可达, 防将来放大量程)
-                double raw = maxRef - l.MeasuredMs;
+                double raw = maxRef - effMs;
                 if (raw > 2000)
                     l.QualityNote = "超出可补偿范围 (需补 " + raw.ToString("0") + "ms), 仍有 " +
                         (raw - 2000).ToString("0") + "ms 错位";
@@ -3001,7 +3045,7 @@ namespace StereoSplitter
             if (Math.Abs(subMs - mainMs) < 0.05)
                 return string.Format("分频器群延迟（@{0}Hz）：主/低两路各约 {1:0.2} ms（对称已抵消，不影响相对时间对齐）。",
                     xo.CutoffHz, subMs);
-            return string.Format("分频器群延迟（@{0}Hz）：低音路约 {1:0.2} ms、主声道未开高通（0.00 ms），运行态相对差约 {2:0.2} ms（建议开启「主声道高通」以保持相位对称）。",
+            return string.Format("分频器群延迟（@{0}Hz）：低音路约 {1:0.2} ms、主声道未开高通（0.00 ms），运行态相对差约 {2:0.2} ms（已自动计入延迟建议补偿；也可开启「主声道高通」以保持相位对称）。",
                 xo.CutoffHz, subMs, subMs - mainMs);
         }
 

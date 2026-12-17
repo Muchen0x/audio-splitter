@@ -7,6 +7,13 @@
 
 ### 新增
 
+- **2.1 非对称分频器群延迟自动计入延迟校准建议（批267 / D5、O3）**：在 `LatencyCalibrationForm`
+  中新增 `RuntimeGroupDelayMsForLane` 与 `ComputeGroupDelayCompensatedSuggestionsTenthMs`，并在
+  `ComputeSuggestions` 中自动叠加各路在分频点处的运行态滤波器群延迟：默认开启「主声道高通」时主/低
+  群延迟相等自动抵消（零改变）；关闭「主声道高通」时自动将低音路多出的 `~4.5~5.5 ms` 运行态群延迟
+  计入等效到达时间并补偿到主声道延迟建议，消除分频区隐性相位错位。新增自检
+  `CaseBatch267GroupDelaySuggestionComp`（自检升至 92 项）
+
 - **2.1 低音/仅差模成员安全跨组同步削峰与基线重捕（批266 / O5）**：在 `ClockGroup` 中新增
   `TrySyncTrimForDiffOnly` 与 `NotifySingleTrim`，并在 `DriftCorrectingProvider.TrimOverfill`
   接入：当仅差模成员（如 2.1 低音路、四声道/5.1 从路）缓冲堆积时，若全组活跃成员均有高于
