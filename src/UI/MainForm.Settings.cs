@@ -259,10 +259,25 @@ namespace StereoSplitter
                 volSyncing = false;
             }
 
-            // 存量设置音量为0 → 补勾静音 (与拖到0自动静音规则一致)
-            if (volMaster.Value == 0) btnMuteMaster.Muted = true;
-            for (int i = 0; i < models.Count; i++)
-                if (models[i].Volume == 0) models[i].Mute = true;
+            // 存量设置音量为0 → 补勾静音 (与拖到0自动静音规则一致；批260 同步卡片 UI 控件避免与模型脱节)
+            volSyncing = true;
+            try
+            {
+                if (volMaster.Value == 0) btnMuteMaster.Muted = true;
+                for (int i = 0; i < models.Count; i++)
+                {
+                    if (models[i].Volume == 0)
+                    {
+                        models[i].Mute = true;
+                        if (i < cards.Count && cards[i] != null && !cards[i].btnMute.Muted)
+                            cards[i].btnMute.Muted = true;
+                    }
+                }
+            }
+            finally
+            {
+                volSyncing = false;
+            }
 
             if (any)
                 Log("[初始化] 设置已加载: 主=" + volMaster.Value + "%/" + (btnMuteMaster.Muted ? "静音" : "开") +

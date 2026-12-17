@@ -1301,6 +1301,9 @@ namespace StereoSplitter
                     curDb = double.NaN;
                     maxDb = 0;
                 }
+                int rowGainPct;
+                bool rowGainInconsistent;
+                LaneRouting.ResolveCalibRowGain(models, id, out rowGainPct, out rowGainInconsistent);
                 list.Add(new CalibLane
                 {
                     DeviceId = id,
@@ -1317,6 +1320,9 @@ namespace StereoSplitter
                     VolumeCurrentDb = curDb,
                     VolumeMaxDb = maxDb,
                     FineTrimDb = cards[eff].Model.FineTrimDb,
+                    // 批260 (审查 D6): 带出多声道行增益状态，校准计算时补回行衰减或在行增益不一致时拒判
+                    RowGainPercent = rowGainPct,
+                    RowGainInconsistent = rowGainInconsistent,
                     // 批244 (审查 C3 + 2.1 分频响度): 带出静音状态与分频角色
                     Muted = CalibLaneMuted(id),
                     FilterRole = CalibLaneFilterRole(id)
@@ -1900,12 +1906,25 @@ namespace StereoSplitter
         void OnCardVolumeScrolled(OutputCardControl card, bool isSlot)
         {
             if (volSyncing) return;
-            // 批246 (P1-3): 用户手动拖动主音量滑条时自动清零校准期留下的数字残差细调，避免隐蔽衰减残留。
+            // 批246 (P1-3) / 批260: 用户手动拖动主音量滑条时自动清零同设备全部卡片的校准数字残差细调，
+            // 与 ApplyCalibratedVolume 同设备多卡同步写入保持对称，避免末卡残留隐蔽衰减。
             bool clearedTrim = false;
-            if (!isSlot && card.Model.FineTrimDb < -0.001)
+            if (!isSlot)
             {
-                card.Model.FineTrimDb = 0.0;
-                clearedTrim = true;
+                string devId = card.Model.DeviceId;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    OutputCardModel cm = cards[i].Model;
+                    if (cm == null) continue;
+                    bool sameCard = ReferenceEquals(cards[i], card);
+                    bool sameDev = !string.IsNullOrEmpty(devId)
+                        && string.Equals(cm.DeviceId, devId, StringComparison.Ordinal);
+                    if ((sameCard || sameDev) && cm.FineTrimDb < -0.001)
+                    {
+                        cm.FineTrimDb = 0.0;
+                        clearedTrim = true;
+                    }
+                }
             }
             // 主滑条 = 设备端点音量; 行滑条 = 混音增益 (端点音量是设备级单值, 分不了声道)
             var b = (bindings != null) ? bindings.SinkOf(card.Model.DeviceId) : null;

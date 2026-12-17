@@ -84,9 +84,9 @@ namespace StereoSplitter.Infrastructure
                         settings.GetInt(pk + "RowCountOverride", 0)));
                         if (m.Slots.Count == 0) m.Slots.Add(new ChannelSlot { ChannelKey = "FL", Volume = 100 });
                     }
-                    else
+                    else if (m.Slots.Count == 0)
                     {
-                        // 旧 ini (没有 Multi/Ch*): 一路 = 一张单声道卡片, 同设备的会在 Normalize 里合并
+                        // 批260: 仅旧 ini (没有 Multi/Ch*) 回退合成单行，避免新版写出 ChCount=1 后重复追加第 2 行
                         m.Slots.Add(new ChannelSlot
                         {
                             ChannelKey = channel,

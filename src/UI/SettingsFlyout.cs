@@ -502,6 +502,7 @@ namespace StereoSplitter
             tips.Active = false;
             menu.Closed += (s, e) =>
             {
+                if (IsDisposed) return;
                 AutoClose = true;
                 tips.Active = true;
                 RefreshCrossoverValue();
@@ -1178,7 +1179,7 @@ namespace StereoSplitter
                 () => ApplyNext(ToggleMainHpf(Cur())));
             AddRow(MenuRow.IconKind.Subsonic, "低音 40Hz 保护", null,
                 () => { CrossoverSettings s = Cur(); return s.Enabled && s.SubsonicHpf; }, false,
-                "给低音通道串联 40Hz 高通，切掉普通全频音箱无法还原的超低频，减少浑浊与过载失真。",
+                "对主/低音通道对称串联 40Hz 高通，切掉普通全频音箱无法还原的超低频，同时保持分频区相位与群延迟对称。",
                 () => ApplyNext(ToggleSubsonic(Cur())));
             AddRow(MenuRow.IconKind.Phase, "低音反相 (180°)", null,
                 () => { CrossoverSettings s = Cur(); return s.Enabled && s.InvertSubPolarity; }, false,
@@ -1244,6 +1245,7 @@ namespace StereoSplitter
             tips.Active = false;   // 二级菜单期间禁掉本面板行的悬停气泡，防抢鼠标
             menu.Closed += (s, e) =>
             {
+                if (IsDisposed) return;
                 AutoClose = true;
                 tips.Active = true;
                 RefreshRows();
@@ -1338,7 +1340,7 @@ namespace StereoSplitter
                     "不叠加低音数字补偿：适合低音箱本身灵敏度较高或自带独立低音功放旋钮时。",
                     new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 0)),
                 new CrossoverOptionMenu.Option("低音增益 +3 dB (推荐)", s.Enabled && s.SubGainDb == 3,
-                    "抵消立体声上混 0.35L+0.35R 的 -3.1dB 历史衰减，让开启分频后的低音端回到满幅基准。",
+                    "抵消立体声上混 0.35L+0.35R 的 -3.1dB 历史衰减，让开启分频后的低音端回到满幅基准（真 5.1/LFE 源会自动扣除该上混基准补偿）。",
                     new CrossoverSettings(true, s.CutoffHz, s.MainHpf, s.SubsonicHpf, s.InvertSubPolarity, 3)),
                 new CrossoverOptionMenu.Option("低音增益 +6 dB", s.Enabled && s.SubGainDb == 6,
                     "补足单只低音箱接管双声道低频时的量感缺口，适合普通全频音箱当低音端。",

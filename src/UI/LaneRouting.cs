@@ -121,6 +121,46 @@ namespace StereoSplitter
             return list;
         }
 
+        /// <summary>
+        /// 批260 (审查 D6): 汇总某台输出设备在所有卡片上生效的矩阵行增益。
+        /// 单声道卡片的矩阵行增益恒为 100%（不读取 Slot.Volume）；多声道卡片收集所有非空有效行的
+        /// <see cref="ChannelSlot.Volume"/>。若有效行增益全部一致，返回该值且 <paramref name="inconsistent"/>=false；
+        /// 若存在不同值，则 <paramref name="inconsistent"/>=true（设备级主音量无法同时平衡不同增益的行）。
+        /// </summary>
+        public static void ResolveCalibRowGain(IList<OutputCardModel> cards, string deviceId,
+            out int rowGainPercent, out bool inconsistent)
+        {
+            rowGainPercent = 100;
+            inconsistent = false;
+            if (cards == null || string.IsNullOrEmpty(deviceId)) return;
+
+            bool hasAny = false;
+            int first = 100;
+            for (int i = 0; i < cards.Count; i++)
+            {
+                OutputCardModel m = cards[i];
+                if (m == null || !string.Equals(m.DeviceId, deviceId, StringComparison.Ordinal)) continue;
+                if (!m.Multi)
+                {
+                    ChannelSlot s0 = (m.Slots != null && m.Slots.Count > 0) ? m.Slots[0] : null;
+                    if (s0 == null || string.IsNullOrEmpty(s0.ChannelKey)) continue;
+                    if (!hasAny) { hasAny = true; first = 100; }
+                    else if (first != 100) { inconsistent = true; rowGainPercent = 100; return; }
+                    continue;
+                }
+                if (m.Slots == null) continue;
+                for (int s = 0; s < m.Slots.Count; s++)
+                {
+                    ChannelSlot slot = m.Slots[s];
+                    if (slot == null || string.IsNullOrEmpty(slot.ChannelKey)) continue;
+                    int v = Math.Max(0, Math.Min(100, slot.Volume));
+                    if (!hasAny) { hasAny = true; first = v; }
+                    else if (v != first) { inconsistent = true; rowGainPercent = 100; return; }
+                }
+            }
+            if (hasAny) rowGainPercent = first;
+        }
+
         // ---------------------------------------------------------------- 合并同设备卡片
 
         /// <summary>

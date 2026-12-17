@@ -127,6 +127,10 @@ namespace StereoSplitter
         public bool Clipped;
         /// <summary>批246 (P1-3): 本路当前生效的数字残差细调 (dB, ∈ [-6, 0])，用于二次校准对齐基线。</summary>
         public double FineTrimDb;
+        /// <summary>批260 (审查 D6): 多声道卡片各有效声道行的一致行增益百分比 (0~100; 单声道卡恒为 100)。</summary>
+        public int RowGainPercent = 100;
+        /// <summary>批260 (审查 D6): 同设备多声道卡片的有效声道行增益互不一致，设备级主音量无法同时平衡。</summary>
+        public bool RowGainInconsistent;
         /// <summary>批244 (审查 C3): 卡片当前是否已静音 —— 已静音的路不参与响度平衡基准、不被自动解除静音。</summary>
         public bool Muted;
         /// <summary>批244: 该路在 2.1/多声道低音管理中的分频角色 (Bypass / MainHpf / SubLpf)。</summary>
@@ -2398,11 +2402,20 @@ namespace StereoSplitter
 
         internal static double EffectiveDb(double measuredDb, int volPercent, bool endpointCarrier, double fineTrimDb)
         {
+            return EffectiveDb(measuredDb, volPercent, endpointCarrier, fineTrimDb, 100);
+        }
+
+        /// <summary>批260 (审查 D6): 计入一致行增益 (<paramref name="rowGainPercent"/>) 的有效响度。</summary>
+        internal static double EffectiveDb(double measuredDb, int volPercent, bool endpointCarrier,
+            double fineTrimDb, int rowGainPercent)
+        {
             if (double.IsNaN(measuredDb) || double.IsInfinity(measuredDb)) return double.NaN;
             double trim = Infrastructure.LaneSettingsCodec.ClampFineTrimDb(fineTrimDb);
-            if (endpointCarrier) return measuredDb + trim;
+            int rg = Math.Max(1, Math.Min(100, rowGainPercent));
+            double rowDb = rg < 100 ? 20.0 * Math.Log10(rg / 100.0) : 0.0;
+            if (endpointCarrier) return measuredDb + rowDb + trim;
             double g = Math.Max(1, Math.Min(100, volPercent)) / 100.0;
-            return measuredDb + 20.0 * Math.Log10(g) + trim;
+            return measuredDb + 20.0 * Math.Log10(g) + rowDb + trim;
         }
 
         /// <summary>
@@ -2733,6 +2746,8 @@ namespace StereoSplitter
             if (l.SpreadDb > MaxVolumeTakeSpreadDb) { skipReason = "响度不稳"; return false; }
             if (l.Clipped) { skipReason = "扫频削顶"; return false; }
             if (l.CurrentVolumePercent <= 0) { skipReason = "音量为0%"; return false; }
+            if (l.RowGainInconsistent) { skipReason = "各声道行增益不一致"; return false; }
+            if (l.RowGainPercent <= 0) { skipReason = "行增益为0%"; return false; }
             return true;
         }
 
@@ -2819,7 +2834,7 @@ namespace StereoSplitter
                 }
 
                 double rawLevelDb = usedBandLoudness ? l.BandLevelDb : l.MeasuredDb;
-                db[i] = EffectiveDb(rawLevelDb, l.CurrentVolumePercent, l.VolumeIsEndpoint, l.FineTrimDb);
+                db[i] = EffectiveDb(rawLevelDb, l.CurrentVolumePercent, l.VolumeIsEndpoint, l.FineTrimDb, l.RowGainPercent);
             }
 
             double[] delta;

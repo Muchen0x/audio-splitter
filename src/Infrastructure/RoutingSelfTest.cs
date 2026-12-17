@@ -122,7 +122,8 @@ namespace StereoSplitter
                 CaseBatch255DiffOnlyClockGroup,    // 批255: P1-3 2.1 LFE / 四声道 / 5.1 仅差模共享时钟组
                 CaseBatch256LowFreqChirpFallback,  // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
                 CaseBatch257NativeLfeAndRebase,    // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
-                CaseBatch259SilentStartupPause     // 批259: 静默启动等待有效捕获数据前暂停低水位告警、平滑水位衰减与欠载计数
+                CaseBatch259SilentStartupPause,    // 批259: 静默启动等待有效捕获数据前暂停低水位告警、平滑水位衰减与欠载计数
+                CaseBatch260UiAndConfigFixes       // 批260: 单声道 ini 解码防重复行 + D6 多声道行增益纳入响度平衡与拒判
             };
 
             int aborted = 0;
@@ -5499,6 +5500,110 @@ namespace StereoSplitter
                 if (logs[i] != null && logs[i].IndexOf("缓冲水位偏低", StringComparison.Ordinal) >= 0) { sawLowWarn = true; break; }
             Check("播放中途真实断流仍正常计欠载、衰减水位并触发低水位告警 (L=" + pL.RegulatedMs + "ms ur=" + pL.UnderrunSamples + ")",
                 pL.UnderrunSamples > 0 && pR.UnderrunSamples > 0 && pL.RegulatedMs < 30 && sawLowWarn);
+        }
+
+        /// <summary>
+        /// 批260: 单声道 ini 往返不再双份追加 ChannelSlot + D6 多声道行增益纳入响度平衡与不一致拒判。
+        /// </summary>
+        static void CaseBatch260UiAndConfigFixes()
+        {
+            Begin("批260 单声道 ini 解码去重 + D6 多声道行增益平衡与拒判");
+
+            // 1) LaneSettingsCodec Encode → Decode 单声道卡片往返: 仅 1 个 Slot，不双份追加
+            var store = new SettingsStore(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "st_260_unused.ini"));
+            var monoOrig = new OutputCardModel { DeviceId = "dev-mono", Volume = 80, Multi = false };
+            monoOrig.Slots.Add(new ChannelSlot { ChannelKey = "FL", Volume = 100 });
+            var encodedModels = new List<OutputCardModel> { monoOrig };
+            LaneSettingsCodec.Encode(store, encodedModels);
+            var decoded = new List<OutputCardModel>();
+            LaneSettingsCodec.Decode(store, decoded);
+            Check("单声道卡片 Encode→Decode 仅保留 1 个 Slot (count=" + (decoded.Count > 0 ? decoded[0].Slots.Count : -1) + ")",
+                decoded.Count == 1 && !decoded[0].Multi && decoded[0].Slots.Count == 1
+                && decoded[0].Slots[0].ChannelKey == "FL" && decoded[0].Volume == 80);
+
+            // 2) 老版无 ChCount 的单声道 ini 仍能回退合成 1 个 Slot
+            var legacyStore = new SettingsStore(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "st_260_legacy.ini"));
+            legacyStore.Put("OutCount", "1");
+            legacyStore.Put("Out0.DeviceId", "dev-old");
+            legacyStore.Put("Out0.Channel", "FR");
+            legacyStore.Put("Out0.Volume", "75");
+            var legacyDecoded = new List<OutputCardModel>();
+            LaneSettingsCodec.Decode(legacyStore, legacyDecoded);
+            Check("老版无 ChCount 的单声道 ini 仍回退生成 1 个 Slot",
+                legacyDecoded.Count == 1 && !legacyDecoded[0].Multi && legacyDecoded[0].Slots.Count == 1
+                && legacyDecoded[0].Slots[0].ChannelKey == "FR" && legacyDecoded[0].Slots[0].Volume == 75);
+
+            // 3) D6: LaneRouting.ResolveCalibRowGain 判定单声道 / 一致多声道 / 不一致多声道 / 含空行
+            var cards = new List<OutputCardModel>
+            {
+                new OutputCardModel
+                {
+                    DeviceId = "dev-a", Multi = false, Volume = 60,
+                    Slots = { new ChannelSlot { ChannelKey = "FL", Volume = 40 } }
+                },
+                new OutputCardModel
+                {
+                    DeviceId = "dev-b", Multi = true, Volume = 80,
+                    Slots =
+                    {
+                        new ChannelSlot { ChannelKey = "FL", Volume = 50 },
+                        new ChannelSlot { ChannelKey = "FR", Volume = 50 },
+                        new ChannelSlot { ChannelKey = "", Volume = 10 } // 空行忽略
+                    }
+                },
+                new OutputCardModel
+                {
+                    DeviceId = "dev-c", Multi = true, Volume = 80,
+                    Slots =
+                    {
+                        new ChannelSlot { ChannelKey = "FL", Volume = 100 },
+                        new ChannelSlot { ChannelKey = "FR", Volume = 50 }
+                    }
+                }
+            };
+            int rg; bool inc;
+            LaneRouting.ResolveCalibRowGain(cards, "dev-a", out rg, out inc);
+            Check("单声道卡 ResolveCalibRowGain 恒为 100% 且一致", rg == 100 && !inc);
+            LaneRouting.ResolveCalibRowGain(cards, "dev-b", out rg, out inc);
+            Check("多声道有效行增益均为 50%（忽略空行）→ 返回 50% 且一致", rg == 50 && !inc);
+            LaneRouting.ResolveCalibRowGain(cards, "dev-c", out rg, out inc);
+            Check("多声道有效行增益 100% vs 50% → 标记 inconsistent=true", inc);
+
+            // 4) D6: EffectiveDb 5 参数重载在端点/混音两种承载下均准确补回一致行增益衰减 (-6.02dB)
+            double effEp = LatencyCalibrationForm.EffectiveDb(-20.0, 80, true, 0.0, 50);
+            double effMix = LatencyCalibrationForm.EffectiveDb(-20.0, 50, false, 0.0, 50);
+            Check("端点承载 + 50% 一致行增益 → EffectiveDb 补回 -6.02 dB (实算 " + effEp.ToString("0.00") + ")",
+                Math.Abs(effEp - (-26.0206)) < 0.01);
+            Check("混音 50% + 50% 一致行增益 → EffectiveDb 补回 -12.04 dB (实算 " + effMix.ToString("0.00") + ")",
+                Math.Abs(effMix - (-32.0412)) < 0.01);
+
+            // 5) D6: LaneEligibleForVolume 拒判行增益不一致与行增益 0%，放行一致非零行增益
+            var laneInconsistent = new CalibLane
+            {
+                MeasuredDb = -20.0, Confidence = 0.9, SpreadMs = 0.5, Converged = true,
+                CurrentVolumePercent = 80, RowGainPercent = 100, RowGainInconsistent = true
+            };
+            string why;
+            Check("行增益不一致 → LaneEligibleForVolume 拒判",
+                !LatencyCalibrationForm.LaneEligibleForVolume(laneInconsistent, out why)
+                && why == "各声道行增益不一致");
+
+            var laneZeroRow = new CalibLane
+            {
+                MeasuredDb = -20.0, Confidence = 0.9, SpreadMs = 0.5, Converged = true,
+                CurrentVolumePercent = 80, RowGainPercent = 0, RowGainInconsistent = false
+            };
+            Check("行增益为 0% → LaneEligibleForVolume 拒判",
+                !LatencyCalibrationForm.LaneEligibleForVolume(laneZeroRow, out why)
+                && why == "行增益为0%");
+
+            var laneOk = new CalibLane
+            {
+                MeasuredDb = -20.0, Confidence = 0.9, SpreadMs = 0.5, Converged = true,
+                CurrentVolumePercent = 80, RowGainPercent = 50, RowGainInconsistent = false
+            };
+            Check("一致 50% 行增益 → LaneEligibleForVolume 放行",
+                LatencyCalibrationForm.LaneEligibleForVolume(laneOk, out why) && why == null);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>
