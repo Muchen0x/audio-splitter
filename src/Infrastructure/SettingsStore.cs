@@ -198,7 +198,7 @@ namespace StereoSplitter.Infrastructure
                     string key = finalOrder[i];
                     string val;
                     if (!diskValues.TryGetValue(key, out val)) continue;
-                    sb.Append(key).Append('=').Append(val).Append("\r\n");
+                    sb.Append(SanitizeIniToken(key)).Append('=').Append(SanitizeIniToken(val)).Append("\r\n");
                 }
 
                 tmp = path + ".tmp." + Guid.NewGuid().ToString("N");
@@ -218,9 +218,12 @@ namespace StereoSplitter.Infrastructure
                         // 第三参数保留替换前内容为可恢复备份
                         File.Replace(tmp, path, backup);
                     }
-                    catch (PlatformNotSupportedException)
+                    catch (Exception ex) when (ex is PlatformNotSupportedException
+                        || ex is IOException
+                        || ex is UnauthorizedAccessException)
                     {
-                        // exFAT/FAT32/网络盘不支持 File.Replace: 退化为"备份 + 覆盖"
+                        // 批261 (P3-1): exFAT/FAT32/UNC 网络盘或杀软瞬时拦截下 File.Replace 可能抛
+                        // PlatformNotSupported/IO/UnauthorizedAccess，退化为"备份 + 覆盖"（若仍失败则外层上报）
                         File.Copy(path, backup, true);
                         File.Copy(tmp, path, true);
                     }
@@ -273,6 +276,14 @@ namespace StereoSplitter.Infrastructure
             for (int i = order.Count - 1; i >= 0; i--)
                 if (string.Equals(order[i], key, StringComparison.OrdinalIgnoreCase))
                     order.RemoveAt(i);
+        }
+
+        /// <summary>批261 (P3-1): 清洗 ini 键值中的换行符，防止外部字符串破坏行结构。</summary>
+        internal static string SanitizeIniToken(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.IndexOf('\r') < 0 && s.IndexOf('\n') < 0) return s;
+            return s.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
         }
 
         /// <summary>由文件全路径派生稳定的命名锁。用 Local\ 前缀保证当前会话互斥;

@@ -200,6 +200,35 @@ namespace StereoSplitter
             z1 = 0.0;
             z2 = 0.0;
         }
+
+        /// <summary>
+        /// 批261 (O3): 计算本二阶节在指定频率处的精确群延迟（单位：样本）。
+        /// 依据 τ_g(ω) = Re(j·B'(ω)/B(ω)) - Re(j·A'(ω)/A(ω))。
+        /// </summary>
+        public double GroupDelaySamples(double freqHz, int sampleRate)
+        {
+            double sr = sampleRate > 1000 ? sampleRate : 48000;
+            double w = 2.0 * Math.PI * ClampFrequency((int)sr, freqHz) / sr;
+            double c1 = Math.Cos(w), s1 = -Math.Sin(w);
+            double c2 = Math.Cos(2.0 * w), s2 = -Math.Sin(2.0 * w);
+
+            double bRe = b0 + b1 * c1 + b2 * c2;
+            double bIm = b1 * s1 + b2 * s2;
+            double jbRe = b1 * c1 + 2.0 * b2 * c2;
+            double jbIm = b1 * s1 + 2.0 * b2 * s2;
+            double bMag2 = bRe * bRe + bIm * bIm;
+
+            double aRe = 1.0 + a1 * c1 + a2 * c2;
+            double aIm = a1 * s1 + a2 * s2;
+            double jaRe = a1 * c1 + 2.0 * a2 * c2;
+            double jaIm = a1 * s1 + 2.0 * a2 * s2;
+            double aMag2 = aRe * aRe + aIm * aIm;
+
+            if (bMag2 < 1e-24 || aMag2 < 1e-24) return 0.0;
+            double numTerm = (jbRe * bRe + jbIm * bIm) / bMag2;
+            double denTerm = (jaRe * aRe + jaIm * aIm) / aMag2;
+            return numTerm - denTerm;
+        }
     }
 
     /// <summary>
@@ -257,6 +286,35 @@ namespace StereoSplitter
         }
 
         public bool IsActive { get { return Role != ChannelFilterRole.Bypass; } }
+
+        /// <summary>
+        /// 批261 (O3): 按与运行时完全一致的滤波器链，计算指定角色在 <paramref name="freqHz"/> 处的群延迟（ms）。
+        /// </summary>
+        public static double EstimateGroupDelayMs(ChannelFilterRole role, int sampleRate,
+            CrossoverSettings settings, double freqHz)
+        {
+            CrossoverSettings cfg = settings ?? CrossoverSettings.Disabled;
+            if (!cfg.Enabled || role == ChannelFilterRole.Bypass) return 0.0;
+            if (role == ChannelFilterRole.MainHpf && !cfg.MainHpf) return 0.0;
+            int sr = sampleRate > 1000 ? sampleRate : 48000;
+            double fc = cfg.CutoffHz;
+            double samples = 0.0;
+            if (role == ChannelFilterRole.MainHpf)
+            {
+                samples += 2.0 * BiquadSection.ButterworthHighPass(sr, fc).GroupDelaySamples(freqHz, sr);
+            }
+            else if (role == ChannelFilterRole.SubLpf)
+            {
+                samples += 2.0 * BiquadSection.ButterworthLowPass(sr, fc).GroupDelaySamples(freqHz, sr);
+            }
+            if ((role == ChannelFilterRole.MainHpf || role == ChannelFilterRole.SubLpf)
+                && cfg.SubsonicHpf && fc > CrossoverSettings.SubsonicCutoffHz + 5.0)
+            {
+                samples += BiquadSection.ButterworthHighPass(sr, CrossoverSettings.SubsonicCutoffHz)
+                    .GroupDelaySamples(freqHz, sr);
+            }
+            return samples * 1000.0 / sr;
+        }
 
         public float Process(float x)
         {

@@ -7,6 +7,12 @@
 
 ### 新增
 
+- **校准日志输出分频器群延迟与 `SettingsStore` 写盘加固（批261 / O3、P3-1）**：在 `BiquadSection` /
+  `ChannelCrossover` 中新增与运行态滤波器链同源的精确群延迟计算（`EstimateGroupDelayMs`），2.1 分频
+  启用时在延迟校准报告中自动记录分频点处主/低群延迟（对称已抵消或主声道未开高通时的相对差）；
+  `SettingsStore.WriteAll` 增加 ini 键值换行清洗并将 `File.Replace` 回退范围扩展至 `IOException` /
+  `UnauthorizedAccessException`。新增自检 `CaseBatch261StoreAndGroupDelay`（自检升至 86 项）
+
 - **有源低音炮延迟校准 40~fc 低频扫频回退（批256 / P1-5）**：在 `MicLatencyProbe` 中新增
   `BuildChirp(rate, seconds, startHz, endHz)`、`ResolveLowChirpEndHz` 与 `MeasureLaneLowFreq`
   （`40~fc Hz`、保底 `80 Hz`、上限 `250 Hz`、时长 `250 ms`、可测上限 `650 ms`），对录音段与模板
@@ -31,6 +37,20 @@
   重新开始分流”的后果与处置说明
 
 ### 修复
+
+- **单声道 ini 解码去重、D6 多声道行增益纳入响度平衡与 UI 细节修复（批260）**：修正
+  `LaneSettingsCodec.Decode` 在读取新版单声道卡片（`ChCount=1`）时重复追加第 2 个 `ChannelSlot`
+  触发误报“可用声道减少”日志的问题；新增 `LaneRouting.ResolveCalibRowGain` 与 5 参数 `EffectiveDb`，
+  将多声道一致行增益衰减补回平衡音量计算并在行增益不一致或为 0% 时显式拒判（D6）；修复
+  `ApplyIniVolumeOverrides` 对 `Volume=0` 补勾静音未同步卡片按钮、拖动主音量清零 `FineTrimDb` 未覆盖
+  同设备多卡、`SettingsFlyout` 悬停提示滞后与子菜单 `Closed` 缺少 `IsDisposed` 守卫等问题。新增自检
+  `CaseBatch260UiAndConfigFixes`（自检 85 项）
+
+- **静默启动等待态暂停低水位告警、平滑水位衰减与欠载计数（批259）**：`AudioEngine` 在 `dispatchSync`
+  临界区内原子完成静默启动判定与 `SetAwaitingAudio(true)`，首包捕获数据到来时解除等待态；
+  `DriftCorrectingProvider` 在 `awaitingAudio` 期间仅输出静音（保持活性计数），暂停欠载计数、平滑水位
+  衰减、低水位告警与时钟校正，首包不足 95% 时自动进入 `holding` 保水；`SinkRuntime` 经槽位原子收口并
+  在单路重建后继承该状态。新增自检 `CaseBatch259SilentStartupPause`（自检 84 项）
 
 - **真 LFE 源扣除 +3 dB 上混补偿与单路重建重捕相对基线（批257 / P2-1、P2-2）**：`CompiledRouting`
   新增 `SinkNativeLfe` 标记真 LFE 单抽头直通（增益和 ≥ 0.95），`ChannelCrossover` / `SinkFilterBank`

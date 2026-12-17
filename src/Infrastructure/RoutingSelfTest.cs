@@ -123,7 +123,8 @@ namespace StereoSplitter
                 CaseBatch256LowFreqChirpFallback,  // 批256: P1-5 有源低音炮延迟校准 40~fc 低频扫频回退
                 CaseBatch257NativeLfeAndRebase,    // 批257: P2-1 真 LFE 源扣除 +3dB 上混补偿 + P2-2 单路重建重捕相对基线
                 CaseBatch259SilentStartupPause,    // 批259: 静默启动等待有效捕获数据前暂停低水位告警、平滑水位衰减与欠载计数
-                CaseBatch260UiAndConfigFixes       // 批260: 单声道 ini 解码防重复行 + D6 多声道行增益纳入响度平衡与拒判
+                CaseBatch260UiAndConfigFixes,      // 批260: 单声道 ini 解码防重复行 + D6 多声道行增益纳入响度平衡与拒判
+                CaseBatch261StoreAndGroupDelay     // 批261: SettingsStore 换行清洗(P3-1) + 分频器群延迟日志(O3)
             };
 
             int aborted = 0;
@@ -5604,6 +5605,63 @@ namespace StereoSplitter
             };
             Check("一致 50% 行增益 → LaneEligibleForVolume 放行",
                 LatencyCalibrationForm.LaneEligibleForVolume(laneOk, out why) && why == null);
+        }
+
+        /// <summary>
+        /// 批261: P3-1 SettingsStore 写盘清洗换行防损坏 + O3 分频器群延迟数值与日志文案。
+        /// </summary>
+        static void CaseBatch261StoreAndGroupDelay()
+        {
+            Begin("批261 SettingsStore 换行清洗(P3-1) + 分频器群延迟日志(O3)");
+
+            // 1) P3-1: 值含 \r\n 写盘后读回不会拆行污染下一键
+            string tmpIni = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "st_261_" + Guid.NewGuid().ToString("N") + ".ini");
+            try
+            {
+                var st = new SettingsStore(tmpIni);
+                st.Put("BadKey", "line1\r\nInjected=999\nline3");
+                st.Put("NormalKey", "ok");
+                string err;
+                bool wrote = st.WriteAll(out err);
+                var st2 = new SettingsStore(tmpIni);
+                st2.Load();
+                Check("P3-1: 含换行值写入成功且不注入伪键 Injected",
+                    wrote && !st2.Has("Injected")
+                    && st2.GetStr("BadKey") == "line1 Injected=999 line3"
+                    && st2.GetStr("NormalKey") == "ok");
+            }
+            finally
+            {
+                try { if (System.IO.File.Exists(tmpIni)) System.IO.File.Delete(tmpIni); } catch { }
+                try { if (System.IO.File.Exists(tmpIni + ".bak")) System.IO.File.Delete(tmpIni + ".bak"); } catch { }
+            }
+
+            // 2) O3: 100Hz LR4 无 40Hz 保护 ≈ 4.50ms；开 40Hz 保护主/低对称 ≈ 5.52ms
+            var xoNoSub = new CrossoverSettings(true, 100, true, false, false, 3);
+            double gdLr4 = ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.SubLpf, 48000, xoNoSub, 100.0);
+            Check("O3: 100Hz 纯 LR4 @100Hz 群延迟 ≈ 4.50 ms (实算 " + gdLr4.ToString("0.00") + ")",
+                Math.Abs(gdLr4 - 4.50) < 0.05);
+
+            var xoSym = CrossoverSettings.Default; // 100Hz LR4 + MainHpf + 40Hz Subsonic
+            double gdMain = ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.MainHpf, 48000, xoSym, 100.0);
+            double gdSub = ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.SubLpf, 48000, xoSym, 100.0);
+            Check("O3: 默认对称 100Hz+40Hz 主/低群延迟相等 ≈ 5.52 ms (main=" + gdMain.ToString("0.00") + " sub=" + gdSub.ToString("0.00") + ")",
+                Math.Abs(gdMain - gdSub) < 1e-6 && Math.Abs(gdSub - 5.52) < 0.08);
+
+            string symNote = LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoSym, 48000, true);
+            Check("O3: 对称启用时日志标注「对称已抵消」",
+                symNote != null && symNote.IndexOf("对称已抵消", StringComparison.Ordinal) >= 0);
+
+            var xoNoHpf = new CrossoverSettings(true, 100, false, true, false, 3);
+            string asymNote = LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoNoHpf, 48000, true);
+            Check("O3: 关闭主声道高通时日志提示运行态相对差",
+                asymNote != null && asymNote.IndexOf("主声道未开高通", StringComparison.Ordinal) >= 0
+                && asymNote.IndexOf("相对差", StringComparison.Ordinal) >= 0);
+
+            Check("O3: 分频关闭或无低音路时不输出群延迟日志",
+                LatencyCalibrationForm.FormatCrossoverGroupDelayNote(CrossoverSettings.Disabled, 48000, true) == null
+                && LatencyCalibrationForm.FormatCrossoverGroupDelayNote(xoSym, 48000, false) == null);
         }
 
         /// <summary>自检从任意工作目录启动时定位仓库根 (含 .git 或 csproj)。</summary>

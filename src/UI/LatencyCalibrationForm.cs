@@ -2982,6 +2982,27 @@ namespace StereoSplitter
                 "若仍有声像偏移, 可在卡片上微调。");
             Append("注意: 本次测量时音乐可能在响, 扫频是叠在音乐上的。若应用后声像仍有偏移, " +
                 "把音乐音量调小后重测一次做对照 —— 差异明显就说明这一次被音乐干扰了。");
+            // 批261 (O3): 2.1 分频启用时注明运行态滤波器群延迟，便于核对是否已对称抵消
+            CrossoverSettings xoCur = currentCrossover != null ? currentCrossover() : null;
+            int srCur = currentCaptureRate != null ? currentCaptureRate() : 0;
+            string xoGdNote = FormatCrossoverGroupDelayNote(xoCur, srCur > 1000 ? srCur : 48000, HasActiveSubLane(lanes));
+            if (!string.IsNullOrEmpty(xoGdNote)) Append(xoGdNote);
+        }
+
+        /// <summary>批261 (O3): 生成分频器群延迟说明日志（静态纯函数，供自检直接断言）。</summary>
+        internal static string FormatCrossoverGroupDelayNote(CrossoverSettings xo, int sampleRate, bool hasSubLane)
+        {
+            if (xo == null || !xo.Enabled || !hasSubLane) return null;
+            int sr = sampleRate > 1000 ? sampleRate : 48000;
+            double subMs = ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.SubLpf, sr, xo, xo.CutoffHz);
+            double mainMs = xo.MainHpf
+                ? ChannelCrossover.EstimateGroupDelayMs(ChannelFilterRole.MainHpf, sr, xo, xo.CutoffHz)
+                : 0.0;
+            if (Math.Abs(subMs - mainMs) < 0.05)
+                return string.Format("分频器群延迟（@{0}Hz）：主/低两路各约 {1:0.2} ms（对称已抵消，不影响相对时间对齐）。",
+                    xo.CutoffHz, subMs);
+            return string.Format("分频器群延迟（@{0}Hz）：低音路约 {1:0.2} ms、主声道未开高通（0.00 ms），运行态相对差约 {2:0.2} ms（建议开启「主声道高通」以保持相位对称）。",
+                xo.CutoffHz, subMs, subMs - mainMs);
         }
 
         void ApplySuggestions()
