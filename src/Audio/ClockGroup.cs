@@ -40,6 +40,10 @@ namespace StereoSplitter
         public const int MaxMembers = 8;
         const double KpSteady = 0.02;
         const double KpFill = 0.004;
+        // 批264 (U3): 主环 PI 共模积分 —— 消除纯 P 主环在源端/目标端持续共模偏移（如 CABLE Input -3600ppm）
+        // 下的静态水位下陷（约 18~20ms），保留充足抗抖动与差模余量；带 Clamping Anti-Windup 与 ±5000ppm 硬上限。
+        const double KiCommon = 0.00002;
+        internal const double MaxCommonInt = 0.005; // ±5000 ppm，为比例项预留 ±5000 ppm 瞬态纠偏余量
         const double GainEnterErr = 0.20;   // 误差降到 20% 以下 -> 切稳态增益
         const double GainExitErr = 0.50;    // 误差回升到 50% 以上 -> 退回填充增益
         const double MaxRatio = 0.01;        // ±1% (2026-11-18: 原 ±0.5%, 收窄触顶重建频率; 1%=17音分, 背景听音无感)
@@ -65,13 +69,17 @@ namespace StereoSplitter
         // 条件积分抗饱和 (输出触顶同向冻结积分)、memberInt 强制零和 (防多路不对称饱和引起共模漂移)，
         // 并增加差模连续触顶 20 秒限流告警。
         internal const double MaxDiffTrim = 0.0005;            // 常态 ±500 ppm / 成员（两路 1000 ppm = 1.0 ms/s）
-        // 批263: 异构设备持续超 1000ppm 速率差防排空 —— 仅在连续触顶且偏移超阈时平滑放宽比例输出上限至 ±1500ppm
-        // (memberInt 仍严守 ±500ppm 且抗饱和锚定常态上限，兼顾零过冲与防单路排空)
+        // 批263/264: 异构设备持续超 1000ppm 速率差防排空 —— 仅在连续触顶且偏移超阈时放宽比例输出上限至 ±1500ppm
+        // (memberInt 仍严守 ±500ppm 且抗饱和锚定常态上限，兼顾零过冲与防单路排空)。
+        // 批264 升级为「快进慢退」: 触发等待由 5.1s 缩至 2.05s、上扩提速至 ~300ppm/s（3.3s 满幅），
+        // 需求回落后先保持 60s 防止连续漂移波峰间过早回缩，再以 ~100ppm/s 平滑回缩至 ±500ppm。
         internal const double MaxDiffTrimEmergency = 0.0015;   // 应急 ±1500 ppm / 成员（两路 3000 ppm = 3.0 ms/s）
         const double EmergencyEnterDiffErr = 0.05;             // 单侧相对水位偏移 ≥5% 允许触发应急扩容
         const double EmergencyExitDiffErr = 0.03;              // 回落至 ≤3% 且需求 <85% 常态上限时平滑回缩
-        const int EmergencyEnterUpdatesBase = 240;             // 连续触顶约 5.1 秒才扩容，过滤短时抖动
-        const double DiffLimitSlewPerUpdateBase = 0.0000021;   // 斜率限制约 100 ppm/s，无音高跳变
+        const int EmergencyEnterUpdatesBase = 96;              // 连续触顶约 2.05 秒即扩容（仍过滤 1s 短时抖动）
+        const int EmergencyHoldUpdatesBase = 2800;             // 应急上限保持约 60 秒无压后才开始回缩
+        const double DiffLimitRampUpPerUpdateBase = 0.0000064; // 上扩斜率约 300 ppm/s（500->1500 约 3.3s）
+        const double DiffLimitRampDownPerUpdateBase = 0.0000021; // 回缩斜率约 100 ppm/s，无音高跳变
         const double KpDiff = 0.012;
         const double KiDiff = 0.00001;
         const int BaselineLockUpdatesBase = 100;               // 约 2.1 秒稳态后锁定每路相对基线（保留异构驱动缓冲差）
@@ -112,6 +120,7 @@ namespace StereoSplitter
 
         bool fastGain;
         double kpNow = KpFill;
+        double commonInt;    // 批264 (U3): 主环共模积分态（±MaxCommonInt，sync 内读写）
         int updates;
         double ratio = 1.0;
         volatile float ratioOut = 1f;
@@ -131,9 +140,10 @@ namespace StereoSplitter
         // 批262: 差模微调连续触顶诊断计数与限流时刻
         int diffClampStreak;
         int lastDiffClampWarnTick;
-        // 批263: 分级差模上限状态（全部在 sync 内读写）
+        // 批263/264: 分级差模上限状态（全部在 sync 内读写）
         double diffTrimLimit = MaxDiffTrim;
         int diffEmergencyStreak;
+        int diffEmergencyHoldRem;
         bool diffEmergencyActive;
 
         // 组级同步削峰被"最保守成员余量不足"挡住时的诊断 (批180): 共享组里一路消费偏慢、
@@ -307,7 +317,9 @@ namespace StereoSplitter
                 {   // 活跃不足 2 路时复位应急扩容态
                     diffTrimLimit = MaxDiffTrim;
                     diffEmergencyActive = false;
+                    diffEmergencyHoldRem = 0;
                 }
+                if (activeLeft == 0) commonInt = 0;
             }
         }
 
@@ -362,6 +374,10 @@ namespace StereoSplitter
                 if (n < 1) n = 1;
                 double avgErr = sum / n;
 
+                bool anyHold = false;
+                for (int i = 0; i < m; i++)
+                    if (Volatile.Read(ref active[i]) != 0 && holding[i]) { anyHold = true; break; }
+
                 updates++;
                 int switchAfter = SwitchAfterBase * n;
                 if (!fastGain && (Math.Abs(avgErr) < GainEnterErr || updates > switchAfter)) fastGain = true;
@@ -369,8 +385,23 @@ namespace StereoSplitter
                 double kpTarget = fastGain ? KpSteady : KpFill;
                 kpNow += (kpTarget - kpNow) * (KpTransitionBase / n);
 
-                double r = 1.0 + kpNow * avgErr;
+                // 批264 (U3): 主环 PI + Clamping Anti-Windup（仅稳态且无成员 holding 时积分，
+                // 输出或积分触顶且误差同向推外时冻结，避免起播大误差或断流积分饱和）
                 double lo = 1.0 - MaxRatio, hi = 1.0 + MaxRatio;
+                double rawR = 1.0 + kpNow * avgErr + commonInt;
+                bool commonWindupSat = (rawR >= hi && avgErr > 0)
+                    || (rawR <= lo && avgErr < 0)
+                    || (commonInt >= MaxCommonInt && avgErr > 0)
+                    || (commonInt <= -MaxCommonInt && avgErr < 0);
+                if (fastGain && !anyHold && !commonWindupSat)
+                {
+                    double nextCommonInt = commonInt + (KiCommon / n) * avgErr;
+                    if (nextCommonInt < -MaxCommonInt) nextCommonInt = -MaxCommonInt;
+                    else if (nextCommonInt > MaxCommonInt) nextCommonInt = MaxCommonInt;
+                    commonInt = nextCommonInt;
+                }
+
+                double r = 1.0 + kpNow * avgErr + commonInt;
                 bool clamped = (r < lo) || (r > hi);
                 if (r < lo) r = lo;
                 else if (r > hi) r = hi;
@@ -381,9 +412,6 @@ namespace StereoSplitter
                 // 且强制零和（各活跃成员 trim 均值恒为 0），不干扰公共 ratio 对组平均水位的调节。
                 if (n >= 2)
                 {
-                    bool anyHold = false;
-                    for (int i = 0; i < m; i++)
-                        if (Volatile.Read(ref active[i]) != 0 && holding[i]) { anyHold = true; break; }
 
                     if (!baselineLocked && !anyHold && updates >= BaselineLockUpdatesBase * n && Math.Abs(avgErr) < 0.25)
                     {
@@ -461,35 +489,55 @@ namespace StereoSplitter
                             if (trimmedCount >= 2 && absRaw >= MaxDiffTrim - 1e-9) anyNormalSaturated = true;
                         }
 
-                        // 批263: 分级差模上限 —— 常态严守 ±500ppm，仅在连续触顶 ≥5.1s 且水位偏移 ≥5% 时平滑扩容至 ±1500ppm 防排空；
-                        // 需求回落常态 85% 且偏移 ≤3% 时平滑回缩至 ±500ppm。
+                        // 批263/264: 分级差模上限（快进慢退）—— 常态严守 ±500ppm，连续触顶 ≥2.05s 且偏移 ≥5% 时以 ~300ppm/s
+                        // 快速扩容至 ±1500ppm 防排空；需求回落至常态 85% 且偏移 ≤3% 后先保持 60s 防止连续波峰间过早回缩，
+                        // 再以 ~100ppm/s 平滑回缩至 ±500ppm。
                         if (trimmedCount >= 2)
                         {
-                            double slew = DiffLimitSlewPerUpdateBase / n;
+                            double rampUp = DiffLimitRampUpPerUpdateBase / n;
+                            double rampDown = DiffLimitRampDownPerUpdateBase / n;
+                            int holdUpdates = EmergencyHoldUpdatesBase * n;
                             if (anyNormalSaturated && maxAbsDiffErr >= EmergencyEnterDiffErr)
                             {
                                 if (diffEmergencyActive)
                                 {
-                                    diffTrimLimit += slew;
+                                    diffEmergencyHoldRem = holdUpdates;
+                                    diffTrimLimit += rampUp;
                                     if (diffTrimLimit > MaxDiffTrimEmergency) diffTrimLimit = MaxDiffTrimEmergency;
                                 }
                                 else if (++diffEmergencyStreak >= EmergencyEnterUpdatesBase * n)
                                 {
                                     diffEmergencyActive = true;
-                                    diffTrimLimit += slew;
+                                    diffEmergencyHoldRem = holdUpdates;
+                                    diffTrimLimit += rampUp;
                                     if (diffTrimLimit > MaxDiffTrimEmergency) diffTrimLimit = MaxDiffTrimEmergency;
                                 }
                             }
                             else
                             {
                                 diffEmergencyStreak = 0;
-                                if (diffEmergencyActive && maxAbsRawTr < MaxDiffTrim * 0.85 && maxAbsDiffErr <= EmergencyExitDiffErr)
+                                if (diffEmergencyActive)
                                 {
-                                    diffTrimLimit -= slew;
-                                    if (diffTrimLimit <= MaxDiffTrim)
+                                    if (anyNormalSaturated || maxAbsDiffErr > EmergencyExitDiffErr)
                                     {
-                                        diffTrimLimit = MaxDiffTrim;
-                                        diffEmergencyActive = false;
+                                        diffEmergencyHoldRem = holdUpdates;
+                                    }
+                                    else if (maxAbsRawTr < MaxDiffTrim * 0.85 && maxAbsDiffErr <= EmergencyExitDiffErr)
+                                    {
+                                        if (diffEmergencyHoldRem > 0)
+                                        {
+                                            diffEmergencyHoldRem--;
+                                        }
+                                        else
+                                        {
+                                            diffTrimLimit -= rampDown;
+                                            if (diffTrimLimit <= MaxDiffTrim)
+                                            {
+                                                diffTrimLimit = MaxDiffTrim;
+                                                diffEmergencyActive = false;
+                                                diffEmergencyHoldRem = 0;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -497,6 +545,7 @@ namespace StereoSplitter
                         else
                         {
                             diffEmergencyStreak = 0;
+                            diffEmergencyHoldRem = 0;
                             diffEmergencyActive = false;
                             diffTrimLimit = MaxDiffTrim;
                         }
@@ -562,6 +611,7 @@ namespace StereoSplitter
                 {
                     diffClampStreak = 0;
                     diffEmergencyStreak = 0;
+                    diffEmergencyHoldRem = 0;
                     diffEmergencyActive = false;
                     diffTrimLimit = MaxDiffTrim;
                     for (int i = 0; i < m; i++)
@@ -636,6 +686,10 @@ namespace StereoSplitter
             get { lock (sync) return diffTrimLimit * 1e6; }
         }
 
+        /// <summary>批264 (U3): 读取主环共模积分态 (ppm)，供自检验证无静差与抗饱和。</summary>
+        internal double CommonIntPpm
+        {   get { lock (sync) return commonInt * 1e6; } }
+
         /// <summary>某成员 holding 状态变化时通知本组。</summary>
         public void NotifyHolding(int memberId, bool isHolding)
         {
@@ -647,12 +701,14 @@ namespace StereoSplitter
                 // 批223: 进出 holding 都要清就绪标记 —— 重新 holding 时撤销上一次的 ready,
                 // 解除 holding 后不留陈旧标记 (否则下次组内等待会把它误当成"已就绪")。
                 holdReadyTick[memberId] = 0;
-                // 批263: 欠载进入 holding 时对近饱和的差模积分做一次性减半退避并重投零和，
+                // 批263/264: 欠载进入 holding 时对近饱和的差模/共模积分做一次性减半退避，
                 // 避免恢复起播后把欠载前顶死的积分立刻拍回输出端诱发连续排空（不改 baseOffset）。
                 if (!wasHolding && isHolding)
                 {
                     diffClampStreak = 0;
                     diffEmergencyStreak = 0;
+                    if (Math.Abs(commonInt) >= MaxCommonInt * 0.8)
+                        commonInt *= 0.5;
                     int m = members < 1 ? 1 : (members > MaxMembers ? MaxMembers : members);
                     bool anyNearSat = false;
                     int activeCnt = 0;
